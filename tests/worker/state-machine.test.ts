@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FileStateMachine } from '../../src/worker/state-machine.ts';
+
+describe('FileStateMachine', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('never updates lastModifiedFile on read_file, only on write/create', () => {
+    const sm = new FileStateMachine();
+    sm.applyEvent({
+      kind: 'tool_start',
+      toolName: 'read_file',
+      filePath: 'F:/Mod_antigravity/src/a.ts',
+      relPath: 'src/a.ts',
+      action: 'reading',
+      timestamp: Date.now(),
+      source: 'transcript',
+    });
+
+    expect(sm.getLastModifiedFile()).toBeNull();
+    expect(sm.getStatuses()['src/a.ts'].state).toBe('reading');
+
+    sm.applyEvent({
+      kind: 'tool_start',
+      toolName: 'edit_file',
+      filePath: 'F:/Mod_antigravity/src/b.ts',
+      relPath: 'src/b.ts',
+      action: 'writing',
+      timestamp: Date.now(),
+      source: 'transcript',
+    });
+
+    expect(sm.getLastModifiedFile()).toBe('src/b.ts');
+    expect(sm.getPinnedFiles()[0].relPath).toBe('src/b.ts');
+  });
+
+  it('enforces minDisplayMs (1200ms) and decayMs (3000ms)', () => {
+    const sm = new FileStateMachine({ minDisplayMs: 1200, decayMs: 3000 });
+    const t0 = Date.now();
+    sm.applyEvent({
+      kind: 'tool_start',
+      toolName: 'edit_file',
+      filePath: 'F:/Mod_antigravity/src/b.ts',
+      relPath: 'src/b.ts',
+      action: 'writing',
+      timestamp: t0,
+      source: 'transcript',
+    });
+    sm.applyEvent({
+      kind: 'tool_end',
+      toolName: 'edit_file',
+      filePath: 'F:/Mod_antigravity/src/b.ts',
+      relPath: 'src/b.ts',
+      action: 'writing',
+      timestamp: t0 + 50,
+      source: 'transcript',
+    });
+
+    vi.advanceTimersByTime(500);
+    expect(sm.getStatuses()['src/b.ts'].state).toBe('writing');
+
+    vi.advanceTimersByTime(700);
+    expect(sm.getStatuses()['src/b.ts'].state).toBe('recently_modified');
+
+    vi.advanceTimersByTime(3000);
+    expect(sm.getStatuses()['src/b.ts']).toBeUndefined();
+  });
+
+  it('resets stuck spinners after safetyTimeoutMs (15000ms)', () => {
+    const sm = new FileStateMachine({ safetyTimeoutMs: 15000 });
+    sm.applyEvent({
+      kind: 'tool_start',
+      toolName: 'write_file',
+      filePath: 'F:/Mod_antigravity/src/c.ts',
+      relPath: 'src/c.ts',
+      action: 'creating',
+      timestamp: Date.now(),
+      source: 'orca-hook',
+    });
+
+    expect(sm.getStatuses()['src/c.ts'].state).toBe('creating');
+    vi.advanceTimersByTime(15000);
+    expect(sm.getStatuses()['src/c.ts']).toBeUndefined();
+  });
+});

@@ -1,0 +1,186 @@
+export type FileActivityState =
+  | 'idle'
+  | 'reading'
+  | 'writing'
+  | 'creating'
+  | 'recently_modified';
+
+export type SignalSource = 'orca-hook' | 'transcript' | 'fs-watch';
+
+export type AgentInfo = {
+  id: string;
+  role: string;
+  typeName: string;
+  model?: string;
+  color: string;
+  isMain: boolean;
+  status: 'working' | 'idle';
+  lastActivityAt: number;
+};
+
+export type CommandWindowEntry = {
+  id: string;
+  agentId: string;
+  agentRole: string;
+  agentModel?: string;
+  agentColor: string;
+  commandLine: string;
+  toolSummary: string;
+  status: 'running' | 'done' | 'error';
+  exitCode: number | null;
+  outputPreview: string;
+  startedAt: number;
+  finishedAt: number | null;
+};
+
+export type NormalizedToolEvent = {
+  kind: 'tool_start' | 'tool_end' | 'fs_change';
+  toolName: string;
+  filePath: string;
+  relPath: string;
+  action: Exclude<FileActivityState, 'idle'>;
+  timestamp: number;
+  source: SignalSource;
+  agentId?: string;
+  agentRole?: string;
+  agentModel?: string;
+  agentColor?: string;
+  previewTarget?: string;
+  previewReplacement?: string;
+  previewContent?: string;
+};
+
+export type FileStatusEntry = {
+  relPath: string;
+  state: FileActivityState;
+  isGuarded: boolean;
+  isSecret: boolean;
+  lastToolName: string;
+  lastSource: SignalSource;
+  updatedAt: number;
+  startedAt: number;
+  agentId?: string;
+  agentRole?: string;
+  agentModel?: string;
+  agentColor?: string;
+  added?: number;
+  removed?: number;
+};
+
+export type TreeNode = {
+  name: string;
+  relPath: string;
+  kind: 'dir' | 'file';
+  depth: number;
+  children?: TreeNode[];
+};
+
+export type HunkLine = {
+  type: 'context' | 'added' | 'removed';
+  content: string;
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+};
+
+export type DiffHunk = {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: HunkLine[];
+};
+
+export type DiffPayload = {
+  relPath: string;
+  state: FileActivityState;
+  added: number;
+  removed: number;
+  hunks: DiffHunk[];
+  fullContent?: string;
+  isBinary: boolean;
+  isTooLarge: boolean;
+  sizeBytes?: number;
+  isMasked: boolean;
+  isGuarded: boolean;
+  language: string;
+  error?: string;
+};
+
+export type PluginSettings = {
+  guardedPaths: string[];
+  autoExpandActiveFolders: boolean;
+  nativePopupsEnabled: boolean;
+  maxNativePopups: number;
+};
+
+export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
+  guardedPaths: ['.env*', 'migrations/**', 'package.json', '*.pem', '*.key'],
+  autoExpandActiveFolders: true,
+  nativePopupsEnabled: true,
+  maxNativePopups: 4,
+};
+
+export type WorkspaceSnapshot = {
+  workspaceRoot: string | null;
+  workspaceName: string | null;
+  branch: string | null;
+  tree: TreeNode[];
+  statuses: Record<string, FileStatusEntry>;
+  pinnedFiles: FileStatusEntry[];
+  lastModifiedFile: string | null;
+  agents: AgentInfo[];
+  commands: CommandWindowEntry[];
+  settings: PluginSettings;
+};
+
+export type DeltaPanelEvent = {
+  statuses: Record<string, FileStatusEntry>;
+  pinnedFiles: FileStatusEntry[];
+  lastModifiedFile: string | null;
+  agents: AgentInfo[];
+  commands: CommandWindowEntry[];
+  treeChanged?: boolean;
+  tree?: TreeNode[];
+};
+
+declare module 'orca' {
+  interface PluginRequests {
+    ping: {
+      input: undefined;
+      output: { ok: boolean; workspaceRoot: string | null };
+    };
+    getSnapshot: {
+      input: undefined;
+      output: WorkspaceSnapshot;
+    };
+    getFileDiff: {
+      input: { relPath: string; mode: 'focused' | 'full' };
+      output: DiffPayload;
+    };
+    revealMaskedFile: {
+      input: { relPath: string };
+      output: { ok: boolean };
+    };
+    updateSettings: {
+      input: Partial<PluginSettings>;
+      output: PluginSettings;
+    };
+    clearCompletedCommands: {
+      input: undefined;
+      output: { ok: boolean };
+    };
+    killNativePopups: {
+      input: undefined;
+      output: { killed: number };
+    };
+    testNativePopup: {
+      input: undefined;
+      output: { spawned: boolean };
+    };
+  }
+
+  interface PluginPanelEvents {
+    'state:delta': DeltaPanelEvent;
+    'workspace:switched': WorkspaceSnapshot;
+  }
+}

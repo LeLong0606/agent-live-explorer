@@ -1,0 +1,341 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { DiffPayload } from '../../shared/types.ts';
+import { highlightCodeLines, type HighlightToken } from '../highlighter.ts';
+
+type Props = {
+  diff: DiffPayload | null;
+  loading: boolean;
+  autoFollow: boolean;
+  mode: 'focused' | 'full';
+  colorScheme: 'dark' | 'light';
+  animateStream: boolean;
+  streamTriggerId: number;
+  onToggleAutoFollow: () => void;
+  onToggleMode: () => void;
+  onRevealMasked: (relPath: string) => void;
+};
+
+function renderSlicedTokens(
+  tokens: HighlightToken[] | undefined,
+  rawLine: string,
+  maxChars: number | null
+) {
+  if (!tokens || tokens.length === 0) {
+    return <span>{maxChars === null ? rawLine : rawLine.slice(0, maxChars)}</span>;
+  }
+
+  if (maxChars === null) {
+    return (
+      <span>
+        {tokens.map((tok, i) => (
+          <span key={i} style={tok.color ? { color: tok.color } : undefined}>
+            {tok.content}
+          </span>
+        ))}
+      </span>
+    );
+  }
+
+  let remaining = maxChars;
+  const out = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (remaining <= 0) break;
+    const tok = tokens[i];
+    const slice = tok.content.slice(0, remaining);
+    remaining -= slice.length;
+    out.push(
+      <span key={i} style={tok.color ? { color: tok.color } : undefined}>
+        {slice}
+      </span>
+    );
+  }
+  return <span>{out}</span>;
+}
+
+export function LiveCodeFrame({
+  diff,
+  loading,
+  autoFollow,
+  mode,
+  colorScheme,
+  animateStream,
+  streamTriggerId,
+  onToggleAutoFollow,
+  onToggleMode,
+  onRevealMasked,
+}: Props) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const firstChangedRef = useRef<HTMLDivElement | null>(null);
+  const typingLineRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledLineRef = useRef<number>(-1);
+  const [highlightedLines, setHighlightedLines] = useState<HighlightToken[][] | null>(null);
+  const [revealedChars, setRevealedChars] = useState<number>(Number.MAX_SAFE_INTEGER);
+  const [isStreaming, setIsStreaming] = useState(false);
+
+  const codeText = useMemo(() => {
+    if (!diff) return '';
+    if (mode === 'full' && diff.fullContent !== undefined) return diff.fullContent;
+    return diff.hunks.flatMap((h) => h.lines.map((l) => l.content)).join('\n');
+  }, [diff, mode]);
+
+  const streamStats = useMemo(() => {
+    if (!diff || mode === 'full') {
+      return { totalAddedChars: 0, addedLineCount: 0, addedOffsets: new Map<number, number>() };
+    }
+    let total = 0;
+    let count = 0;
+    let flatIdx = 0;
+    const offsets = new Map<number, number>();
+    for (const hunk of diff.hunks) {
+      for (const line of hunk.lines) {
+        if (line.type === 'added') {
+          offsets.set(flatIdx, total);
+          total += line.content.length + 1;
+          count += 1;
+        }
+        flatIdx += 1;
+      }
+    }
+    return { totalAddedChars: total, addedLineCount: count, addedOffsets: offsets };
+  }, [diff, mode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!diff || diff.isMasked || diff.isBinary || diff.isTooLarge || !codeText) {
+      setHighlightedLines(null);
+      return;
+    }
+    void highlightCodeLines(codeText, diff.language, colorScheme).then((lines) => {
+      if (!cancelled) setHighlightedLines(lines);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [codeText, diff, colorScheme]);
+
+  useEffect(() => {
+    if (
+      !animateStream ||
+      streamTriggerId === 0 ||
+      mode === 'full' ||
+      streamStats.totalAddedChars === 0
+    ) {
+      setRevealedChars(Number.MAX_SAFE_INTEGER);
+      setIsStreaming(false);
+      return;
+    }
+
+    const total = streamStats.totalAddedChars;
+    const charsPerFrame =
+      streamStats.addedLineCount <= 40 && total <= 1200
+        ? 4
+        : Math.max(5, Math.ceil(total / 150));
+
+    let current = 0;
+    let rafId = 0;
+    lastScrolledLineRef.current = -1;
+    setRevealedChars(0);
+    setIsStreaming(true);
+
+    const step = () => {
+      current += charsPerFrame;
+      if (current >= total) {
+        setRevealedChars(Number.MAX_SAFE_INTEGER);
+        setIsStreaming(false);
+        return;
+      }
+      setRevealedChars(current);
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [animateStream, streamTriggerId, mode, streamStats]);
+
+  useEffect(() => {
+    if (isStreaming && typingLineRef.current && bodyRef.current) {
+      const bodyEl = bodyRef.current;
+      const lineEl = typingLineRef.current;
+      const targetTop = Math.max(0, lineEl.offsetTop - bodyEl.clientHeight + 56);
+      if (targetTop > bodyEl.scrollTop || lineEl.offsetTop < bodyEl.scrollTop) {
+        bodyEl.scrollTop = targetTop;
+      }
+    } else if (!isStreaming && firstChangedRef.current) {
+      firstChangedRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [isStreaming, revealedChars, diff?.relPath]);
+
+  const skipStream = () => {
+    setRevealedChars(Number.MAX_SAFE_INTEGER);
+    setIsStreaming(false);
+  };
+
+  if (!diff) {
+    return (
+      <div className="ag-empty-card">
+        <span>Chưa có file nào được sửa.</span>
+        <span style={{ fontSize: 11 }}>
+          Khung Live Code sẽ tự nhảy và gõ từng dòng khi Antigravity tạo mới hoặc chỉnh sửa file.
+        </span>
+      </div>
+    );
+  }
+
+  let streamedAddedLines = 0;
+  if (isStreaming) {
+    for (const [, startOffset] of streamStats.addedOffsets) {
+      if (revealedChars > startOffset) streamedAddedLines += 1;
+    }
+  }
+
+  const statusBadge = isStreaming
+    ? `Streaming ${streamedAddedLines}/${streamStats.addedLineCount}...`
+    : diff.state === 'creating'
+      ? 'Creating...'
+      : diff.state === 'writing'
+        ? 'Editing...'
+        : `Saved +${diff.added} -${diff.removed}`;
+
+  let flatIndex = 0;
+  let assignedFirstChanged = false;
+
+  return (
+    <>
+      <div className="ag-code-header">
+        <span className="ag-code-path" title={diff.relPath}>
+          {diff.relPath}
+        </span>
+        <span
+          className={`ag-branch-pill ${
+            diff.isGuarded ? 'ag-state-guarded' : isStreaming ? 'ag-state-writing' : ''
+          }`}
+        >
+          {loading ? 'Loading...' : statusBadge}
+        </span>
+        {isStreaming && (
+          <button type="button" className="ag-btn active" onClick={skipStream}>
+            Skip
+          </button>
+        )}
+        <button
+          type="button"
+          className={`ag-btn ${autoFollow ? 'active' : 'paused'}`}
+          onClick={onToggleAutoFollow}
+        >
+          {autoFollow ? 'Auto-Follow ON' : 'Paused — Resume'}
+        </button>
+        <button type="button" className="ag-btn" onClick={onToggleMode}>
+          {mode === 'focused' ? 'Focused Diff' : 'Full File'}
+        </button>
+      </div>
+
+      <div
+        ref={bodyRef}
+        className="ag-code-body"
+        onClick={() => {
+          if (isStreaming) skipStream();
+        }}
+        title={isStreaming ? 'Click to finish streaming immediately' : undefined}
+      >
+        {diff.isMasked ? (
+          <div className="ag-empty-card">
+            <strong>File nhạy cảm đã được che bảo vệ ({diff.relPath})</strong>
+            <span>Nội dung không được gửi qua IPC để tránh lộ secret/token.</span>
+            <button
+              type="button"
+              className="ag-btn active"
+              onClick={() => onRevealMasked(diff.relPath)}
+            >
+              Mở khóa xem nội dung
+            </button>
+          </div>
+        ) : diff.isBinary ? (
+          <div className="ag-empty-card">
+            <strong>File nhị phân (Binary)</strong>
+            <span>Kích thước: {diff.sizeBytes ?? 0} bytes — bỏ qua hiển thị diff.</span>
+          </div>
+        ) : diff.isTooLarge ? (
+          <div className="ag-empty-card">
+            <strong>File quá lớn (&gt; 500KB)</strong>
+            <span>
+              Kích thước: {Math.round((diff.sizeBytes ?? 0) / 1024)} KB — bỏ qua tính diff để giữ mượt UI.
+            </span>
+          </div>
+        ) : diff.error ? (
+          <div className="ag-empty-card">
+            <span>Không thể đọc file: {diff.error}</span>
+          </div>
+        ) : mode === 'full' && diff.fullContent !== undefined ? (
+          diff.fullContent.split(/\r?\n/).map((line, idx) => (
+            <div key={idx} className="ag-diff-line">
+              <span className="ag-line-num">{idx + 1}</span>
+              <span className="ag-line-prefix"> </span>
+              {renderSlicedTokens(highlightedLines?.[idx], line, null)}
+            </div>
+          ))
+        ) : diff.hunks.length === 0 ? (
+          <div className="ag-empty-card">
+            <span>Không có thay đổi nào so với bản baseline / HEAD.</span>
+          </div>
+        ) : (
+          diff.hunks.map((hunk, hIdx) => (
+            <div key={hIdx}>
+              <div className="ag-hunk-header">
+                @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
+              </div>
+              {hunk.lines.map((line, lIdx) => {
+                const lineIdx = flatIndex++;
+                const isChanged = line.type !== 'context';
+                let refProp: ((el: HTMLDivElement | null) => void) | undefined;
+                if (isChanged && !assignedFirstChanged) {
+                  assignedFirstChanged = true;
+                  refProp = (el) => {
+                    firstChangedRef.current = el;
+                  };
+                }
+
+                let maxChars: number | null = null;
+                let isTypingThisLine = false;
+                if (isStreaming && line.type === 'added') {
+                  const startOffset = streamStats.addedOffsets.get(lineIdx) ?? 0;
+                  const lineEnd = startOffset + line.content.length + 1;
+                  if (revealedChars < startOffset) {
+                    return null;
+                  }
+                  if (revealedChars < lineEnd) {
+                    maxChars = Math.max(0, revealedChars - startOffset);
+                    isTypingThisLine = true;
+                    refProp = (el) => {
+                      if (el && lastScrolledLineRef.current !== lineIdx) {
+                        lastScrolledLineRef.current = lineIdx;
+                        typingLineRef.current = el;
+                      }
+                    };
+                  }
+                }
+
+                const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ';
+                const lineNum = line.newLineNumber ?? line.oldLineNumber ?? '';
+
+                return (
+                  <div
+                    key={`${hIdx}-${lIdx}`}
+                    ref={refProp}
+                    className={`ag-diff-line ${line.type} ${isTypingThisLine ? 'typing' : ''}`}
+                  >
+                    <span className="ag-line-num">{lineNum}</span>
+                    <span className="ag-line-prefix">{prefix}</span>
+                    {renderSlicedTokens(highlightedLines?.[lineIdx], line.content, maxChars)}
+                    {isTypingThisLine && <span className="ag-typing-caret" aria-hidden="true" />}
+                  </div>
+                );
+              })}
+            </div>
+          ))
+        )}
+      </div>
+    </>
+  );
+}
