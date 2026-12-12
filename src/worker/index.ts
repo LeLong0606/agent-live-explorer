@@ -11,10 +11,12 @@ import { OrcaHookAdapter } from './adapters/orca-hook-adapter.ts';
 import { TranscriptTailer } from './adapters/transcript-tailer.ts';
 import { CommandStore } from './command-store.ts';
 import { DiffEngine } from './diff-engine.ts';
+import { openFileInOrca, revertWorkspaceFile } from './file-actions.ts';
 import { IpcBridge } from './ipc-bridge.ts';
 import { NativePopupManager } from './native-popup-manager.ts';
 import { isGuardedPath, isSecretPath, normalizeWindowsPath } from './path-utils.ts';
 import { FileStateMachine } from './state-machine.ts';
+import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 import { SubagentRegistry } from './subagent-registry.ts';
 import { buildWorkspaceTree } from './workspace-tree.ts';
 
@@ -23,6 +25,7 @@ const SETTINGS_STORAGE_KEY = 'antigravity-live-explorer.settings';
 let cleanupFn: (() => void) | null = null;
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  let workspaceId: string | null = null;
   let workspaceRoot: string | null = null;
   let workspaceName: string | null = null;
   let branch: string | null = null;
@@ -54,6 +57,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const diffEngine = new DiffEngine();
+  const statusBarUpdater = new StatusBarUpdater(orca);
+  const smartNotifier = new SmartNotifier(orca);
   let ipcBridge: IpcBridge | null = null;
   const lastPopupAt = new Map<string, number>();
 
@@ -65,6 +70,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const subagentRegistry = new SubagentRegistry(8000, () => {
     ipcBridge?.scheduleDelta(false);
+    syncStatusBar();
   });
 
   const commandStore = new CommandStore(30000, () => {
@@ -75,8 +81,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     settings,
     onChange: () => {
       ipcBridge?.scheduleDelta(false);
+      syncStatusBar();
     },
   });
+
+  function syncStatusBar(): void {
+    statusBarUpdater.schedule(
+      subagentRegistry.getAgents(),
+      subagentRegistry.getTokenMetrics(),
+      stateMachine.getLastModifiedFile()
+    );
+  }
 
   const maybeSpawnCodePopup = async (ev: NormalizedToolEvent) => {
     if (!workspaceRoot || !settings.nativePopupsEnabled) return;
@@ -121,6 +136,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const handleEvent = (ev: NormalizedToolEvent) => {
     if (workspaceRoot && (ev.kind === 'tool_start' || ev.action === 'reading')) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
+    }
+    if (ev.action !== 'reading' && isGuardedPath(ev.relPath, settings.guardedPaths)) {
+      void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
     void maybeSpawnCodePopup(ev);
@@ -168,9 +186,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     getAgents: () => subagentRegistry.getAgents(),
     getCommands: () => commandStore.getCommands(),
+    getTokenMetrics: () => subagentRegistry.getTokenMetrics(),
+    getTimeline: () => subagentRegistry.getTimeline(),
     clearCompletedCommands: () => commandStore.clearCompleted(),
     killNativePopups: () => popupManager.killAll(),
     testNativePopup: () => popupManager.spawnTestPopup(),
+    openInEditor: (relPath) => openFileInOrca(orca, workspaceId, workspaceRoot, relPath),
+    revertFile: async (relPath) => {
+      const res = await revertWorkspaceFile(workspaceRoot, relPath);
+      if (res.reverted && workspaceRoot) {
+        await diffEngine.captureBaseline(workspaceRoot, relPath);
+      }
+      return res;
+    },
   });
 
   ipcBridge.registerHandlers();
@@ -194,10 +222,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         match = workspaces.find((w) => !w.hostId || w.hostId === 'local') ?? workspaces[0];
       }
 
+      const nextId = match?.id ?? null;
       const nextRoot = match?.path ? normalizeWindowsPath(match.path) : null;
       const nextName = match?.name ?? null;
       const nextBranch = match?.branch ?? null;
 
+      workspaceId = nextId;
       if (nextRoot !== workspaceRoot) {
         workspaceRoot = nextRoot;
         workspaceName = nextName;
@@ -217,13 +247,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   await resolveActiveWorkspace();
+  syncStatusBar();
 
   const wsSub = orca.events.on('workspace.changed', (payload) => {
     void resolveActiveWorkspace(payload.context?.workspaceId);
   });
 
+  const agentStatusSub = orca.events.on('agent.status.changed', (payload) => {
+    void smartNotifier.onAgentStatusChanged(payload.state, payload.title);
+  });
+
   cleanupFn = () => {
     wsSub.dispose();
+    agentStatusSub.dispose();
+    statusBarUpdater.dispose();
     hookAdapter.dispose();
     tailer.stop();
     fsAdapter.stop();

@@ -5,19 +5,30 @@ import type {
   DeltaPanelEvent,
   DiffPayload,
   FileStatusEntry,
+  TimelineEvent,
+  TokenMetrics,
   TreeNode,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
+import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { LiveCodeFrame } from './components/LiveCodeFrame.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
 import { MiniDesktop } from './components/MiniDesktop.tsx';
 import { PinnedActiveBar } from './components/PinnedActiveBar.tsx';
 import { SplitContainer } from './components/SplitContainer.tsx';
+import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
+
+const EMPTY_METRICS: TokenMetrics = {
+  contextTokens: 0,
+  cacheReadTokens: 0,
+  outputTokens: 0,
+  totalTurns: 0,
+};
 
 export function App() {
   const transport = useMemo(() => createTransport(), []);
-  const [activeTab, setActiveTab] = useState<'explorer' | 'desktop'>('explorer');
+  const [activeTab, setActiveTab] = useState<'explorer' | 'desktop' | 'timeline'>('explorer');
   const [popupsEnabled, setPopupsEnabled] = useState(true);
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
@@ -26,6 +37,8 @@ export function App() {
   const [pinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [commands, setCommands] = useState<CommandWindowEntry[]>([]);
+  const [tokenMetrics, setTokenMetrics] = useState<TokenMetrics>(EMPTY_METRICS);
+  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [autoFollow, setAutoFollow] = useState(true);
@@ -68,6 +81,8 @@ export function App() {
       setPinnedFiles(snap.pinnedFiles);
       setAgents(snap.agents ?? []);
       setCommands(snap.commands ?? []);
+      setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
+      setTimeline(snap.timeline ?? []);
       setPopupsEnabled(snap.settings?.nativePopupsEnabled ?? true);
       setLastModifiedFile(snap.lastModifiedFile);
       if (snap.lastModifiedFile) {
@@ -89,6 +104,8 @@ export function App() {
       setPinnedFiles(delta.pinnedFiles);
       if (delta.agents) setAgents(delta.agents);
       if (delta.commands) setCommands(delta.commands);
+      if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
+      if (delta.timeline) setTimeline(delta.timeline);
       setLastModifiedFile(delta.lastModifiedFile);
       if (delta.treeChanged) {
         if (delta.tree) {
@@ -169,6 +186,16 @@ export function App() {
     await transport.killNativePopups();
   };
 
+  const handleOpenInEditor = (relPath: string) => transport.openInEditor(relPath);
+
+  const handleRevertFile = async (relPath: string) => {
+    const res = await transport.revertFile(relPath);
+    if (res.reverted) {
+      void loadDiff(relPath, mode);
+    }
+    return res;
+  };
+
   const activeCount = Object.values(statuses).filter((s) => s.state !== 'idle').length;
   const workingAgents = agents.filter((a) => a.status === 'working').length;
 
@@ -199,6 +226,16 @@ export function App() {
             >
               Mini Desktop
               {workingAgents > 0 && <span className="ag-tab-badge">{workingAgents}</span>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'timeline'}
+              className={`ag-tab-btn ${activeTab === 'timeline' ? 'active' : ''}`}
+              onClick={() => setActiveTab('timeline')}
+            >
+              Timeline
+              {timeline.length > 0 && <span className="ag-tab-badge">{timeline.length}</span>}
             </button>
           </div>
           <button
@@ -234,6 +271,8 @@ export function App() {
         </div>
       </div>
 
+      <TokenRibbon metrics={tokenMetrics} agents={agents} />
+
       {activeTab === 'explorer' ? (
         <SplitContainer
           topPane={
@@ -263,10 +302,12 @@ export function App() {
               onToggleAutoFollow={handleToggleAutoFollow}
               onToggleMode={handleToggleMode}
               onRevealMasked={(p) => void handleRevealMasked(p)}
+              onOpenInEditor={handleOpenInEditor}
+              onRevertFile={handleRevertFile}
             />
           }
         />
-      ) : (
+      ) : activeTab === 'desktop' ? (
         <MiniDesktop
           agents={agents}
           commands={commands}
@@ -277,6 +318,8 @@ export function App() {
           onRevealMasked={(p) => transport.revealMaskedFile(p)}
           onClearCommands={() => transport.clearCompletedCommands()}
         />
+      ) : (
+        <AgentTimeline agents={agents} timeline={timeline} />
       )}
     </div>
   );

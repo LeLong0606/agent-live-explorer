@@ -10,6 +10,12 @@ const MAIN_AGENT: AgentInfo = {
   isMain: true,
   status: 'working',
   lastActivityAt: Date.now(),
+  startedAt: Date.now(),
+  inputTokens: 0,
+  cacheReadTokens: 0,
+  outputTokens: 0,
+  turns: 0,
+  filesTouched: 0,
 };
 
 describe('CommandStore', () => {

@@ -84,7 +84,7 @@ var ReaddirpStream = class extends Readable {
     this._directoryFilter = normalizeFilter(opts.directoryFilter);
     const statMethod = opts.lstat ? lstat : stat;
     if (wantBigintFsStats) {
-      this._stat = (path6) => statMethod(path6, { bigint: true });
+      this._stat = (path7) => statMethod(path7, { bigint: true });
     } else {
       this._stat = statMethod;
     }
@@ -109,8 +109,8 @@ var ReaddirpStream = class extends Readable {
         const par = this.parent;
         const fil = par && par.files;
         if (fil && fil.length > 0) {
-          const { path: path6, depth } = par;
-          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path6));
+          const { path: path7, depth } = par;
+          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path7));
           const awaited = await Promise.all(slice);
           for (const entry of awaited) {
             if (!entry)
@@ -150,20 +150,20 @@ var ReaddirpStream = class extends Readable {
       this.reading = false;
     }
   }
-  async _exploreDir(path6, depth) {
+  async _exploreDir(path7, depth) {
     let files;
     try {
-      files = await readdir(path6, this._rdOptions);
+      files = await readdir(path7, this._rdOptions);
     } catch (error) {
       this._onError(error);
     }
-    return { files, depth, path: path6 };
+    return { files, depth, path: path7 };
   }
-  async _formatEntry(dirent, path6) {
+  async _formatEntry(dirent, path7) {
     let entry;
     const basename3 = this._isDirent ? dirent.name : dirent;
     try {
-      const fullPath = presolve(pjoin(path6, basename3));
+      const fullPath = presolve(pjoin(path7, basename3));
       entry = { path: prelative(this._root, fullPath), fullPath, basename: basename3 };
       entry[this._statsProp] = this._isDirent ? dirent : await this._stat(fullPath);
     } catch (err) {
@@ -563,16 +563,16 @@ var delFromSet = (main, prop, item) => {
 };
 var isEmptySet = (val) => val instanceof Set ? val.size === 0 : !val;
 var FsWatchInstances = /* @__PURE__ */ new Map();
-function createFsWatchInstance(path6, options, listener, errHandler, emitRaw) {
+function createFsWatchInstance(path7, options, listener, errHandler, emitRaw) {
   const handleEvent = (rawEvent, evPath) => {
-    listener(path6);
-    emitRaw(rawEvent, evPath, { watchedPath: path6 });
-    if (evPath && path6 !== evPath) {
-      fsWatchBroadcast(sysPath.resolve(path6, evPath), KEY_LISTENERS, sysPath.join(path6, evPath));
+    listener(path7);
+    emitRaw(rawEvent, evPath, { watchedPath: path7 });
+    if (evPath && path7 !== evPath) {
+      fsWatchBroadcast(sysPath.resolve(path7, evPath), KEY_LISTENERS, sysPath.join(path7, evPath));
     }
   };
   try {
-    return fs_watch(path6, {
+    return fs_watch(path7, {
       persistent: options.persistent
     }, handleEvent);
   } catch (error) {
@@ -588,12 +588,12 @@ var fsWatchBroadcast = (fullPath, listenerType, val1, val2, val3) => {
     listener(val1, val2, val3);
   });
 };
-var setFsWatchListener = (path6, fullPath, options, handlers) => {
+var setFsWatchListener = (path7, fullPath, options, handlers) => {
   const { listener, errHandler, rawEmitter } = handlers;
   let cont = FsWatchInstances.get(fullPath);
   let watcher;
   if (!options.persistent) {
-    watcher = createFsWatchInstance(path6, options, listener, errHandler, rawEmitter);
+    watcher = createFsWatchInstance(path7, options, listener, errHandler, rawEmitter);
     if (!watcher)
       return;
     return watcher.close.bind(watcher);
@@ -604,7 +604,7 @@ var setFsWatchListener = (path6, fullPath, options, handlers) => {
     addAndConvert(cont, KEY_RAW, rawEmitter);
   } else {
     watcher = createFsWatchInstance(
-      path6,
+      path7,
       options,
       fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
       errHandler,
@@ -619,7 +619,7 @@ var setFsWatchListener = (path6, fullPath, options, handlers) => {
         cont.watcherUnusable = true;
       if (isWindows && error.code === "EPERM") {
         try {
-          const fd = await open(path6, "r");
+          const fd = await open(path7, "r");
           await fd.close();
           broadcastErr(error);
         } catch (err) {
@@ -650,7 +650,7 @@ var setFsWatchListener = (path6, fullPath, options, handlers) => {
   };
 };
 var FsWatchFileInstances = /* @__PURE__ */ new Map();
-var setFsWatchFileListener = (path6, fullPath, options, handlers) => {
+var setFsWatchFileListener = (path7, fullPath, options, handlers) => {
   const { listener, rawEmitter } = handlers;
   let cont = FsWatchFileInstances.get(fullPath);
   const copts = cont && cont.options;
@@ -672,7 +672,7 @@ var setFsWatchFileListener = (path6, fullPath, options, handlers) => {
         });
         const currmtime = curr.mtimeMs;
         if (curr.size !== prev.size || currmtime > prev.mtimeMs || currmtime === 0) {
-          foreach(cont.listeners, (listener2) => listener2(path6, curr));
+          foreach(cont.listeners, (listener2) => listener2(path7, curr));
         }
       })
     };
@@ -700,13 +700,13 @@ var NodeFsHandler = class {
    * @param listener on fs change
    * @returns closer for the watcher instance
    */
-  _watchWithNodeFs(path6, listener) {
+  _watchWithNodeFs(path7, listener) {
     const opts = this.fsw.options;
-    const directory = sysPath.dirname(path6);
-    const basename3 = sysPath.basename(path6);
+    const directory = sysPath.dirname(path7);
+    const basename3 = sysPath.basename(path7);
     const parent = this.fsw._getWatchedDir(directory);
     parent.add(basename3);
-    const absolutePath = sysPath.resolve(path6);
+    const absolutePath = sysPath.resolve(path7);
     const options = {
       persistent: opts.persistent
     };
@@ -716,12 +716,12 @@ var NodeFsHandler = class {
     if (opts.usePolling) {
       const enableBin = opts.interval !== opts.binaryInterval;
       options.interval = enableBin && isBinaryPath(basename3) ? opts.binaryInterval : opts.interval;
-      closer = setFsWatchFileListener(path6, absolutePath, options, {
+      closer = setFsWatchFileListener(path7, absolutePath, options, {
         listener,
         rawEmitter: this.fsw._emitRaw
       });
     } else {
-      closer = setFsWatchListener(path6, absolutePath, options, {
+      closer = setFsWatchListener(path7, absolutePath, options, {
         listener,
         errHandler: this._boundHandleError,
         rawEmitter: this.fsw._emitRaw
@@ -743,7 +743,7 @@ var NodeFsHandler = class {
     let prevStats = stats;
     if (parent.has(basename3))
       return;
-    const listener = async (path6, newStats) => {
+    const listener = async (path7, newStats) => {
       if (!this.fsw._throttle(THROTTLE_MODE_WATCH, file, 5))
         return;
       if (!newStats || newStats.mtimeMs === 0) {
@@ -757,11 +757,11 @@ var NodeFsHandler = class {
             this.fsw._emit(EV.CHANGE, file, newStats2);
           }
           if ((isMacos || isLinux || isFreeBSD) && prevStats.ino !== newStats2.ino) {
-            this.fsw._closeFile(path6);
+            this.fsw._closeFile(path7);
             prevStats = newStats2;
             const closer2 = this._watchWithNodeFs(file, listener);
             if (closer2)
-              this.fsw._addPathCloser(path6, closer2);
+              this.fsw._addPathCloser(path7, closer2);
           } else {
             prevStats = newStats2;
           }
@@ -793,7 +793,7 @@ var NodeFsHandler = class {
    * @param item basename of this item
    * @returns true if no more processing is needed for this entry.
    */
-  async _handleSymlink(entry, directory, path6, item) {
+  async _handleSymlink(entry, directory, path7, item) {
     if (this.fsw.closed) {
       return;
     }
@@ -803,7 +803,7 @@ var NodeFsHandler = class {
       this.fsw._incrReadyCount();
       let linkPath;
       try {
-        linkPath = await fsrealpath(path6);
+        linkPath = await fsrealpath(path7);
       } catch (e) {
         this.fsw._emitReady();
         return true;
@@ -813,12 +813,12 @@ var NodeFsHandler = class {
       if (dir.has(item)) {
         if (this.fsw._symlinkPaths.get(full) !== linkPath) {
           this.fsw._symlinkPaths.set(full, linkPath);
-          this.fsw._emit(EV.CHANGE, path6, entry.stats);
+          this.fsw._emit(EV.CHANGE, path7, entry.stats);
         }
       } else {
         dir.add(item);
         this.fsw._symlinkPaths.set(full, linkPath);
-        this.fsw._emit(EV.ADD, path6, entry.stats);
+        this.fsw._emit(EV.ADD, path7, entry.stats);
       }
       this.fsw._emitReady();
       return true;
@@ -847,9 +847,9 @@ var NodeFsHandler = class {
         return;
       }
       const item = entry.path;
-      let path6 = sysPath.join(directory, item);
+      let path7 = sysPath.join(directory, item);
       current.add(item);
-      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path6, item)) {
+      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path7, item)) {
         return;
       }
       if (this.fsw.closed) {
@@ -858,8 +858,8 @@ var NodeFsHandler = class {
       }
       if (item === target || !target && !previous.has(item)) {
         this.fsw._incrReadyCount();
-        path6 = sysPath.join(dir, sysPath.relative(dir, path6));
-        this._addToNodeFs(path6, initialAdd, wh, depth + 1);
+        path7 = sysPath.join(dir, sysPath.relative(dir, path7));
+        this._addToNodeFs(path7, initialAdd, wh, depth + 1);
       }
     }).on(EV.ERROR, this._boundHandleError);
     return new Promise((resolve3, reject) => {
@@ -928,13 +928,13 @@ var NodeFsHandler = class {
    * @param depth Child path actually targeted for watch
    * @param target Child path actually targeted for watch
    */
-  async _addToNodeFs(path6, initialAdd, priorWh, depth, target) {
+  async _addToNodeFs(path7, initialAdd, priorWh, depth, target) {
     const ready = this.fsw._emitReady;
-    if (this.fsw._isIgnored(path6) || this.fsw.closed) {
+    if (this.fsw._isIgnored(path7) || this.fsw.closed) {
       ready();
       return false;
     }
-    const wh = this.fsw._getWatchHelpers(path6);
+    const wh = this.fsw._getWatchHelpers(path7);
     if (priorWh) {
       wh.filterPath = (entry) => priorWh.filterPath(entry);
       wh.filterDir = (entry) => priorWh.filterDir(entry);
@@ -950,8 +950,8 @@ var NodeFsHandler = class {
       const follow = this.fsw.options.followSymlinks;
       let closer;
       if (stats.isDirectory()) {
-        const absPath = sysPath.resolve(path6);
-        const targetPath = follow ? await fsrealpath(path6) : path6;
+        const absPath = sysPath.resolve(path7);
+        const targetPath = follow ? await fsrealpath(path7) : path7;
         if (this.fsw.closed)
           return;
         closer = await this._handleDir(wh.watchPath, stats, initialAdd, depth, target, wh, targetPath);
@@ -961,29 +961,29 @@ var NodeFsHandler = class {
           this.fsw._symlinkPaths.set(absPath, targetPath);
         }
       } else if (stats.isSymbolicLink()) {
-        const targetPath = follow ? await fsrealpath(path6) : path6;
+        const targetPath = follow ? await fsrealpath(path7) : path7;
         if (this.fsw.closed)
           return;
         const parent = sysPath.dirname(wh.watchPath);
         this.fsw._getWatchedDir(parent).add(wh.watchPath);
         this.fsw._emit(EV.ADD, wh.watchPath, stats);
-        closer = await this._handleDir(parent, stats, initialAdd, depth, path6, wh, targetPath);
+        closer = await this._handleDir(parent, stats, initialAdd, depth, path7, wh, targetPath);
         if (this.fsw.closed)
           return;
         if (targetPath !== void 0) {
-          this.fsw._symlinkPaths.set(sysPath.resolve(path6), targetPath);
+          this.fsw._symlinkPaths.set(sysPath.resolve(path7), targetPath);
         }
       } else {
         closer = this._handleFile(wh.watchPath, stats, initialAdd);
       }
       ready();
       if (closer)
-        this.fsw._addPathCloser(path6, closer);
+        this.fsw._addPathCloser(path7, closer);
       return false;
     } catch (error) {
       if (this.fsw._handleError(error)) {
         ready();
-        return path6;
+        return path7;
       }
     }
   }
@@ -1026,26 +1026,26 @@ function createPattern(matcher) {
   }
   return () => false;
 }
-function normalizePath(path6) {
-  if (typeof path6 !== "string")
+function normalizePath(path7) {
+  if (typeof path7 !== "string")
     throw new Error("string expected");
-  path6 = sysPath2.normalize(path6);
-  path6 = path6.replace(/\\/g, "/");
+  path7 = sysPath2.normalize(path7);
+  path7 = path7.replace(/\\/g, "/");
   let prepend = false;
-  if (path6.startsWith("//"))
+  if (path7.startsWith("//"))
     prepend = true;
   const DOUBLE_SLASH_RE2 = /\/\//;
-  while (path6.match(DOUBLE_SLASH_RE2))
-    path6 = path6.replace(DOUBLE_SLASH_RE2, "/");
+  while (path7.match(DOUBLE_SLASH_RE2))
+    path7 = path7.replace(DOUBLE_SLASH_RE2, "/");
   if (prepend)
-    path6 = "/" + path6;
-  return path6;
+    path7 = "/" + path7;
+  return path7;
 }
 function matchPatterns(patterns, testString, stats) {
-  const path6 = normalizePath(testString);
+  const path7 = normalizePath(testString);
   for (let index = 0; index < patterns.length; index++) {
     const pattern = patterns[index];
-    if (pattern(path6, stats)) {
+    if (pattern(path7, stats)) {
       return true;
     }
   }
@@ -1085,19 +1085,19 @@ var toUnix = (string) => {
   }
   return str;
 };
-var normalizePathToUnix = (path6) => toUnix(sysPath2.normalize(toUnix(path6)));
-var normalizeIgnored = (cwd = "") => (path6) => {
-  if (typeof path6 === "string") {
-    return normalizePathToUnix(sysPath2.isAbsolute(path6) ? path6 : sysPath2.join(cwd, path6));
+var normalizePathToUnix = (path7) => toUnix(sysPath2.normalize(toUnix(path7)));
+var normalizeIgnored = (cwd = "") => (path7) => {
+  if (typeof path7 === "string") {
+    return normalizePathToUnix(sysPath2.isAbsolute(path7) ? path7 : sysPath2.join(cwd, path7));
   } else {
-    return path6;
+    return path7;
   }
 };
-var getAbsolutePath = (path6, cwd) => {
-  if (sysPath2.isAbsolute(path6)) {
-    return path6;
+var getAbsolutePath = (path7, cwd) => {
+  if (sysPath2.isAbsolute(path7)) {
+    return path7;
   }
-  return sysPath2.join(cwd, path6);
+  return sysPath2.join(cwd, path7);
 };
 var EMPTY_SET = Object.freeze(/* @__PURE__ */ new Set());
 var DirEntry = class {
@@ -1152,10 +1152,10 @@ var DirEntry = class {
 var STAT_METHOD_F = "stat";
 var STAT_METHOD_L = "lstat";
 var WatchHelper = class {
-  constructor(path6, follow, fsw) {
+  constructor(path7, follow, fsw) {
     this.fsw = fsw;
-    const watchPath = path6;
-    this.path = path6 = path6.replace(REPLACER_RE, "");
+    const watchPath = path7;
+    this.path = path7 = path7.replace(REPLACER_RE, "");
     this.watchPath = watchPath;
     this.fullWatchPath = sysPath2.resolve(watchPath);
     this.dirParts = [];
@@ -1277,20 +1277,20 @@ var FSWatcher = class extends EventEmitter {
     this._closePromise = void 0;
     let paths = unifyPaths(paths_);
     if (cwd) {
-      paths = paths.map((path6) => {
-        const absPath = getAbsolutePath(path6, cwd);
+      paths = paths.map((path7) => {
+        const absPath = getAbsolutePath(path7, cwd);
         return absPath;
       });
     }
-    paths.forEach((path6) => {
-      this._removeIgnoredPath(path6);
+    paths.forEach((path7) => {
+      this._removeIgnoredPath(path7);
     });
     this._userIgnored = void 0;
     if (!this._readyCount)
       this._readyCount = 0;
     this._readyCount += paths.length;
-    Promise.all(paths.map(async (path6) => {
-      const res = await this._nodeFsHandler._addToNodeFs(path6, !_internal, void 0, 0, _origAdd);
+    Promise.all(paths.map(async (path7) => {
+      const res = await this._nodeFsHandler._addToNodeFs(path7, !_internal, void 0, 0, _origAdd);
       if (res)
         this._emitReady();
       return res;
@@ -1312,17 +1312,17 @@ var FSWatcher = class extends EventEmitter {
       return this;
     const paths = unifyPaths(paths_);
     const { cwd } = this.options;
-    paths.forEach((path6) => {
-      if (!sysPath2.isAbsolute(path6) && !this._closers.has(path6)) {
+    paths.forEach((path7) => {
+      if (!sysPath2.isAbsolute(path7) && !this._closers.has(path7)) {
         if (cwd)
-          path6 = sysPath2.join(cwd, path6);
-        path6 = sysPath2.resolve(path6);
+          path7 = sysPath2.join(cwd, path7);
+        path7 = sysPath2.resolve(path7);
       }
-      this._closePath(path6);
-      this._addIgnoredPath(path6);
-      if (this._watched.has(path6)) {
+      this._closePath(path7);
+      this._addIgnoredPath(path7);
+      if (this._watched.has(path7)) {
         this._addIgnoredPath({
-          path: path6,
+          path: path7,
           recursive: true
         });
       }
@@ -1386,38 +1386,38 @@ var FSWatcher = class extends EventEmitter {
    * @param stats arguments to be passed with event
    * @returns the error if defined, otherwise the value of the FSWatcher instance's `closed` flag
    */
-  async _emit(event, path6, stats) {
+  async _emit(event, path7, stats) {
     if (this.closed)
       return;
     const opts = this.options;
     if (isWindows)
-      path6 = sysPath2.normalize(path6);
+      path7 = sysPath2.normalize(path7);
     if (opts.cwd)
-      path6 = sysPath2.relative(opts.cwd, path6);
-    const args = [path6];
+      path7 = sysPath2.relative(opts.cwd, path7);
+    const args = [path7];
     if (stats != null)
       args.push(stats);
     const awf = opts.awaitWriteFinish;
     let pw;
-    if (awf && (pw = this._pendingWrites.get(path6))) {
+    if (awf && (pw = this._pendingWrites.get(path7))) {
       pw.lastChange = /* @__PURE__ */ new Date();
       return this;
     }
     if (opts.atomic) {
       if (event === EVENTS.UNLINK) {
-        this._pendingUnlinks.set(path6, [event, ...args]);
+        this._pendingUnlinks.set(path7, [event, ...args]);
         setTimeout(() => {
-          this._pendingUnlinks.forEach((entry, path7) => {
+          this._pendingUnlinks.forEach((entry, path8) => {
             this.emit(...entry);
             this.emit(EVENTS.ALL, ...entry);
-            this._pendingUnlinks.delete(path7);
+            this._pendingUnlinks.delete(path8);
           });
         }, typeof opts.atomic === "number" ? opts.atomic : 100);
         return this;
       }
-      if (event === EVENTS.ADD && this._pendingUnlinks.has(path6)) {
+      if (event === EVENTS.ADD && this._pendingUnlinks.has(path7)) {
         event = EVENTS.CHANGE;
-        this._pendingUnlinks.delete(path6);
+        this._pendingUnlinks.delete(path7);
       }
     }
     if (awf && (event === EVENTS.ADD || event === EVENTS.CHANGE) && this._readyEmitted) {
@@ -1435,16 +1435,16 @@ var FSWatcher = class extends EventEmitter {
           this.emitWithAll(event, args);
         }
       };
-      this._awaitWriteFinish(path6, awf.stabilityThreshold, event, awfEmit);
+      this._awaitWriteFinish(path7, awf.stabilityThreshold, event, awfEmit);
       return this;
     }
     if (event === EVENTS.CHANGE) {
-      const isThrottled = !this._throttle(EVENTS.CHANGE, path6, 50);
+      const isThrottled = !this._throttle(EVENTS.CHANGE, path7, 50);
       if (isThrottled)
         return this;
     }
     if (opts.alwaysStat && stats === void 0 && (event === EVENTS.ADD || event === EVENTS.ADD_DIR || event === EVENTS.CHANGE)) {
-      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path6) : path6;
+      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path7) : path7;
       let stats2;
       try {
         stats2 = await stat3(fullPath);
@@ -1475,23 +1475,23 @@ var FSWatcher = class extends EventEmitter {
    * @param timeout duration of time to suppress duplicate actions
    * @returns tracking object or false if action should be suppressed
    */
-  _throttle(actionType, path6, timeout) {
+  _throttle(actionType, path7, timeout) {
     if (!this._throttled.has(actionType)) {
       this._throttled.set(actionType, /* @__PURE__ */ new Map());
     }
     const action = this._throttled.get(actionType);
     if (!action)
       throw new Error("invalid throttle");
-    const actionPath = action.get(path6);
+    const actionPath = action.get(path7);
     if (actionPath) {
       actionPath.count++;
       return false;
     }
     let timeoutObject;
     const clear = () => {
-      const item = action.get(path6);
+      const item = action.get(path7);
       const count = item ? item.count : 0;
-      action.delete(path6);
+      action.delete(path7);
       clearTimeout(timeoutObject);
       if (item)
         clearTimeout(item.timeoutObject);
@@ -1499,7 +1499,7 @@ var FSWatcher = class extends EventEmitter {
     };
     timeoutObject = setTimeout(clear, timeout);
     const thr = { timeoutObject, clear, count: 0 };
-    action.set(path6, thr);
+    action.set(path7, thr);
     return thr;
   }
   _incrReadyCount() {
@@ -1513,44 +1513,44 @@ var FSWatcher = class extends EventEmitter {
    * @param event
    * @param awfEmit Callback to be called when ready for event to be emitted.
    */
-  _awaitWriteFinish(path6, threshold, event, awfEmit) {
+  _awaitWriteFinish(path7, threshold, event, awfEmit) {
     const awf = this.options.awaitWriteFinish;
     if (typeof awf !== "object")
       return;
     const pollInterval = awf.pollInterval;
     let timeoutHandler;
-    let fullPath = path6;
-    if (this.options.cwd && !sysPath2.isAbsolute(path6)) {
-      fullPath = sysPath2.join(this.options.cwd, path6);
+    let fullPath = path7;
+    if (this.options.cwd && !sysPath2.isAbsolute(path7)) {
+      fullPath = sysPath2.join(this.options.cwd, path7);
     }
     const now = /* @__PURE__ */ new Date();
     const writes = this._pendingWrites;
     function awaitWriteFinishFn(prevStat) {
       statcb(fullPath, (err, curStat) => {
-        if (err || !writes.has(path6)) {
+        if (err || !writes.has(path7)) {
           if (err && err.code !== "ENOENT")
             awfEmit(err);
           return;
         }
         const now2 = Number(/* @__PURE__ */ new Date());
         if (prevStat && curStat.size !== prevStat.size) {
-          writes.get(path6).lastChange = now2;
+          writes.get(path7).lastChange = now2;
         }
-        const pw = writes.get(path6);
+        const pw = writes.get(path7);
         const df = now2 - pw.lastChange;
         if (df >= threshold) {
-          writes.delete(path6);
+          writes.delete(path7);
           awfEmit(void 0, curStat);
         } else {
           timeoutHandler = setTimeout(awaitWriteFinishFn, pollInterval, curStat);
         }
       });
     }
-    if (!writes.has(path6)) {
-      writes.set(path6, {
+    if (!writes.has(path7)) {
+      writes.set(path7, {
         lastChange: now,
         cancelWait: () => {
-          writes.delete(path6);
+          writes.delete(path7);
           clearTimeout(timeoutHandler);
           return event;
         }
@@ -1561,8 +1561,8 @@ var FSWatcher = class extends EventEmitter {
   /**
    * Determines whether user has asked to ignore this path.
    */
-  _isIgnored(path6, stats) {
-    if (this.options.atomic && DOT_RE.test(path6))
+  _isIgnored(path7, stats) {
+    if (this.options.atomic && DOT_RE.test(path7))
       return true;
     if (!this._userIgnored) {
       const { cwd } = this.options;
@@ -1572,17 +1572,17 @@ var FSWatcher = class extends EventEmitter {
       const list = [...ignoredPaths.map(normalizeIgnored(cwd)), ...ignored];
       this._userIgnored = anymatch(list, void 0);
     }
-    return this._userIgnored(path6, stats);
+    return this._userIgnored(path7, stats);
   }
-  _isntIgnored(path6, stat4) {
-    return !this._isIgnored(path6, stat4);
+  _isntIgnored(path7, stat4) {
+    return !this._isIgnored(path7, stat4);
   }
   /**
    * Provides a set of common helpers and properties relating to symlink handling.
    * @param path file or directory pattern being watched
    */
-  _getWatchHelpers(path6) {
-    return new WatchHelper(path6, this.options.followSymlinks, this);
+  _getWatchHelpers(path7) {
+    return new WatchHelper(path7, this.options.followSymlinks, this);
   }
   // Directory helpers
   // -----------------
@@ -1614,63 +1614,63 @@ var FSWatcher = class extends EventEmitter {
    * @param item      base path of item/directory
    */
   _remove(directory, item, isDirectory) {
-    const path6 = sysPath2.join(directory, item);
-    const fullPath = sysPath2.resolve(path6);
-    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path6) || this._watched.has(fullPath);
-    if (!this._throttle("remove", path6, 100))
+    const path7 = sysPath2.join(directory, item);
+    const fullPath = sysPath2.resolve(path7);
+    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path7) || this._watched.has(fullPath);
+    if (!this._throttle("remove", path7, 100))
       return;
     if (!isDirectory && this._watched.size === 1) {
       this.add(directory, item, true);
     }
-    const wp = this._getWatchedDir(path6);
+    const wp = this._getWatchedDir(path7);
     const nestedDirectoryChildren = wp.getChildren();
-    nestedDirectoryChildren.forEach((nested) => this._remove(path6, nested));
+    nestedDirectoryChildren.forEach((nested) => this._remove(path7, nested));
     const parent = this._getWatchedDir(directory);
     const wasTracked = parent.has(item);
     parent.remove(item);
     if (this._symlinkPaths.has(fullPath)) {
       this._symlinkPaths.delete(fullPath);
     }
-    let relPath = path6;
+    let relPath = path7;
     if (this.options.cwd)
-      relPath = sysPath2.relative(this.options.cwd, path6);
+      relPath = sysPath2.relative(this.options.cwd, path7);
     if (this.options.awaitWriteFinish && this._pendingWrites.has(relPath)) {
       const event = this._pendingWrites.get(relPath).cancelWait();
       if (event === EVENTS.ADD)
         return;
     }
-    this._watched.delete(path6);
+    this._watched.delete(path7);
     this._watched.delete(fullPath);
     const eventName = isDirectory ? EVENTS.UNLINK_DIR : EVENTS.UNLINK;
-    if (wasTracked && !this._isIgnored(path6))
-      this._emit(eventName, path6);
-    this._closePath(path6);
+    if (wasTracked && !this._isIgnored(path7))
+      this._emit(eventName, path7);
+    this._closePath(path7);
   }
   /**
    * Closes all watchers for a path
    */
-  _closePath(path6) {
-    this._closeFile(path6);
-    const dir = sysPath2.dirname(path6);
-    this._getWatchedDir(dir).remove(sysPath2.basename(path6));
+  _closePath(path7) {
+    this._closeFile(path7);
+    const dir = sysPath2.dirname(path7);
+    this._getWatchedDir(dir).remove(sysPath2.basename(path7));
   }
   /**
    * Closes only file-specific watchers
    */
-  _closeFile(path6) {
-    const closers = this._closers.get(path6);
+  _closeFile(path7) {
+    const closers = this._closers.get(path7);
     if (!closers)
       return;
     closers.forEach((closer) => closer());
-    this._closers.delete(path6);
+    this._closers.delete(path7);
   }
-  _addPathCloser(path6, closer) {
+  _addPathCloser(path7, closer) {
     if (!closer)
       return;
-    let list = this._closers.get(path6);
+    let list = this._closers.get(path7);
     if (!list) {
       list = [];
-      this._closers.set(path6, list);
+      this._closers.set(path7, list);
     }
     list.push(closer);
   }
@@ -2157,8 +2157,19 @@ var TranscriptTailer = class {
       }
       return;
     }
+    const hasTelemetry = parsed.type === "PLANNER_RESPONSE" || typeof parsed.input_tokens === "number" || typeof parsed.cache_read_tokens === "number" || typeof parsed.output_tokens === "number" || typeof parsed.thinking === "string";
+    let agent = hasTelemetry ? this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+      stepIndex: parsed.step_index,
+      model: parsed.model,
+      inputTokens: parsed.input_tokens,
+      cacheReadTokens: parsed.cache_read_tokens,
+      outputTokens: parsed.output_tokens,
+      thinking: parsed.thinking
+    }) : void 0;
     if (!Array.isArray(parsed.tool_calls) || parsed.tool_calls.length === 0) return;
-    const agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model);
+    if (!agent) {
+      agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model);
+    }
     const root = this.getWorkspaceRoot();
     const kind = parsed.status === "RUNNING" || parsed.status === "PENDING" ? "tool_start" : "tool_end";
     for (const tc of parsed.tool_calls) {
@@ -2180,6 +2191,15 @@ var TranscriptTailer = class {
           commandLine,
           toolSummary
         });
+        this.subagentRegistry?.recordTimelineEvent({
+          timestamp: Date.now(),
+          agentId: agent.id,
+          agentRole: agent.role,
+          agentColor: agent.color,
+          kind: "tool",
+          title: `Run: ${toolSummary}`,
+          ...commandLine ? { detail: commandLine } : {}
+        });
         cursor.pendingCommandIds.push(entry.id);
         continue;
       }
@@ -2191,6 +2211,8 @@ var TranscriptTailer = class {
           ev.agentRole = agent.role;
           if (agent.model) ev.agentModel = agent.model;
           ev.agentColor = agent.color;
+          const verb = ev.action === "reading" ? "Read" : ev.action === "creating" ? "Created" : "Modified";
+          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb);
         }
         this.onEvent(ev);
       }
@@ -2442,11 +2464,11 @@ Diff.prototype = {
       }
     }
   },
-  addToPath: function addToPath(path6, added, removed, oldPosInc, options) {
-    var last = path6.lastComponent;
+  addToPath: function addToPath(path7, added, removed, oldPosInc, options) {
+    var last = path7.lastComponent;
     if (last && !options.oneChangePerToken && last.added === added && last.removed === removed) {
       return {
-        oldPos: path6.oldPos + oldPosInc,
+        oldPos: path7.oldPos + oldPosInc,
         lastComponent: {
           count: last.count + 1,
           added,
@@ -2456,7 +2478,7 @@ Diff.prototype = {
       };
     } else {
       return {
-        oldPos: path6.oldPos + oldPosInc,
+        oldPos: path7.oldPos + oldPosInc,
         lastComponent: {
           count: 1,
           added,
@@ -3159,6 +3181,54 @@ var DiffEngine = class {
   }
 };
 
+// src/worker/file-actions.ts
+import { execFile as execFile2 } from "node:child_process";
+import path4 from "node:path";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
+async function openFileInOrca(orca, workspaceId, workspaceRoot, relPath) {
+  if (!workspaceId || !workspaceRoot) {
+    return { opened: false, error: "No active workspace" };
+  }
+  const absPath = path4.resolve(workspaceRoot, relPath);
+  if (!isInsideWorkspace(absPath, workspaceRoot)) {
+    return { opened: false, error: "Path outside workspace" };
+  }
+  try {
+    await orca.host.call("editor.open", {
+      workspaceId,
+      path: absPath
+    });
+    return { opened: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { opened: false, error: message };
+  }
+}
+async function revertWorkspaceFile(workspaceRoot, relPath) {
+  if (!workspaceRoot) {
+    return { reverted: false, error: "No active workspace" };
+  }
+  const absPath = path4.resolve(workspaceRoot, relPath);
+  if (!isInsideWorkspace(absPath, workspaceRoot)) {
+    return { reverted: false, error: "Path outside workspace" };
+  }
+  const posixRel = toWorkspaceRelative(absPath, workspaceRoot);
+  if (!posixRel || posixRel === ".git" || posixRel.startsWith(".git/")) {
+    return { reverted: false, error: "Protected git path" };
+  }
+  try {
+    await execFileAsync2("git", ["checkout", "--", posixRel], {
+      cwd: workspaceRoot,
+      windowsHide: true
+    });
+    return { reverted: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { reverted: false, error: message };
+  }
+}
+
 // src/worker/ipc-bridge.ts
 var IpcBridge = class {
   constructor(deps) {
@@ -3190,6 +3260,13 @@ var IpcBridge = class {
           lastModifiedFile: stateMachine.getLastModifiedFile(),
           agents: this.deps.getAgents(),
           commands: this.deps.getCommands(),
+          tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+            contextTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            totalTurns: 0
+          },
+          timeline: this.deps.getTimeline?.() ?? [],
           settings: getSettings()
         };
       })
@@ -3254,6 +3331,26 @@ var IpcBridge = class {
         spawned: this.deps.testNativePopup()
       }))
     );
+    this.disposables.push(
+      orca.panels.handle("openInEditor", async (input) => {
+        if (!this.deps.openInEditor) {
+          return { opened: false, error: "Not supported" };
+        }
+        return this.deps.openInEditor(input.path);
+      })
+    );
+    this.disposables.push(
+      orca.panels.handle("revertFile", async (input) => {
+        if (!this.deps.revertFile) {
+          return { reverted: false, error: "Not supported" };
+        }
+        const res = await this.deps.revertFile(input.path);
+        if (res.reverted) {
+          this.scheduleDelta(true);
+        }
+        return res;
+      })
+    );
   }
   scheduleDelta(treeChanged = false) {
     if (treeChanged) this.pendingTreeChanged = true;
@@ -3270,7 +3367,14 @@ var IpcBridge = class {
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
-      commands: this.deps.getCommands()
+      commands: this.deps.getCommands(),
+      tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+        contextTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTurns: 0
+      },
+      timeline: this.deps.getTimeline?.() ?? []
     };
     if (this.pendingTreeChanged) {
       payload.treeChanged = true;
@@ -3291,6 +3395,13 @@ var IpcBridge = class {
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
       commands: this.deps.getCommands(),
+      tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+        contextTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTurns: 0
+      },
+      timeline: this.deps.getTimeline?.() ?? [],
       settings: getSettings()
     };
     orca.panels.post("workspace:switched", snapshot);
@@ -3308,10 +3419,10 @@ var IpcBridge = class {
 };
 
 // src/worker/native-popup-manager.ts
-import { execFile as execFile2 } from "node:child_process";
+import { execFile as execFile3 } from "node:child_process";
 import fs3 from "node:fs";
 import os2 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 function escapePsSingleQuotes(value) {
   return value.replace(/'/g, "''");
 }
@@ -3429,13 +3540,13 @@ function encodePowerShellUtf16(script) {
 }
 function defaultLaunchPopup(slot, title, encodedCommand, onDone) {
   const wtArgs = buildWtArgs(slot, title, encodedCommand);
-  execFile2("wt.exe", wtArgs, { windowsHide: true }, (err) => {
+  execFile3("wt.exe", wtArgs, { windowsHide: true }, (err) => {
     if (!err) {
       onDone(true);
       return;
     }
     const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-EncodedCommand','${encodedCommand}' -WindowStyle Normal`;
-    execFile2(
+    execFile3(
       "powershell.exe",
       ["-NoProfile", "-WindowStyle", "Hidden", "-Command", launcherCmd],
       { windowsHide: true },
@@ -3517,7 +3628,7 @@ var NativePopupManager = class {
     if (!this.enabled) return false;
     const slot = this.allocateSlot();
     if (slot === null) return false;
-    const pidFilePath = path4.join(os2.tmpdir(), `ag-live-pane-${slot}.pid`);
+    const pidFilePath = path5.join(os2.tmpdir(), `ag-live-pane-${slot}.pid`);
     const script = buildPowerShellPopupScript({
       title,
       subtitle,
@@ -3769,6 +3880,133 @@ var FileStateMachine = class {
   }
 };
 
+// src/worker/status-notifier.ts
+var STATUS_ITEM_ID = "live-status";
+var MAX_STATUS_TEXT_LEN = 64;
+var MAX_TOOLTIP_LEN = 256;
+function formatCompactTokens(n) {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+function truncateText(text, maxLen) {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 3)}...`;
+}
+var StatusBarUpdater = class {
+  constructor(orca, debounceMs = 500) {
+    this.orca = orca;
+    this.debounceMs = debounceMs;
+  }
+  timer = null;
+  lastPayloadKey = "";
+  schedule(agents, metrics, activeFile) {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.flush(agents, metrics, activeFile);
+    }, this.debounceMs);
+  }
+  async flush(agents, metrics, activeFile) {
+    const working = agents.filter((a) => a.status === "working");
+    const workingCount = working.length;
+    const ctxLabel = formatCompactTokens(metrics.contextTokens);
+    let rawText = "Antigravity Idle";
+    let tone = "neutral";
+    if (workingCount > 0) {
+      tone = "accent";
+      const filePart = activeFile ? ` \xB7 ${activeFile.split("/").pop() ?? activeFile}` : "";
+      rawText = metrics.contextTokens > 0 ? `${workingCount} working \xB7 ${ctxLabel} ctx${filePart}` : `${workingCount} working${filePart}`;
+    } else if (metrics.totalTurns > 0 || metrics.contextTokens > 0) {
+      rawText = `Idle \xB7 ${ctxLabel} ctx \xB7 ${metrics.totalTurns}t`;
+    }
+    const text = truncateText(rawText, MAX_STATUS_TEXT_LEN);
+    const workingNames = working.map((a) => a.role).join(", ") || "None";
+    const tooltip = truncateText(
+      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} | Cache: ${metrics.cacheReadTokens.toLocaleString()} | Output: ${metrics.outputTokens.toLocaleString()}`,
+      MAX_TOOLTIP_LEN
+    );
+    const payloadKey = `${tone}|${text}|${tooltip}`;
+    if (payloadKey === this.lastPayloadKey) return;
+    this.lastPayloadKey = payloadKey;
+    try {
+      await this.orca.host.call("statusBar.update", {
+        id: STATUS_ITEM_ID,
+        text,
+        icon: "activity",
+        tone,
+        tooltip,
+        visible: true
+      });
+    } catch {
+    }
+  }
+  dispose() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+};
+var SmartNotifier = class {
+  constructor(orca, cooldownMs = 1e4, minRunDurationMs = 2e4) {
+    this.orca = orca;
+    this.cooldownMs = cooldownMs;
+    this.minRunDurationMs = minRunDurationMs;
+  }
+  lastGuardedAt = /* @__PURE__ */ new Map();
+  workingStartedAt = null;
+  lastStatusNotifyAt = null;
+  async notifyGuardedPath(relPath, agentRole, now = Date.now()) {
+    const prev = this.lastGuardedAt.get(relPath);
+    if (prev !== void 0 && now - prev < this.cooldownMs) return false;
+    this.lastGuardedAt.set(relPath, now);
+    const prefix = agentRole ? `[${agentRole}] ` : "";
+    try {
+      await this.orca.host.call("notifications.show", {
+        title: "Guarded Path Touched",
+        body: `${prefix}${relPath}`
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async onAgentStatusChanged(state, agentName, now = Date.now()) {
+    if (state === "working") {
+      if (this.workingStartedAt === null) {
+        this.workingStartedAt = now;
+      }
+      return false;
+    }
+    const startedAt = this.workingStartedAt;
+    if (state === "done") {
+      this.workingStartedAt = null;
+      if (startedAt === null || now - startedAt < this.minRunDurationMs) {
+        return false;
+      }
+    } else if (state === "blocked") {
+      this.workingStartedAt = null;
+    } else {
+      return false;
+    }
+    if (this.lastStatusNotifyAt !== null && now - this.lastStatusNotifyAt < this.cooldownMs) {
+      return false;
+    }
+    this.lastStatusNotifyAt = now;
+    const elapsedSec = startedAt !== null ? Math.round((now - startedAt) / 1e3) : 0;
+    const label = agentName ? `${agentName} ` : "Agent ";
+    const title = state === "blocked" ? "Antigravity Blocked" : "Antigravity Finished";
+    const body = state === "blocked" ? `${label}needs input or approval.` : `${label}completed after ${elapsedSec}s.`;
+    try {
+      await this.orca.host.call("notifications.show", { title, body });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+};
+
 // src/worker/subagent-registry.ts
 var MAIN_COLOR = "#f59e0b";
 var SUBAGENT_PALETTE = [
@@ -3786,6 +4024,7 @@ var SUBAGENT_PALETTE = [
   // Orange
 ];
 var UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+var MAX_TIMELINE_EVENTS = 50;
 var SubagentRegistry = class {
   constructor(idleTimeoutMs = 8e3, onChange) {
     this.idleTimeoutMs = idleTimeoutMs;
@@ -3794,8 +4033,12 @@ var SubagentRegistry = class {
   agents = /* @__PURE__ */ new Map();
   pendingInvokes = [];
   idleTimers = /* @__PURE__ */ new Map();
+  seenSteps = /* @__PURE__ */ new Set();
+  touchedFilesByAgent = /* @__PURE__ */ new Map();
+  timeline = [];
   mainConvId = null;
   subagentCounter = 0;
+  timelineCounter = 0;
   ensureAgent(convId, isMainHint = false) {
     const existing = this.agents.get(convId);
     if (existing) return existing;
@@ -3825,7 +4068,13 @@ var SubagentRegistry = class {
       color,
       isMain,
       status: "idle",
-      lastActivityAt: now
+      lastActivityAt: now,
+      startedAt: now,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      turns: 0,
+      filesTouched: 0
     };
     this.agents.set(convId, info);
     return info;
@@ -3859,6 +4108,7 @@ var SubagentRegistry = class {
       return existing;
     }
     this.subagentCounter += 1;
+    const now = Date.now();
     const info = {
       id: targetConvId,
       role: pending.role || `Subagent #${this.subagentCounter}`,
@@ -3867,10 +4117,25 @@ var SubagentRegistry = class {
       color: SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length],
       isMain: false,
       status: "working",
-      lastActivityAt: Date.now()
+      lastActivityAt: now,
+      startedAt: now,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      turns: 0,
+      filesTouched: 0
     };
     this.agents.set(targetConvId, info);
     this.scheduleIdle(targetConvId);
+    this.recordTimelineEvent({
+      timestamp: now,
+      agentId: info.id,
+      agentRole: info.role,
+      agentColor: info.color,
+      kind: "status",
+      title: `Spawned ${info.role}`,
+      ...info.model ? { detail: info.model } : {}
+    });
     this.onChange?.();
     return info;
   }
@@ -3883,6 +4148,115 @@ var SubagentRegistry = class {
     }
     this.scheduleIdle(convId);
     return info;
+  }
+  recordTurnMetrics(convId, opts) {
+    const info = this.touchAgent(convId, opts.model);
+    if (typeof opts.thinking === "string") {
+      const cleaned = opts.thinking.replace(/\s+/g, " ").trim();
+      if (cleaned) {
+        info.lastThinking = cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
+      }
+    }
+    if (typeof opts.stepIndex === "number") {
+      const stepKey = `${convId}:${opts.stepIndex}`;
+      if (this.seenSteps.has(stepKey)) {
+        return info;
+      }
+      this.seenSteps.add(stepKey);
+    }
+    const hasTokenData = typeof opts.inputTokens === "number" || typeof opts.cacheReadTokens === "number" || typeof opts.outputTokens === "number";
+    if (hasTokenData) {
+      info.turns += 1;
+      if (typeof opts.inputTokens === "number" && opts.inputTokens >= 0) {
+        info.inputTokens = opts.inputTokens;
+      }
+      if (typeof opts.cacheReadTokens === "number" && opts.cacheReadTokens >= 0) {
+        info.cacheReadTokens += opts.cacheReadTokens;
+      }
+      if (typeof opts.outputTokens === "number" && opts.outputTokens >= 0) {
+        info.outputTokens += opts.outputTokens;
+      }
+    }
+    if (info.lastThinking) {
+      this.recordTimelineEvent({
+        timestamp: Date.now(),
+        agentId: info.id,
+        agentRole: info.role,
+        agentColor: info.color,
+        kind: "thinking",
+        title: info.lastThinking
+      });
+    }
+    this.onChange?.();
+    return info;
+  }
+  recordFileTouch(convId, relPath, verb = "Modified") {
+    const info = this.ensureAgent(convId);
+    let set = this.touchedFilesByAgent.get(convId);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      this.touchedFilesByAgent.set(convId, set);
+    }
+    set.add(relPath);
+    info.filesTouched = set.size;
+    this.recordTimelineEvent({
+      timestamp: Date.now(),
+      agentId: info.id,
+      agentRole: info.role,
+      agentColor: info.color,
+      kind: "file",
+      title: `${verb} ${relPath}`
+    });
+  }
+  recordTimelineEvent(ev) {
+    this.timelineCounter += 1;
+    const item = {
+      id: `tl-${this.timelineCounter}`,
+      timestamp: ev.timestamp,
+      agentId: ev.agentId,
+      agentRole: ev.agentRole,
+      agentColor: ev.agentColor,
+      kind: ev.kind,
+      title: ev.title,
+      ...ev.detail ? { detail: ev.detail } : {}
+    };
+    this.timeline.unshift(item);
+    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
+      this.timeline.length = MAX_TIMELINE_EVENTS;
+    }
+  }
+  getTokenMetrics() {
+    let contextTokens = 0;
+    let cacheReadTokens = 0;
+    let outputTokens = 0;
+    let totalTurns = 0;
+    const main = this.mainConvId ? this.agents.get(this.mainConvId) : void 0;
+    if (main) {
+      contextTokens = main.inputTokens;
+    }
+    let latestInput = 0;
+    let latestActivity = -1;
+    for (const a of this.agents.values()) {
+      cacheReadTokens += a.cacheReadTokens;
+      outputTokens += a.outputTokens;
+      totalTurns += a.turns;
+      if (a.lastActivityAt > latestActivity && a.inputTokens > 0) {
+        latestActivity = a.lastActivityAt;
+        latestInput = a.inputTokens;
+      }
+    }
+    if (!main) {
+      contextTokens = latestInput;
+    }
+    return {
+      contextTokens,
+      cacheReadTokens,
+      outputTokens,
+      totalTurns
+    };
+  }
+  getTimeline() {
+    return this.timeline.map((t) => ({ ...t }));
   }
   scheduleIdle(convId) {
     const prev = this.idleTimers.get(convId);
@@ -3908,8 +4282,12 @@ var SubagentRegistry = class {
     this.idleTimers.clear();
     this.agents.clear();
     this.pendingInvokes.length = 0;
+    this.seenSteps.clear();
+    this.touchedFilesByAgent.clear();
+    this.timeline.length = 0;
     this.mainConvId = null;
     this.subagentCounter = 0;
+    this.timelineCounter = 0;
   }
   dispose() {
     this.reset();
@@ -3918,7 +4296,7 @@ var SubagentRegistry = class {
 
 // src/worker/workspace-tree.ts
 import fs4 from "node:fs/promises";
-import path5 from "node:path";
+import path6 from "node:path";
 var IGNORED_NAMES = /* @__PURE__ */ new Set([
   ".git",
   "node_modules",
@@ -3945,7 +4323,7 @@ async function scanDir(dirPath, relBase, depth) {
     if (IGNORED_NAMES.has(entry.name)) continue;
     const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      const children = await scanDir(path5.join(dirPath, entry.name), relPath, depth + 1);
+      const children = await scanDir(path6.join(dirPath, entry.name), relPath, depth + 1);
       dirs.push({
         name: entry.name,
         relPath,
@@ -3975,6 +4353,7 @@ async function buildWorkspaceTree(workspaceRoot) {
 var SETTINGS_STORAGE_KEY = "antigravity-live-explorer.settings";
 var cleanupFn = null;
 async function activate(orca) {
+  let workspaceId = null;
   let workspaceRoot = null;
   let workspaceName = null;
   let branch = null;
@@ -4003,6 +4382,8 @@ async function activate(orca) {
   } catch {
   }
   const diffEngine = new DiffEngine();
+  const statusBarUpdater = new StatusBarUpdater(orca);
+  const smartNotifier = new SmartNotifier(orca);
   let ipcBridge = null;
   const lastPopupAt = /* @__PURE__ */ new Map();
   const popupManager = new NativePopupManager({
@@ -4012,6 +4393,7 @@ async function activate(orca) {
   });
   const subagentRegistry = new SubagentRegistry(8e3, () => {
     ipcBridge?.scheduleDelta(false);
+    syncStatusBar();
   });
   const commandStore = new CommandStore(3e4, () => {
     ipcBridge?.scheduleDelta(false);
@@ -4020,8 +4402,16 @@ async function activate(orca) {
     settings,
     onChange: () => {
       ipcBridge?.scheduleDelta(false);
+      syncStatusBar();
     }
   });
+  function syncStatusBar() {
+    statusBarUpdater.schedule(
+      subagentRegistry.getAgents(),
+      subagentRegistry.getTokenMetrics(),
+      stateMachine.getLastModifiedFile()
+    );
+  }
   const maybeSpawnCodePopup = async (ev) => {
     if (!workspaceRoot || !settings.nativePopupsEnabled) return;
     const isMutating = ev.action === "writing" || ev.action === "creating" || ev.action === "recently_modified";
@@ -4058,6 +4448,9 @@ async function activate(orca) {
   const handleEvent = (ev) => {
     if (workspaceRoot && (ev.kind === "tool_start" || ev.action === "reading")) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
+    }
+    if (ev.action !== "reading" && isGuardedPath(ev.relPath, settings.guardedPaths)) {
+      void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
     void maybeSpawnCodePopup(ev);
@@ -4100,18 +4493,28 @@ async function activate(orca) {
     },
     getAgents: () => subagentRegistry.getAgents(),
     getCommands: () => commandStore.getCommands(),
+    getTokenMetrics: () => subagentRegistry.getTokenMetrics(),
+    getTimeline: () => subagentRegistry.getTimeline(),
     clearCompletedCommands: () => commandStore.clearCompleted(),
     killNativePopups: () => popupManager.killAll(),
-    testNativePopup: () => popupManager.spawnTestPopup()
+    testNativePopup: () => popupManager.spawnTestPopup(),
+    openInEditor: (relPath) => openFileInOrca(orca, workspaceId, workspaceRoot, relPath),
+    revertFile: async (relPath) => {
+      const res = await revertWorkspaceFile(workspaceRoot, relPath);
+      if (res.reverted && workspaceRoot) {
+        await diffEngine.captureBaseline(workspaceRoot, relPath);
+      }
+      return res;
+    }
   });
   ipcBridge.registerHandlers();
   hookAdapter.start();
   await tailer.start();
-  const resolveActiveWorkspace = async (workspaceId) => {
+  const resolveActiveWorkspace = async (workspaceId2) => {
     try {
       const listRes = await orca.host.call("workspace.list");
       const workspaces = listRes.workspaces ?? [];
-      let match = workspaceId ? workspaces.find((w) => w.id === workspaceId) : void 0;
+      let match = workspaceId2 ? workspaces.find((w) => w.id === workspaceId2) : void 0;
       if (!match) {
         const ctx = await orca.host.call("workspace.readContext");
         if (ctx?.workspaceId) {
@@ -4121,9 +4524,11 @@ async function activate(orca) {
       if (!match) {
         match = workspaces.find((w) => !w.hostId || w.hostId === "local") ?? workspaces[0];
       }
+      const nextId = match?.id ?? null;
       const nextRoot = match?.path ? normalizeWindowsPath(match.path) : null;
       const nextName = match?.name ?? null;
       const nextBranch = match?.branch ?? null;
+      workspaceId2 = nextId;
       if (nextRoot !== workspaceRoot) {
         workspaceRoot = nextRoot;
         workspaceName = nextName;
@@ -4142,11 +4547,17 @@ async function activate(orca) {
     }
   };
   await resolveActiveWorkspace();
+  syncStatusBar();
   const wsSub = orca.events.on("workspace.changed", (payload) => {
     void resolveActiveWorkspace(payload.context?.workspaceId);
   });
+  const agentStatusSub = orca.events.on("agent.status.changed", (payload) => {
+    void smartNotifier.onAgentStatusChanged(payload.state, payload.title);
+  });
   cleanupFn = () => {
     wsSub.dispose();
+    agentStatusSub.dispose();
+    statusBarUpdater.dispose();
     hookAdapter.dispose();
     tailer.stop();
     fsAdapter.stop();

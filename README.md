@@ -24,6 +24,11 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
    * Nhận diện `invoke_subagent` và gắn badge màu/Role riêng cho từng subagent trên cây thư mục, Pinned Bar và Taskbar.
    * Tab **Mini Desktop**: tự động bật **cửa sổ Code mini** (gõ live `▎`) khi sửa/tạo file và **cửa sổ PowerShell mini** khi gọi `run_command` (tự thu gọn xuống Taskbar sau `10s` khi chạy xong), giới hạn tối đa `6` cửa sổ nổi.
    * **Native Windows PowerShell Popups:** Tự động bật cửa sổ PowerShell rời (nền đen chữ xanh/vàng/cyan) chạy dòng code đang sửa hoặc lệnh đang thực thi, khóa cứng tối đa `4` cửa sổ cùng lúc và tự đóng gọn sau vài giây. Trên thanh topbar có nút **Popups: ON/OFF**, **Test Popup**, và **Kill Popups** để đóng toàn bộ ngay lập tức.
+5. **Mission Control Suite (`v0.2.0`):**
+   * **Token & Context Ribbon:** Thanh đo ngữ cảnh trực tiếp dưới topbar (`Ctx`, `Cache`, `Out`, `Turns`) kèm ticker hiển thị tóm tắt `thinking` mới nhất của agent (`<= 120` ký tự).
+   * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, token, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
+   * **1-Click `Open` & 2-Step `Revert`:** Mở thẳng file đang xem trong Orca Editor hoặc hoàn tác nhanh thay đổi bằng `git checkout -- <file>` (có xác nhận 2 nhịp tự hủy sau `4s` và khóa bảo vệ ngoài workspace / `.git/**`).
+   * **Orca Status Bar Live & Smart Notifications:** Cập nhật trạng thái realtime ở thanh đáy Orca (`live-status`, `<= 64` ký tự) và bắn thông báo Windows khi agent chạm `Guarded Paths` (cooldown `10s`) hoặc hoàn thành tác vụ dài (`>= 20s`).
 
 ## Cài đặt & Chạy trên Windows
 

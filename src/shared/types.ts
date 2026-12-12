@@ -7,6 +7,24 @@ export type FileActivityState =
 
 export type SignalSource = 'orca-hook' | 'transcript' | 'fs-watch';
 
+export type TokenMetrics = {
+  contextTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTurns: number;
+};
+
+export type TimelineEvent = {
+  id: string;
+  timestamp: number;
+  agentId: string;
+  agentRole: string;
+  agentColor: string;
+  kind: 'tool' | 'thinking' | 'status' | 'file';
+  title: string;
+  detail?: string;
+};
+
 export type AgentInfo = {
   id: string;
   role: string;
@@ -16,6 +34,13 @@ export type AgentInfo = {
   isMain: boolean;
   status: 'working' | 'idle';
   lastActivityAt: number;
+  startedAt: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  turns: number;
+  filesTouched: number;
+  lastThinking?: string;
 };
 
 export type CommandWindowEntry = {
@@ -130,6 +155,8 @@ export type WorkspaceSnapshot = {
   lastModifiedFile: string | null;
   agents: AgentInfo[];
   commands: CommandWindowEntry[];
+  tokenMetrics: TokenMetrics;
+  timeline: TimelineEvent[];
   settings: PluginSettings;
 };
 
@@ -139,6 +166,8 @@ export type DeltaPanelEvent = {
   lastModifiedFile: string | null;
   agents: AgentInfo[];
   commands: CommandWindowEntry[];
+  tokenMetrics: TokenMetrics;
+  timeline: TimelineEvent[];
   treeChanged?: boolean;
   tree?: TreeNode[];
 };
@@ -176,6 +205,14 @@ declare module 'orca' {
     testNativePopup: {
       input: undefined;
       output: { spawned: boolean };
+    };
+    openInEditor: {
+      input: { path: string };
+      output: { opened: boolean; error?: string };
+    };
+    revertFile: {
+      input: { path: string };
+      output: { reverted: boolean; error?: string };
     };
   }
 

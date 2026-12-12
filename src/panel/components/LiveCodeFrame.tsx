@@ -13,6 +13,8 @@ type Props = {
   onToggleAutoFollow: () => void;
   onToggleMode: () => void;
   onRevealMasked: (relPath: string) => void;
+  onOpenInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
+  onRevertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
 };
 
 function renderSlicedTokens(
@@ -63,14 +65,35 @@ export function LiveCodeFrame({
   onToggleAutoFollow,
   onToggleMode,
   onRevealMasked,
+  onOpenInEditor,
+  onRevertFile,
 }: Props) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const firstChangedRef = useRef<HTMLDivElement | null>(null);
   const typingLineRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledLineRef = useRef<number>(-1);
+  const revertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedLines, setHighlightedLines] = useState<HighlightToken[][] | null>(null);
   const [revealedChars, setRevealedChars] = useState<number>(Number.MAX_SAFE_INTEGER);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [confirmRevert, setConfirmRevert] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirmRevert(false);
+    setActionFeedback(null);
+    if (revertTimerRef.current) {
+      clearTimeout(revertTimerRef.current);
+      revertTimerRef.current = null;
+    }
+  }, [diff?.relPath]);
+
+  useEffect(() => {
+    return () => {
+      if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
+    };
+  }, []);
 
   const codeText = useMemo(() => {
     if (!diff) return '';
@@ -229,6 +252,54 @@ export function LiveCodeFrame({
         <button type="button" className="ag-btn" onClick={onToggleMode}>
           {mode === 'focused' ? 'Focused Diff' : 'Full File'}
         </button>
+        {onOpenInEditor && (
+          <button
+            type="button"
+            className="ag-btn"
+            disabled={actionBusy}
+            onClick={async () => {
+              setActionBusy(true);
+              const res = await onOpenInEditor(diff.relPath);
+              setActionBusy(false);
+              if (!res.opened) setActionFeedback(res.error ?? 'Open failed');
+            }}
+            title="Open this file in Orca editor"
+          >
+            Open
+          </button>
+        )}
+        {onRevertFile && (
+          <button
+            type="button"
+            className={`ag-btn ${confirmRevert ? 'danger' : ''}`}
+            disabled={actionBusy}
+            onClick={async () => {
+              if (!confirmRevert) {
+                setConfirmRevert(true);
+                setActionFeedback(null);
+                if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
+                revertTimerRef.current = setTimeout(() => {
+                  setConfirmRevert(false);
+                  revertTimerRef.current = null;
+                }, 4000);
+                return;
+              }
+              if (revertTimerRef.current) {
+                clearTimeout(revertTimerRef.current);
+                revertTimerRef.current = null;
+              }
+              setConfirmRevert(false);
+              setActionBusy(true);
+              const res = await onRevertFile(diff.relPath);
+              setActionBusy(false);
+              setActionFeedback(res.reverted ? 'Reverted' : res.error ?? 'Revert failed');
+            }}
+            title="Revert workspace changes via git checkout (2-step confirm)"
+          >
+            {confirmRevert ? 'Confirm Revert?' : 'Revert'}
+          </button>
+        )}
+        {actionFeedback && <span className="ag-action-msg">{actionFeedback}</span>}
       </div>
 
       <div

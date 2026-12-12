@@ -13,6 +13,10 @@ type TranscriptLine = {
   status?: string;
   model?: string;
   content?: string;
+  input_tokens?: number;
+  cache_read_tokens?: number;
+  output_tokens?: number;
+  thinking?: string;
   tool_calls?: Array<{
     name?: string;
     args?: JsonValue;
@@ -268,9 +272,29 @@ export class TranscriptTailer {
       return;
     }
 
+    const hasTelemetry =
+      parsed.type === 'PLANNER_RESPONSE' ||
+      typeof parsed.input_tokens === 'number' ||
+      typeof parsed.cache_read_tokens === 'number' ||
+      typeof parsed.output_tokens === 'number' ||
+      typeof parsed.thinking === 'string';
+
+    let agent = hasTelemetry
+      ? this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+          stepIndex: parsed.step_index,
+          model: parsed.model,
+          inputTokens: parsed.input_tokens,
+          cacheReadTokens: parsed.cache_read_tokens,
+          outputTokens: parsed.output_tokens,
+          thinking: parsed.thinking,
+        })
+      : undefined;
+
     if (!Array.isArray(parsed.tool_calls) || parsed.tool_calls.length === 0) return;
 
-    const agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model);
+    if (!agent) {
+      agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model);
+    }
     const root = this.getWorkspaceRoot();
     const kind: 'tool_start' | 'tool_end' =
       parsed.status === 'RUNNING' || parsed.status === 'PENDING' ? 'tool_start' : 'tool_end';
@@ -299,6 +323,15 @@ export class TranscriptTailer {
           commandLine,
           toolSummary,
         });
+        this.subagentRegistry?.recordTimelineEvent({
+          timestamp: Date.now(),
+          agentId: agent.id,
+          agentRole: agent.role,
+          agentColor: agent.color,
+          kind: 'tool',
+          title: `Run: ${toolSummary}`,
+          ...(commandLine ? { detail: commandLine } : {}),
+        });
         cursor.pendingCommandIds.push(entry.id);
         continue;
       }
@@ -311,6 +344,13 @@ export class TranscriptTailer {
           ev.agentRole = agent.role;
           if (agent.model) ev.agentModel = agent.model;
           ev.agentColor = agent.color;
+          const verb =
+            ev.action === 'reading'
+              ? 'Read'
+              : ev.action === 'creating'
+                ? 'Created'
+                : 'Modified';
+          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb);
         }
         this.onEvent(ev);
       }

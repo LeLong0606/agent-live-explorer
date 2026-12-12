@@ -5,6 +5,8 @@ import type {
   DeltaPanelEvent,
   DiffPayload,
   PluginSettings,
+  TimelineEvent,
+  TokenMetrics,
   TreeNode,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
@@ -25,9 +27,13 @@ export type IpcBridgeDeps = {
   saveSettings: (next: Partial<PluginSettings>) => Promise<PluginSettings>;
   getAgents: () => AgentInfo[];
   getCommands: () => CommandWindowEntry[];
+  getTokenMetrics?: () => TokenMetrics;
+  getTimeline?: () => TimelineEvent[];
   clearCompletedCommands: () => void;
   killNativePopups: () => number;
   testNativePopup: () => boolean;
+  openInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
+  revertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
   coalesceMs?: number;
 };
 
@@ -65,6 +71,13 @@ export class IpcBridge {
           lastModifiedFile: stateMachine.getLastModifiedFile(),
           agents: this.deps.getAgents(),
           commands: this.deps.getCommands(),
+          tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+            contextTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            totalTurns: 0,
+          },
+          timeline: this.deps.getTimeline?.() ?? [],
           settings: getSettings(),
         };
       })
@@ -135,6 +148,28 @@ export class IpcBridge {
         spawned: this.deps.testNativePopup(),
       }))
     );
+
+    this.disposables.push(
+      orca.panels.handle('openInEditor', async (input) => {
+        if (!this.deps.openInEditor) {
+          return { opened: false, error: 'Not supported' };
+        }
+        return this.deps.openInEditor(input.path);
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('revertFile', async (input) => {
+        if (!this.deps.revertFile) {
+          return { reverted: false, error: 'Not supported' };
+        }
+        const res = await this.deps.revertFile(input.path);
+        if (res.reverted) {
+          this.scheduleDelta(true);
+        }
+        return res;
+      })
+    );
   }
 
   scheduleDelta(treeChanged = false): void {
@@ -155,6 +190,13 @@ export class IpcBridge {
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
       commands: this.deps.getCommands(),
+      tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+        contextTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTurns: 0,
+      },
+      timeline: this.deps.getTimeline?.() ?? [],
     };
     if (this.pendingTreeChanged) {
       payload.treeChanged = true;
@@ -176,6 +218,13 @@ export class IpcBridge {
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
       commands: this.deps.getCommands(),
+      tokenMetrics: this.deps.getTokenMetrics?.() ?? {
+        contextTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTurns: 0,
+      },
+      timeline: this.deps.getTimeline?.() ?? [],
       settings: getSettings(),
     };
     orca.panels.post('workspace:switched', snapshot);

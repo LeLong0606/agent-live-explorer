@@ -47,4 +47,59 @@ describe('SubagentRegistry', () => {
       'gemini-3-pro-high'
     );
   });
+
+  it('deduplicates turn metrics by step_index, tracks latest contextTokens, and caps timeline at 50', () => {
+    const reg = new SubagentRegistry();
+    const convId = 'aaaaaaaa-1111-2222-3333-444444444444';
+
+    reg.recordTurnMetrics(convId, {
+      stepIndex: 1,
+      model: 'gemini-3-pro',
+      inputTokens: 12000,
+      cacheReadTokens: 8000,
+      outputTokens: 450,
+      thinking: '  Inspecting   file   structure  ',
+    });
+
+    // Duplicate step_index should not double-count
+    reg.recordTurnMetrics(convId, {
+      stepIndex: 1,
+      inputTokens: 12000,
+      cacheReadTokens: 8000,
+      outputTokens: 450,
+    });
+
+    reg.recordTurnMetrics(convId, {
+      stepIndex: 2,
+      inputTokens: 15500,
+      cacheReadTokens: 10000,
+      outputTokens: 300,
+    });
+
+    const metrics = reg.getTokenMetrics();
+    expect(metrics.contextTokens).toBe(15500);
+    expect(metrics.cacheReadTokens).toBe(18000);
+    expect(metrics.outputTokens).toBe(750);
+    expect(metrics.totalTurns).toBe(2);
+
+    const agent = reg.getAgents()[0];
+    expect(agent.lastThinking).toBe('Inspecting file structure');
+
+    reg.recordFileTouch(convId, 'src/a.ts', 'Modified');
+    reg.recordFileTouch(convId, 'src/a.ts', 'Modified');
+    reg.recordFileTouch(convId, 'src/b.ts', 'Created');
+    expect(reg.getAgents()[0].filesTouched).toBe(2);
+
+    for (let i = 0; i < 60; i++) {
+      reg.recordTimelineEvent({
+        timestamp: Date.now() + i,
+        agentId: convId,
+        agentRole: 'Main Agent',
+        agentColor: '#f59e0b',
+        kind: 'tool',
+        title: `Event ${i}`,
+      });
+    }
+    expect(reg.getTimeline().length).toBe(50);
+  });
 });
