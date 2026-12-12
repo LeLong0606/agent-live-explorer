@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { FileActivityState, FileStatusEntry, TreeNode } from '../../shared/types.ts';
+import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
 import { ChevronIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
 
 type Props = {
   tree: TreeNode[];
   statuses: Record<string, FileStatusEntry>;
   selectedPath: string | null;
+  workspaceRoot: string | null;
   onSelectFile: (relPath: string) => void;
+  onInspectInAgents?: (relPath: string) => void;
 };
 
 type FlatRow = {
@@ -25,10 +28,10 @@ const STATE_RANK: Record<FileActivityState, number> = {
 };
 
 const STATUS_LABELS: Record<Exclude<FileActivityState, 'idle'>, string> = {
-  reading: 'Reading',
-  writing: 'Editing',
-  creating: 'Creating',
-  recently_modified: 'Saved',
+  reading: 'read',
+  writing: 'edit',
+  creating: 'new',
+  recently_modified: 'M',
 };
 
 function getGuideClass(info?: { state: FileActivityState; isGuarded: boolean }): string {
@@ -43,12 +46,58 @@ function isMutedFileName(name: string): boolean {
   return name.startsWith('.') || name.endsWith('.lock') || name === 'package-lock.json';
 }
 
-export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Props) {
+export function LiveFileTree({
+  tree,
+  statuses,
+  selectedPath,
+  workspaceRoot,
+  onSelectFile,
+  onInspectInAgents,
+}: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [filterText, setFilterText] = useState('');
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    node: TreeNode;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  const handleCopyPath = async (relPath: string, absolute: boolean) => {
+    const text = absolute ? formatAbsolutePath(workspaceRoot, relPath) : relPath;
+    const ok = await copyToClipboard(text);
+    if (!ok) return;
+    setCopiedPath(relPath);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedPath(null);
+      copyTimerRef.current = null;
+    }, 1200);
+  };
 
   const ancestorStateMap = useMemo(() => {
     const map = new Map<string, { state: FileActivityState; isGuarded: boolean }>();
@@ -309,6 +358,11 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
                   if (node.kind === 'dir') toggleDir(node.relPath);
                   else onSelectFile(node.relPath);
                 }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setFocusedIndex(vItem.index);
+                  setContextMenu({ x: e.clientX, y: e.clientY, node });
+                }}
                 title={node.relPath}
               >
                 <div className="ag-indent-guides" aria-hidden="true">
@@ -340,46 +394,69 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
                         title={`Active child (${ancestorInfo.state})`}
                       />
                     )}
+                    <button
+                      type="button"
+                      className={`ag-tree-copy-btn ${copiedPath === node.relPath ? 'copied' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCopyPath(node.relPath, e.shiftKey);
+                      }}
+                      title="Copy Relative Path (Shift+Click: Absolute)"
+                      aria-label={`Copy path for ${node.name}`}
+                    >
+                      {copiedPath === node.relPath ? '✓' : '⧉'}
+                    </button>
                   </>
                 ) : (
                   <>
                     <span className="ag-chevron-spacer" />
-                    <FileTypeIcon fileName={node.name} isSecret={status?.isSecret} />
+                    <FileTypeIcon
+                      fileName={node.name}
+                      isSecret={status?.isSecret}
+                      activeState={activeState}
+                      isGuarded={status?.isGuarded}
+                    />
                     <span className="ag-tree-name">{node.name}</span>
                     {status?.agentRole && (
                       <span
-                        className="ag-agent-badge"
-                        style={{
-                          borderColor: status.agentColor ?? '#a855f7',
-                          color: status.agentColor ?? '#a855f7',
-                        }}
+                        className="ag-agent-pip"
+                        style={{ backgroundColor: status.agentColor ?? '#d97757' }}
                         title={
                           status.agentModel
                             ? `${status.agentRole} (${status.agentModel})`
                             : status.agentRole
                         }
-                      >
-                        <span
-                          className="ag-agent-dot"
-                          style={{ backgroundColor: status.agentColor ?? '#a855f7' }}
-                        />
-                        <span className="ag-agent-label">
-                          {status.agentRole}
-                          {status.agentModel ? ` · ${status.agentModel}` : ''}
-                        </span>
-                      </span>
+                      />
                     )}
                     {activeState !== 'idle' && (
                       <span
-                        className={`ag-status-pill ${
+                        className={`ag-tree-status ${
                           status?.isGuarded ? 'guarded' : activeState
                         }`}
                       >
-                        {isWriting && <span className="ag-spinner" />}
-                        {isReading && <span className="ag-spinner-blue" />}
-                        <span className="ag-status-label">{STATUS_LABELS[activeState]}</span>
+                        {isWriting && (
+                          <span className="ag-claude-glyph" aria-hidden="true">
+                            ✽
+                          </span>
+                        )}
+                        {isReading && <span aria-hidden="true">·</span>}
+                        <span>
+                          {status?.isGuarded ? 'guarded' : STATUS_LABELS[activeState]}
+                        </span>
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className={`ag-tree-copy-btn ${copiedPath === node.relPath ? 'copied' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCopyPath(node.relPath, e.shiftKey);
+                      }}
+                      title="Copy Relative Path (Shift+Click: Absolute)"
+                      aria-label={`Copy path for ${node.name}`}
+                    >
+                      {copiedPath === node.relPath ? '✓' : '⧉'}
+                    </button>
                   </>
                 )}
               </div>
@@ -387,6 +464,69 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
           })}
         </div>
       </div>
+
+      {contextMenu && (
+        <div
+          className="ag-context-menu"
+          style={{
+            top: Math.min(contextMenu.y, window.innerHeight - 140),
+            left: Math.min(contextMenu.x, window.innerWidth - 190),
+          }}
+          role="menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="ag-popover-item"
+            onClick={() => {
+              void handleCopyPath(contextMenu.node.relPath, false);
+              setContextMenu(null);
+            }}
+          >
+            <span>Copy Relative Path</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ag-popover-item"
+            onClick={() => {
+              void handleCopyPath(contextMenu.node.relPath, true);
+              setContextMenu(null);
+            }}
+          >
+            <span>Copy Absolute Path</span>
+          </button>
+          {contextMenu.node.kind === 'file' && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="ag-popover-item"
+                onClick={() => {
+                  onSelectFile(contextMenu.node.relPath);
+                  setContextMenu(null);
+                }}
+              >
+                <span>Open in Orca</span>
+              </button>
+              {onInspectInAgents && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ag-popover-item"
+                  onClick={() => {
+                    onInspectInAgents(contextMenu.node.relPath);
+                    setContextMenu(null);
+                  }}
+                >
+                  <span>View Diff in Agents</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

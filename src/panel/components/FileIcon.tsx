@@ -31,11 +31,11 @@ export function FolderIcon({
   isGuarded?: boolean;
 }) {
   let color = '#8b949e';
-  if (isGuarded) color = '#ef4444';
-  else if (activeState === 'writing' || activeState === 'creating') color = '#f59e0b';
-  else if (activeState === 'reading') color = '#3b82f6';
-  else if (activeState === 'recently_modified') color = '#22c55e';
-  else if (expanded) color = '#a5b4fc';
+  if (isGuarded) color = '#dc2626';
+  else if (activeState === 'writing' || activeState === 'creating') color = '#d97757';
+  else if (activeState === 'reading') color = '#9ca3af';
+  else if (activeState === 'recently_modified') color = '#a1a1aa';
+  else if (expanded) color = '#9ca3af';
 
   if (expanded) {
     return (
@@ -123,11 +123,19 @@ function resolveFileBadge(
 export function FileTypeIcon({
   fileName,
   isSecret,
+  activeState,
+  isGuarded,
 }: {
   fileName: string;
   isSecret?: boolean;
+  activeState?: FileActivityState;
+  isGuarded?: boolean;
 }) {
-  const { color, kind } = resolveFileBadge(fileName, isSecret);
+  const { kind } = resolveFileBadge(fileName, isSecret);
+  let color = '#8b949e';
+  if (isGuarded || kind === 'lock') color = '#dc2626';
+  else if (activeState === 'writing' || activeState === 'creating') color = '#d97757';
+  else if (activeState === 'reading') color = '#cbd5e1';
 
   if (kind === 'lock') {
     return (

@@ -30,8 +30,6 @@ export type IpcBridgeDeps = {
   getTokenMetrics?: () => TokenMetrics;
   getTimeline?: () => TimelineEvent[];
   clearCompletedCommands: () => void;
-  killNativePopups: () => number;
-  testNativePopup: () => boolean;
   openInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
   revertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
   coalesceMs?: number;
@@ -135,18 +133,6 @@ export class IpcBridge {
         this.scheduleDelta(false);
         return { ok: true };
       })
-    );
-
-    this.disposables.push(
-      orca.panels.handle('killNativePopups', () => ({
-        killed: this.deps.killNativePopups(),
-      }))
-    );
-
-    this.disposables.push(
-      orca.panels.handle('testNativePopup', () => ({
-        spawned: this.deps.testNativePopup(),
-      }))
     );
 
     this.disposables.push(

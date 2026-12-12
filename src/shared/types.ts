@@ -41,6 +41,8 @@ export type AgentInfo = {
   turns: number;
   filesTouched: number;
   lastThinking?: string;
+  activeFile?: string;
+  activeAction?: FileActivityState;
 };
 
 export type CommandWindowEntry = {
@@ -134,15 +136,11 @@ export type DiffPayload = {
 export type PluginSettings = {
   guardedPaths: string[];
   autoExpandActiveFolders: boolean;
-  nativePopupsEnabled: boolean;
-  maxNativePopups: number;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   guardedPaths: ['.env*', 'migrations/**', 'package.json', '*.pem', '*.key'],
   autoExpandActiveFolders: true,
-  nativePopupsEnabled: true,
-  maxNativePopups: 4,
 };
 
 export type WorkspaceSnapshot = {
@@ -197,14 +195,6 @@ declare module 'orca' {
     clearCompletedCommands: {
       input: undefined;
       output: { ok: boolean };
-    };
-    killNativePopups: {
-      input: undefined;
-      output: { killed: number };
-    };
-    testNativePopup: {
-      input: undefined;
-      output: { spawned: boolean };
     };
     openInEditor: {
       input: { path: string };

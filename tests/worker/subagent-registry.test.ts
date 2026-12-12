@@ -85,10 +85,12 @@ describe('SubagentRegistry', () => {
     const agent = reg.getAgents()[0];
     expect(agent.lastThinking).toBe('Inspecting file structure');
 
-    reg.recordFileTouch(convId, 'src/a.ts', 'Modified');
-    reg.recordFileTouch(convId, 'src/a.ts', 'Modified');
-    reg.recordFileTouch(convId, 'src/b.ts', 'Created');
+    reg.recordFileTouch(convId, 'src/a.ts', 'Modified', 'writing');
+    reg.recordFileTouch(convId, 'src/a.ts', 'Modified', 'writing');
+    reg.recordFileTouch(convId, 'src/b.ts', 'Created', 'creating');
     expect(reg.getAgents()[0].filesTouched).toBe(2);
+    expect(reg.getAgents()[0].activeFile).toBe('src/b.ts');
+    expect(reg.getAgents()[0].activeAction).toBe('creating');
 
     for (let i = 0; i < 60; i++) {
       reg.recordTimelineEvent({

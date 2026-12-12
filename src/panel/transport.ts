@@ -11,8 +11,6 @@ export type TransportClient = {
   revealMaskedFile(relPath: string): Promise<void>;
   clearCompletedCommands(): Promise<void>;
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
-  killNativePopups(): Promise<number>;
-  testNativePopup(): Promise<boolean>;
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }>;
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }>;
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void;
@@ -39,16 +37,6 @@ class OrcaTransport implements TransportClient {
 
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings> {
     return window.orca.plugin.request('updateSettings', partial);
-  }
-
-  async killNativePopups(): Promise<number> {
-    const res = await window.orca.plugin.request('killNativePopups');
-    return res.killed;
-  }
-
-  async testNativePopup(): Promise<boolean> {
-    const res = await window.orca.plugin.request('testNativePopup');
-    return res.spawned;
   }
 
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }> {

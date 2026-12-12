@@ -4,30 +4,24 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
 
 ## Tính năng chính
 
-1. **Cây thư mục sống (Live File Tree):**
-   * **Đang ĐỌC (`read_file`, `grep_search`, `find_by_name`):** File sáng màu **xanh dương dịu**.
-   * **Đang GHI / TẠO MỚI (`edit_file`, `write_file`):** File sáng rực màu **vàng/cam** kèm **hiệu ứng loading & shimmer**.
-   * **Đường dẫn nhạy cảm (`Guarded Paths`):** Cảnh báo viền **đỏ nhấp nháy** khi đụng vào `.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`.
-   * **Pinned Active Bar:** Ghim tối đa 8 file đang hoạt động/vừa chạm ở đỉnh panel để quan sát nhanh.
-   * **Thư mục cha thu gọn:** Hiển thị chấm màu báo hiệu khi có file bên trong đang hoạt động.
-2. **Khung Live Code / Diff (Split View):**
-   * Tự động đổi bố cục dọc (`< 480px`) hoặc ngang (`>= 480px`).
-   * **Auto-Follow thông minh:** Chỉ tự nhảy và cuộn mượt tới vùng code thay đổi khi có `write_file` / `edit_file` / `fs_change` — **không** nhảy khi agent chỉ đọc file (`read_file`).
-   * Tự động tạm dừng `Auto-Follow` khi bạn click xem thủ công một file khác.
-   * **Focused Hunk Diff (`±10` dòng ngữ cảnh)** + chế độ **Full File** tô màu cú pháp bằng Shiki.
+1. **Tab `Files` (Cây thư mục sống 100% chiều cao, phong cách Claude Code Minimalist):**
+   * **Đang ĐỌC (`read_file`, `grep_search`, `Select-String`):** Tên file shimmer mượt + ký hiệu `· read`.
+   * **Đang GHI / TẠO MỚI (`edit_file`, `write_file`):** Nền ấm mỏng **Claude Terracotta (`#d97757`)** + vạch trái `2px` + biểu tượng xoay `✽ edit` / `✽ new`.
+   * **Vừa sửa:** Ký hiệu `M` tối giản bên phải.
+   * **Đường dẫn nhạy cảm (`Guarded Paths`):** Vạch trái đỏ + nhãn `guarded` khi đụng vào `.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`.
+   * **Click mở file & Copy Path (Cách A):** Click file để mở thẳng trong **Orca Editor**; hover hiện nút **Copy Path** (`Click`: Relative Path, `Shift+Click`: Absolute Path) và chuột phải để mở menu ngữ cảnh (`Copy Relative/Absolute Path`, `Open in Orca`, `View Diff in Agents`).
+2. **Tab `Agents` (Theo dõi `1..N` Subagent & Follow Code):**
+   * Hiển thị **1 khung Follow Code riêng cho mỗi Agent** (`Main Agent`, `Subagent #1`, `Subagent #2`, ..., `Subagent #N`) kèm **tên Model**, đèn LED trạng thái (`Working` / `Idle`), tóm tắt `thinking`, và log lệnh PowerShell gần nhất.
+   * **Lưới tự động co giãn:** `1` agent tự phóng full khung; `2` agents chia 2 cột; `3..N` agents xếp lưới `auto-fill` cuộn dọc mượt.
+   * **Auto-Follow xuôi xuống đáy:** Mỗi khung code tự gõ stream và cuộn thẳng xuống cuối file; hỗ trợ nút `Copy`, `Diff/Full`, `Open`, và `Revert` xác nhận 2 nhịp.
 3. **An toàn & Hiệu năng:**
    * Lọc đường dẫn chuẩn hóa Windows (`isInsideWorkspace`) chống rò rỉ dữ liệu từ workspace khác.
    * Mặc định **che nội dung** các file `.env*` / secret ở tầng Worker cho tới khi bấm mở khóa.
    * Tự động bỏ qua tính diff cho file nhị phân và file `> 500KB`.
-   * Tự giải phóng spinner sau tối đa `15s` nếu agent bị dừng đột ngột.
-4. **Subagent Tracker & Mini Agent Desktop (`Lab 2×2`):**
-   * Nhận diện `invoke_subagent` và gắn badge màu/Role riêng cho từng subagent trên cây thư mục, Pinned Bar và Taskbar.
-   * Tab **Desktop (`Lab 2×2 | Grid | Cascade`)**: chế độ phòng lab `Lab 2×2` chia cố định 4 khoang màn hình (`BAY 01..04`) với đèn LED trạng thái, thẻ `STANDBY` khi chờ stream, và tự chuyển về 1 cột khi panel hẹp (`< 600px`).
-   * **Persistent 2×2 Lab Grid (Windows Terminal):** Chỉ mở 1 cửa sổ Windows Terminal duy nhất gồm 1 tab và 4 pane cố định 2×2 (`slot 0..3`), nhận code stream qua hàng đợi JSONL xoay vòng (không mở thêm tab rác, tự thoát bằng `exit 0` khi bấm `Kill All Popups` trong menu `Popups`).
-5. **Mission Control Suite (`v0.2.0`):**
+   * Tự giải phóng trạng thái sau tối đa `15s` nếu agent bị dừng đột ngột.
+4. **Tab `Timeline` & Mission Control (`v0.3.0`):**
    * **Token & Context Ribbon:** Thanh đo ngữ cảnh trực tiếp dưới topbar (`Ctx`, `Cache`, `Out`, `Turns`) kèm ticker hiển thị tóm tắt `thinking` mới nhất của agent (`<= 120` ký tự).
    * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, token, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
-   * **1-Click `Open` & 2-Step `Revert`:** Mở thẳng file đang xem trong Orca Editor hoặc hoàn tác nhanh thay đổi bằng `git checkout -- <file>` (có xác nhận 2 nhịp tự hủy sau `4s` và khóa bảo vệ ngoài workspace / `.git/**`).
    * **Orca Status Bar Live & Smart Notifications:** Cập nhật trạng thái realtime ở thanh đáy Orca (`live-status`, `<= 64` ký tự) và bắn thông báo Windows khi agent chạm `Guarded Paths` (cooldown `10s`) hoặc hoàn thành tác vụ dài (`>= 20s`).
 
 ## Cài đặt & Chạy trên Windows

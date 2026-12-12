@@ -3,9 +3,7 @@ import { createRequire } from 'node:module'; const require = createRequire(impor
 // src/shared/types.ts
 var DEFAULT_PLUGIN_SETTINGS = {
   guardedPaths: [".env*", "migrations/**", "package.json", "*.pem", "*.key"],
-  autoExpandActiveFolders: true,
-  nativePopupsEnabled: true,
-  maxNativePopups: 4
+  autoExpandActiveFolders: true
 };
 
 // node_modules/chokidar/esm/index.js
@@ -84,7 +82,7 @@ var ReaddirpStream = class extends Readable {
     this._directoryFilter = normalizeFilter(opts.directoryFilter);
     const statMethod = opts.lstat ? lstat : stat;
     if (wantBigintFsStats) {
-      this._stat = (path8) => statMethod(path8, { bigint: true });
+      this._stat = (path7) => statMethod(path7, { bigint: true });
     } else {
       this._stat = statMethod;
     }
@@ -109,8 +107,8 @@ var ReaddirpStream = class extends Readable {
         const par = this.parent;
         const fil = par && par.files;
         if (fil && fil.length > 0) {
-          const { path: path8, depth } = par;
-          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path8));
+          const { path: path7, depth } = par;
+          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path7));
           const awaited = await Promise.all(slice);
           for (const entry of awaited) {
             if (!entry)
@@ -150,20 +148,20 @@ var ReaddirpStream = class extends Readable {
       this.reading = false;
     }
   }
-  async _exploreDir(path8, depth) {
+  async _exploreDir(path7, depth) {
     let files;
     try {
-      files = await readdir(path8, this._rdOptions);
+      files = await readdir(path7, this._rdOptions);
     } catch (error) {
       this._onError(error);
     }
-    return { files, depth, path: path8 };
+    return { files, depth, path: path7 };
   }
-  async _formatEntry(dirent, path8) {
+  async _formatEntry(dirent, path7) {
     let entry;
     const basename3 = this._isDirent ? dirent.name : dirent;
     try {
-      const fullPath = presolve(pjoin(path8, basename3));
+      const fullPath = presolve(pjoin(path7, basename3));
       entry = { path: prelative(this._root, fullPath), fullPath, basename: basename3 };
       entry[this._statsProp] = this._isDirent ? dirent : await this._stat(fullPath);
     } catch (err) {
@@ -563,16 +561,16 @@ var delFromSet = (main, prop, item) => {
 };
 var isEmptySet = (val) => val instanceof Set ? val.size === 0 : !val;
 var FsWatchInstances = /* @__PURE__ */ new Map();
-function createFsWatchInstance(path8, options, listener, errHandler, emitRaw) {
+function createFsWatchInstance(path7, options, listener, errHandler, emitRaw) {
   const handleEvent = (rawEvent, evPath) => {
-    listener(path8);
-    emitRaw(rawEvent, evPath, { watchedPath: path8 });
-    if (evPath && path8 !== evPath) {
-      fsWatchBroadcast(sysPath.resolve(path8, evPath), KEY_LISTENERS, sysPath.join(path8, evPath));
+    listener(path7);
+    emitRaw(rawEvent, evPath, { watchedPath: path7 });
+    if (evPath && path7 !== evPath) {
+      fsWatchBroadcast(sysPath.resolve(path7, evPath), KEY_LISTENERS, sysPath.join(path7, evPath));
     }
   };
   try {
-    return fs_watch(path8, {
+    return fs_watch(path7, {
       persistent: options.persistent
     }, handleEvent);
   } catch (error) {
@@ -588,12 +586,12 @@ var fsWatchBroadcast = (fullPath, listenerType, val1, val2, val3) => {
     listener(val1, val2, val3);
   });
 };
-var setFsWatchListener = (path8, fullPath, options, handlers) => {
+var setFsWatchListener = (path7, fullPath, options, handlers) => {
   const { listener, errHandler, rawEmitter } = handlers;
   let cont = FsWatchInstances.get(fullPath);
   let watcher;
   if (!options.persistent) {
-    watcher = createFsWatchInstance(path8, options, listener, errHandler, rawEmitter);
+    watcher = createFsWatchInstance(path7, options, listener, errHandler, rawEmitter);
     if (!watcher)
       return;
     return watcher.close.bind(watcher);
@@ -604,7 +602,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
     addAndConvert(cont, KEY_RAW, rawEmitter);
   } else {
     watcher = createFsWatchInstance(
-      path8,
+      path7,
       options,
       fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
       errHandler,
@@ -619,7 +617,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
         cont.watcherUnusable = true;
       if (isWindows && error.code === "EPERM") {
         try {
-          const fd = await open(path8, "r");
+          const fd = await open(path7, "r");
           await fd.close();
           broadcastErr(error);
         } catch (err) {
@@ -650,7 +648,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
   };
 };
 var FsWatchFileInstances = /* @__PURE__ */ new Map();
-var setFsWatchFileListener = (path8, fullPath, options, handlers) => {
+var setFsWatchFileListener = (path7, fullPath, options, handlers) => {
   const { listener, rawEmitter } = handlers;
   let cont = FsWatchFileInstances.get(fullPath);
   const copts = cont && cont.options;
@@ -672,7 +670,7 @@ var setFsWatchFileListener = (path8, fullPath, options, handlers) => {
         });
         const currmtime = curr.mtimeMs;
         if (curr.size !== prev.size || currmtime > prev.mtimeMs || currmtime === 0) {
-          foreach(cont.listeners, (listener2) => listener2(path8, curr));
+          foreach(cont.listeners, (listener2) => listener2(path7, curr));
         }
       })
     };
@@ -700,13 +698,13 @@ var NodeFsHandler = class {
    * @param listener on fs change
    * @returns closer for the watcher instance
    */
-  _watchWithNodeFs(path8, listener) {
+  _watchWithNodeFs(path7, listener) {
     const opts = this.fsw.options;
-    const directory = sysPath.dirname(path8);
-    const basename3 = sysPath.basename(path8);
+    const directory = sysPath.dirname(path7);
+    const basename3 = sysPath.basename(path7);
     const parent = this.fsw._getWatchedDir(directory);
     parent.add(basename3);
-    const absolutePath = sysPath.resolve(path8);
+    const absolutePath = sysPath.resolve(path7);
     const options = {
       persistent: opts.persistent
     };
@@ -716,12 +714,12 @@ var NodeFsHandler = class {
     if (opts.usePolling) {
       const enableBin = opts.interval !== opts.binaryInterval;
       options.interval = enableBin && isBinaryPath(basename3) ? opts.binaryInterval : opts.interval;
-      closer = setFsWatchFileListener(path8, absolutePath, options, {
+      closer = setFsWatchFileListener(path7, absolutePath, options, {
         listener,
         rawEmitter: this.fsw._emitRaw
       });
     } else {
-      closer = setFsWatchListener(path8, absolutePath, options, {
+      closer = setFsWatchListener(path7, absolutePath, options, {
         listener,
         errHandler: this._boundHandleError,
         rawEmitter: this.fsw._emitRaw
@@ -743,7 +741,7 @@ var NodeFsHandler = class {
     let prevStats = stats;
     if (parent.has(basename3))
       return;
-    const listener = async (path8, newStats) => {
+    const listener = async (path7, newStats) => {
       if (!this.fsw._throttle(THROTTLE_MODE_WATCH, file, 5))
         return;
       if (!newStats || newStats.mtimeMs === 0) {
@@ -757,11 +755,11 @@ var NodeFsHandler = class {
             this.fsw._emit(EV.CHANGE, file, newStats2);
           }
           if ((isMacos || isLinux || isFreeBSD) && prevStats.ino !== newStats2.ino) {
-            this.fsw._closeFile(path8);
+            this.fsw._closeFile(path7);
             prevStats = newStats2;
             const closer2 = this._watchWithNodeFs(file, listener);
             if (closer2)
-              this.fsw._addPathCloser(path8, closer2);
+              this.fsw._addPathCloser(path7, closer2);
           } else {
             prevStats = newStats2;
           }
@@ -793,7 +791,7 @@ var NodeFsHandler = class {
    * @param item basename of this item
    * @returns true if no more processing is needed for this entry.
    */
-  async _handleSymlink(entry, directory, path8, item) {
+  async _handleSymlink(entry, directory, path7, item) {
     if (this.fsw.closed) {
       return;
     }
@@ -803,7 +801,7 @@ var NodeFsHandler = class {
       this.fsw._incrReadyCount();
       let linkPath;
       try {
-        linkPath = await fsrealpath(path8);
+        linkPath = await fsrealpath(path7);
       } catch (e) {
         this.fsw._emitReady();
         return true;
@@ -813,12 +811,12 @@ var NodeFsHandler = class {
       if (dir.has(item)) {
         if (this.fsw._symlinkPaths.get(full) !== linkPath) {
           this.fsw._symlinkPaths.set(full, linkPath);
-          this.fsw._emit(EV.CHANGE, path8, entry.stats);
+          this.fsw._emit(EV.CHANGE, path7, entry.stats);
         }
       } else {
         dir.add(item);
         this.fsw._symlinkPaths.set(full, linkPath);
-        this.fsw._emit(EV.ADD, path8, entry.stats);
+        this.fsw._emit(EV.ADD, path7, entry.stats);
       }
       this.fsw._emitReady();
       return true;
@@ -847,9 +845,9 @@ var NodeFsHandler = class {
         return;
       }
       const item = entry.path;
-      let path8 = sysPath.join(directory, item);
+      let path7 = sysPath.join(directory, item);
       current.add(item);
-      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path8, item)) {
+      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path7, item)) {
         return;
       }
       if (this.fsw.closed) {
@@ -858,8 +856,8 @@ var NodeFsHandler = class {
       }
       if (item === target || !target && !previous.has(item)) {
         this.fsw._incrReadyCount();
-        path8 = sysPath.join(dir, sysPath.relative(dir, path8));
-        this._addToNodeFs(path8, initialAdd, wh, depth + 1);
+        path7 = sysPath.join(dir, sysPath.relative(dir, path7));
+        this._addToNodeFs(path7, initialAdd, wh, depth + 1);
       }
     }).on(EV.ERROR, this._boundHandleError);
     return new Promise((resolve3, reject) => {
@@ -928,13 +926,13 @@ var NodeFsHandler = class {
    * @param depth Child path actually targeted for watch
    * @param target Child path actually targeted for watch
    */
-  async _addToNodeFs(path8, initialAdd, priorWh, depth, target) {
+  async _addToNodeFs(path7, initialAdd, priorWh, depth, target) {
     const ready = this.fsw._emitReady;
-    if (this.fsw._isIgnored(path8) || this.fsw.closed) {
+    if (this.fsw._isIgnored(path7) || this.fsw.closed) {
       ready();
       return false;
     }
-    const wh = this.fsw._getWatchHelpers(path8);
+    const wh = this.fsw._getWatchHelpers(path7);
     if (priorWh) {
       wh.filterPath = (entry) => priorWh.filterPath(entry);
       wh.filterDir = (entry) => priorWh.filterDir(entry);
@@ -950,8 +948,8 @@ var NodeFsHandler = class {
       const follow = this.fsw.options.followSymlinks;
       let closer;
       if (stats.isDirectory()) {
-        const absPath = sysPath.resolve(path8);
-        const targetPath = follow ? await fsrealpath(path8) : path8;
+        const absPath = sysPath.resolve(path7);
+        const targetPath = follow ? await fsrealpath(path7) : path7;
         if (this.fsw.closed)
           return;
         closer = await this._handleDir(wh.watchPath, stats, initialAdd, depth, target, wh, targetPath);
@@ -961,29 +959,29 @@ var NodeFsHandler = class {
           this.fsw._symlinkPaths.set(absPath, targetPath);
         }
       } else if (stats.isSymbolicLink()) {
-        const targetPath = follow ? await fsrealpath(path8) : path8;
+        const targetPath = follow ? await fsrealpath(path7) : path7;
         if (this.fsw.closed)
           return;
         const parent = sysPath.dirname(wh.watchPath);
         this.fsw._getWatchedDir(parent).add(wh.watchPath);
         this.fsw._emit(EV.ADD, wh.watchPath, stats);
-        closer = await this._handleDir(parent, stats, initialAdd, depth, path8, wh, targetPath);
+        closer = await this._handleDir(parent, stats, initialAdd, depth, path7, wh, targetPath);
         if (this.fsw.closed)
           return;
         if (targetPath !== void 0) {
-          this.fsw._symlinkPaths.set(sysPath.resolve(path8), targetPath);
+          this.fsw._symlinkPaths.set(sysPath.resolve(path7), targetPath);
         }
       } else {
         closer = this._handleFile(wh.watchPath, stats, initialAdd);
       }
       ready();
       if (closer)
-        this.fsw._addPathCloser(path8, closer);
+        this.fsw._addPathCloser(path7, closer);
       return false;
     } catch (error) {
       if (this.fsw._handleError(error)) {
         ready();
-        return path8;
+        return path7;
       }
     }
   }
@@ -1026,26 +1024,26 @@ function createPattern(matcher) {
   }
   return () => false;
 }
-function normalizePath(path8) {
-  if (typeof path8 !== "string")
+function normalizePath(path7) {
+  if (typeof path7 !== "string")
     throw new Error("string expected");
-  path8 = sysPath2.normalize(path8);
-  path8 = path8.replace(/\\/g, "/");
+  path7 = sysPath2.normalize(path7);
+  path7 = path7.replace(/\\/g, "/");
   let prepend = false;
-  if (path8.startsWith("//"))
+  if (path7.startsWith("//"))
     prepend = true;
   const DOUBLE_SLASH_RE2 = /\/\//;
-  while (path8.match(DOUBLE_SLASH_RE2))
-    path8 = path8.replace(DOUBLE_SLASH_RE2, "/");
+  while (path7.match(DOUBLE_SLASH_RE2))
+    path7 = path7.replace(DOUBLE_SLASH_RE2, "/");
   if (prepend)
-    path8 = "/" + path8;
-  return path8;
+    path7 = "/" + path7;
+  return path7;
 }
 function matchPatterns(patterns, testString, stats) {
-  const path8 = normalizePath(testString);
+  const path7 = normalizePath(testString);
   for (let index = 0; index < patterns.length; index++) {
     const pattern = patterns[index];
-    if (pattern(path8, stats)) {
+    if (pattern(path7, stats)) {
       return true;
     }
   }
@@ -1085,19 +1083,19 @@ var toUnix = (string) => {
   }
   return str;
 };
-var normalizePathToUnix = (path8) => toUnix(sysPath2.normalize(toUnix(path8)));
-var normalizeIgnored = (cwd = "") => (path8) => {
-  if (typeof path8 === "string") {
-    return normalizePathToUnix(sysPath2.isAbsolute(path8) ? path8 : sysPath2.join(cwd, path8));
+var normalizePathToUnix = (path7) => toUnix(sysPath2.normalize(toUnix(path7)));
+var normalizeIgnored = (cwd = "") => (path7) => {
+  if (typeof path7 === "string") {
+    return normalizePathToUnix(sysPath2.isAbsolute(path7) ? path7 : sysPath2.join(cwd, path7));
   } else {
-    return path8;
+    return path7;
   }
 };
-var getAbsolutePath = (path8, cwd) => {
-  if (sysPath2.isAbsolute(path8)) {
-    return path8;
+var getAbsolutePath = (path7, cwd) => {
+  if (sysPath2.isAbsolute(path7)) {
+    return path7;
   }
-  return sysPath2.join(cwd, path8);
+  return sysPath2.join(cwd, path7);
 };
 var EMPTY_SET = Object.freeze(/* @__PURE__ */ new Set());
 var DirEntry = class {
@@ -1152,10 +1150,10 @@ var DirEntry = class {
 var STAT_METHOD_F = "stat";
 var STAT_METHOD_L = "lstat";
 var WatchHelper = class {
-  constructor(path8, follow, fsw) {
+  constructor(path7, follow, fsw) {
     this.fsw = fsw;
-    const watchPath = path8;
-    this.path = path8 = path8.replace(REPLACER_RE, "");
+    const watchPath = path7;
+    this.path = path7 = path7.replace(REPLACER_RE, "");
     this.watchPath = watchPath;
     this.fullWatchPath = sysPath2.resolve(watchPath);
     this.dirParts = [];
@@ -1277,20 +1275,20 @@ var FSWatcher = class extends EventEmitter {
     this._closePromise = void 0;
     let paths = unifyPaths(paths_);
     if (cwd) {
-      paths = paths.map((path8) => {
-        const absPath = getAbsolutePath(path8, cwd);
+      paths = paths.map((path7) => {
+        const absPath = getAbsolutePath(path7, cwd);
         return absPath;
       });
     }
-    paths.forEach((path8) => {
-      this._removeIgnoredPath(path8);
+    paths.forEach((path7) => {
+      this._removeIgnoredPath(path7);
     });
     this._userIgnored = void 0;
     if (!this._readyCount)
       this._readyCount = 0;
     this._readyCount += paths.length;
-    Promise.all(paths.map(async (path8) => {
-      const res = await this._nodeFsHandler._addToNodeFs(path8, !_internal, void 0, 0, _origAdd);
+    Promise.all(paths.map(async (path7) => {
+      const res = await this._nodeFsHandler._addToNodeFs(path7, !_internal, void 0, 0, _origAdd);
       if (res)
         this._emitReady();
       return res;
@@ -1312,17 +1310,17 @@ var FSWatcher = class extends EventEmitter {
       return this;
     const paths = unifyPaths(paths_);
     const { cwd } = this.options;
-    paths.forEach((path8) => {
-      if (!sysPath2.isAbsolute(path8) && !this._closers.has(path8)) {
+    paths.forEach((path7) => {
+      if (!sysPath2.isAbsolute(path7) && !this._closers.has(path7)) {
         if (cwd)
-          path8 = sysPath2.join(cwd, path8);
-        path8 = sysPath2.resolve(path8);
+          path7 = sysPath2.join(cwd, path7);
+        path7 = sysPath2.resolve(path7);
       }
-      this._closePath(path8);
-      this._addIgnoredPath(path8);
-      if (this._watched.has(path8)) {
+      this._closePath(path7);
+      this._addIgnoredPath(path7);
+      if (this._watched.has(path7)) {
         this._addIgnoredPath({
-          path: path8,
+          path: path7,
           recursive: true
         });
       }
@@ -1386,38 +1384,38 @@ var FSWatcher = class extends EventEmitter {
    * @param stats arguments to be passed with event
    * @returns the error if defined, otherwise the value of the FSWatcher instance's `closed` flag
    */
-  async _emit(event, path8, stats) {
+  async _emit(event, path7, stats) {
     if (this.closed)
       return;
     const opts = this.options;
     if (isWindows)
-      path8 = sysPath2.normalize(path8);
+      path7 = sysPath2.normalize(path7);
     if (opts.cwd)
-      path8 = sysPath2.relative(opts.cwd, path8);
-    const args = [path8];
+      path7 = sysPath2.relative(opts.cwd, path7);
+    const args = [path7];
     if (stats != null)
       args.push(stats);
     const awf = opts.awaitWriteFinish;
     let pw;
-    if (awf && (pw = this._pendingWrites.get(path8))) {
+    if (awf && (pw = this._pendingWrites.get(path7))) {
       pw.lastChange = /* @__PURE__ */ new Date();
       return this;
     }
     if (opts.atomic) {
       if (event === EVENTS.UNLINK) {
-        this._pendingUnlinks.set(path8, [event, ...args]);
+        this._pendingUnlinks.set(path7, [event, ...args]);
         setTimeout(() => {
-          this._pendingUnlinks.forEach((entry, path9) => {
+          this._pendingUnlinks.forEach((entry, path8) => {
             this.emit(...entry);
             this.emit(EVENTS.ALL, ...entry);
-            this._pendingUnlinks.delete(path9);
+            this._pendingUnlinks.delete(path8);
           });
         }, typeof opts.atomic === "number" ? opts.atomic : 100);
         return this;
       }
-      if (event === EVENTS.ADD && this._pendingUnlinks.has(path8)) {
+      if (event === EVENTS.ADD && this._pendingUnlinks.has(path7)) {
         event = EVENTS.CHANGE;
-        this._pendingUnlinks.delete(path8);
+        this._pendingUnlinks.delete(path7);
       }
     }
     if (awf && (event === EVENTS.ADD || event === EVENTS.CHANGE) && this._readyEmitted) {
@@ -1435,16 +1433,16 @@ var FSWatcher = class extends EventEmitter {
           this.emitWithAll(event, args);
         }
       };
-      this._awaitWriteFinish(path8, awf.stabilityThreshold, event, awfEmit);
+      this._awaitWriteFinish(path7, awf.stabilityThreshold, event, awfEmit);
       return this;
     }
     if (event === EVENTS.CHANGE) {
-      const isThrottled = !this._throttle(EVENTS.CHANGE, path8, 50);
+      const isThrottled = !this._throttle(EVENTS.CHANGE, path7, 50);
       if (isThrottled)
         return this;
     }
     if (opts.alwaysStat && stats === void 0 && (event === EVENTS.ADD || event === EVENTS.ADD_DIR || event === EVENTS.CHANGE)) {
-      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path8) : path8;
+      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path7) : path7;
       let stats2;
       try {
         stats2 = await stat3(fullPath);
@@ -1475,23 +1473,23 @@ var FSWatcher = class extends EventEmitter {
    * @param timeout duration of time to suppress duplicate actions
    * @returns tracking object or false if action should be suppressed
    */
-  _throttle(actionType, path8, timeout) {
+  _throttle(actionType, path7, timeout) {
     if (!this._throttled.has(actionType)) {
       this._throttled.set(actionType, /* @__PURE__ */ new Map());
     }
     const action = this._throttled.get(actionType);
     if (!action)
       throw new Error("invalid throttle");
-    const actionPath = action.get(path8);
+    const actionPath = action.get(path7);
     if (actionPath) {
       actionPath.count++;
       return false;
     }
     let timeoutObject;
     const clear = () => {
-      const item = action.get(path8);
+      const item = action.get(path7);
       const count = item ? item.count : 0;
-      action.delete(path8);
+      action.delete(path7);
       clearTimeout(timeoutObject);
       if (item)
         clearTimeout(item.timeoutObject);
@@ -1499,7 +1497,7 @@ var FSWatcher = class extends EventEmitter {
     };
     timeoutObject = setTimeout(clear, timeout);
     const thr = { timeoutObject, clear, count: 0 };
-    action.set(path8, thr);
+    action.set(path7, thr);
     return thr;
   }
   _incrReadyCount() {
@@ -1513,44 +1511,44 @@ var FSWatcher = class extends EventEmitter {
    * @param event
    * @param awfEmit Callback to be called when ready for event to be emitted.
    */
-  _awaitWriteFinish(path8, threshold, event, awfEmit) {
+  _awaitWriteFinish(path7, threshold, event, awfEmit) {
     const awf = this.options.awaitWriteFinish;
     if (typeof awf !== "object")
       return;
     const pollInterval = awf.pollInterval;
     let timeoutHandler;
-    let fullPath = path8;
-    if (this.options.cwd && !sysPath2.isAbsolute(path8)) {
-      fullPath = sysPath2.join(this.options.cwd, path8);
+    let fullPath = path7;
+    if (this.options.cwd && !sysPath2.isAbsolute(path7)) {
+      fullPath = sysPath2.join(this.options.cwd, path7);
     }
     const now = /* @__PURE__ */ new Date();
     const writes = this._pendingWrites;
     function awaitWriteFinishFn(prevStat) {
       statcb(fullPath, (err, curStat) => {
-        if (err || !writes.has(path8)) {
+        if (err || !writes.has(path7)) {
           if (err && err.code !== "ENOENT")
             awfEmit(err);
           return;
         }
         const now2 = Number(/* @__PURE__ */ new Date());
         if (prevStat && curStat.size !== prevStat.size) {
-          writes.get(path8).lastChange = now2;
+          writes.get(path7).lastChange = now2;
         }
-        const pw = writes.get(path8);
+        const pw = writes.get(path7);
         const df = now2 - pw.lastChange;
         if (df >= threshold) {
-          writes.delete(path8);
+          writes.delete(path7);
           awfEmit(void 0, curStat);
         } else {
           timeoutHandler = setTimeout(awaitWriteFinishFn, pollInterval, curStat);
         }
       });
     }
-    if (!writes.has(path8)) {
-      writes.set(path8, {
+    if (!writes.has(path7)) {
+      writes.set(path7, {
         lastChange: now,
         cancelWait: () => {
-          writes.delete(path8);
+          writes.delete(path7);
           clearTimeout(timeoutHandler);
           return event;
         }
@@ -1561,8 +1559,8 @@ var FSWatcher = class extends EventEmitter {
   /**
    * Determines whether user has asked to ignore this path.
    */
-  _isIgnored(path8, stats) {
-    if (this.options.atomic && DOT_RE.test(path8))
+  _isIgnored(path7, stats) {
+    if (this.options.atomic && DOT_RE.test(path7))
       return true;
     if (!this._userIgnored) {
       const { cwd } = this.options;
@@ -1572,17 +1570,17 @@ var FSWatcher = class extends EventEmitter {
       const list = [...ignoredPaths.map(normalizeIgnored(cwd)), ...ignored];
       this._userIgnored = anymatch(list, void 0);
     }
-    return this._userIgnored(path8, stats);
+    return this._userIgnored(path7, stats);
   }
-  _isntIgnored(path8, stat4) {
-    return !this._isIgnored(path8, stat4);
+  _isntIgnored(path7, stat4) {
+    return !this._isIgnored(path7, stat4);
   }
   /**
    * Provides a set of common helpers and properties relating to symlink handling.
    * @param path file or directory pattern being watched
    */
-  _getWatchHelpers(path8) {
-    return new WatchHelper(path8, this.options.followSymlinks, this);
+  _getWatchHelpers(path7) {
+    return new WatchHelper(path7, this.options.followSymlinks, this);
   }
   // Directory helpers
   // -----------------
@@ -1614,63 +1612,63 @@ var FSWatcher = class extends EventEmitter {
    * @param item      base path of item/directory
    */
   _remove(directory, item, isDirectory) {
-    const path8 = sysPath2.join(directory, item);
-    const fullPath = sysPath2.resolve(path8);
-    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path8) || this._watched.has(fullPath);
-    if (!this._throttle("remove", path8, 100))
+    const path7 = sysPath2.join(directory, item);
+    const fullPath = sysPath2.resolve(path7);
+    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path7) || this._watched.has(fullPath);
+    if (!this._throttle("remove", path7, 100))
       return;
     if (!isDirectory && this._watched.size === 1) {
       this.add(directory, item, true);
     }
-    const wp = this._getWatchedDir(path8);
+    const wp = this._getWatchedDir(path7);
     const nestedDirectoryChildren = wp.getChildren();
-    nestedDirectoryChildren.forEach((nested) => this._remove(path8, nested));
+    nestedDirectoryChildren.forEach((nested) => this._remove(path7, nested));
     const parent = this._getWatchedDir(directory);
     const wasTracked = parent.has(item);
     parent.remove(item);
     if (this._symlinkPaths.has(fullPath)) {
       this._symlinkPaths.delete(fullPath);
     }
-    let relPath = path8;
+    let relPath = path7;
     if (this.options.cwd)
-      relPath = sysPath2.relative(this.options.cwd, path8);
+      relPath = sysPath2.relative(this.options.cwd, path7);
     if (this.options.awaitWriteFinish && this._pendingWrites.has(relPath)) {
       const event = this._pendingWrites.get(relPath).cancelWait();
       if (event === EVENTS.ADD)
         return;
     }
-    this._watched.delete(path8);
+    this._watched.delete(path7);
     this._watched.delete(fullPath);
     const eventName = isDirectory ? EVENTS.UNLINK_DIR : EVENTS.UNLINK;
-    if (wasTracked && !this._isIgnored(path8))
-      this._emit(eventName, path8);
-    this._closePath(path8);
+    if (wasTracked && !this._isIgnored(path7))
+      this._emit(eventName, path7);
+    this._closePath(path7);
   }
   /**
    * Closes all watchers for a path
    */
-  _closePath(path8) {
-    this._closeFile(path8);
-    const dir = sysPath2.dirname(path8);
-    this._getWatchedDir(dir).remove(sysPath2.basename(path8));
+  _closePath(path7) {
+    this._closeFile(path7);
+    const dir = sysPath2.dirname(path7);
+    this._getWatchedDir(dir).remove(sysPath2.basename(path7));
   }
   /**
    * Closes only file-specific watchers
    */
-  _closeFile(path8) {
-    const closers = this._closers.get(path8);
+  _closeFile(path7) {
+    const closers = this._closers.get(path7);
     if (!closers)
       return;
     closers.forEach((closer) => closer());
-    this._closers.delete(path8);
+    this._closers.delete(path7);
   }
-  _addPathCloser(path8, closer) {
+  _addPathCloser(path7, closer) {
     if (!closer)
       return;
-    let list = this._closers.get(path8);
+    let list = this._closers.get(path7);
     if (!list) {
       list = [];
-      this._closers.set(path8, list);
+      this._closers.set(path7, list);
     }
     list.push(closer);
   }
@@ -2233,7 +2231,7 @@ var TranscriptTailer = class {
         if (root && commandLine) {
           const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
           for (const relPath of readPaths) {
-            this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, "Read");
+            this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, "Read", "reading");
             this.onEvent({
               kind,
               toolName: "run_command",
@@ -2260,7 +2258,7 @@ var TranscriptTailer = class {
           if (agent.model) ev.agentModel = agent.model;
           ev.agentColor = agent.color;
           const verb = ev.action === "reading" ? "Read" : ev.action === "creating" ? "Created" : "Modified";
-          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb);
+          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb, ev.action);
         }
         this.onEvent(ev);
       }
@@ -2512,11 +2510,11 @@ Diff.prototype = {
       }
     }
   },
-  addToPath: function addToPath(path8, added, removed, oldPosInc, options) {
-    var last = path8.lastComponent;
+  addToPath: function addToPath(path7, added, removed, oldPosInc, options) {
+    var last = path7.lastComponent;
     if (last && !options.oneChangePerToken && last.added === added && last.removed === removed) {
       return {
-        oldPos: path8.oldPos + oldPosInc,
+        oldPos: path7.oldPos + oldPosInc,
         lastComponent: {
           count: last.count + 1,
           added,
@@ -2526,7 +2524,7 @@ Diff.prototype = {
       };
     } else {
       return {
-        oldPos: path8.oldPos + oldPosInc,
+        oldPos: path7.oldPos + oldPosInc,
         lastComponent: {
           count: 1,
           added,
@@ -3370,16 +3368,6 @@ var IpcBridge = class {
       })
     );
     this.disposables.push(
-      orca.panels.handle("killNativePopups", () => ({
-        killed: this.deps.killNativePopups()
-      }))
-    );
-    this.disposables.push(
-      orca.panels.handle("testNativePopup", () => ({
-        spawned: this.deps.testNativePopup()
-      }))
-    );
-    this.disposables.push(
       orca.panels.handle("openInEditor", async (input) => {
         if (!this.deps.openInEditor) {
           return { opened: false, error: "Not supported" };
@@ -3463,417 +3451,6 @@ var IpcBridge = class {
       d.dispose();
     }
     this.disposables = [];
-  }
-};
-
-// src/worker/native-popup-manager.ts
-import { execFile as execFile3 } from "node:child_process";
-import fs4 from "node:fs";
-import os2 from "node:os";
-import path6 from "node:path";
-var globalSessionSeq = 0;
-function escapePsSingleQuotes(value) {
-  return value.replace(/'/g, "''");
-}
-function buildLabGridWtArgs(slots, windowName = "new") {
-  const args = ["-w", windowName];
-  slots.forEach((item, idx) => {
-    const paneTarget = [
-      "--title",
-      item.title,
-      "--suppressApplicationTitle",
-      "powershell.exe",
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      item.scriptPath
-    ];
-    if (idx === 0) {
-      args.push("--size", "145,40", "new-tab", ...paneTarget);
-    } else if (idx === 1) {
-      args.push(";", "split-pane", "-V", ...paneTarget);
-    } else if (idx === 2) {
-      args.push(";", "split-pane", "-H", ...paneTarget);
-    } else if (idx === 3) {
-      args.push(";", "move-focus", "left", ";", "split-pane", "-H", ...paneTarget);
-    } else {
-      args.push(";", "split-pane", "-V", ...paneTarget);
-    }
-  });
-  return args;
-}
-function buildTrueColorHighlighterSnippet() {
-  return [
-    `$E = [char]27`,
-    `$Q = [char]34`,
-    `$SQ = [char]39`,
-    `$RST = "$E[0m"`,
-    `$C_CYAN = "$E[38;2;56;189;248m"`,
-    `$C_YELLOW = "$E[38;2;250;204;21m"`,
-    `$C_PURPLE = "$E[38;2;192;132;252m"`,
-    `$C_STR = "$E[38;2;253;224;71m"`,
-    `$C_GREEN = "$E[38;2;74;222;128m"`,
-    `$C_RED = "$E[38;2;248;113;113m"`,
-    `$C_GRAY = "$E[38;2;113;113;122m"`,
-    `$C_TEXT = "$E[38;2;226;232;240m"`,
-    `$BG_ADD = "$E[48;2;20;48;32m"`,
-    `$BG_DEL = "$E[48;2;58;24;28m"`,
-    `$kw = '\\b(?:const|let|var|function|async|await|return|import|export|from|if|else|for|while|class|def|try|catch|type|interface|new|true|false|null)\\b'`,
-    `$tokenPattern = "(\\/\\/.*$|#.*$|$SQ[^$SQ]*$SQ|$Q[^$Q]*$Q|$kw|\\b\\d+(?:\\.\\d+)?\\b)"`,
-    `function Write-TrueColorCode([string]$codeText, [string]$bgPrefix) {`,
-    `  $parts = [regex]::Split($codeText, $tokenPattern)`,
-    `  $out = $bgPrefix`,
-    `  foreach ($p in $parts) {`,
-    `    if (-not $p) { continue }`,
-    `    if ($p -match '^(\\/\\/|#)') { $out += "$C_GRAY$p" }`,
-    `    elseif ($p.StartsWith([string]$SQ) -or $p.StartsWith([string]$Q)) { $out += "$C_STR$p" }`,
-    `    elseif ($p -match "^$kw$") { $out += "$C_PURPLE$p" }`,
-    `    elseif ($p -match '^\\d+(\\.\\d+)?$') { $out += "$C_CYAN$p" }`,
-    `    else { $out += "$C_TEXT$p" }`,
-    `  }`,
-    `  Write-Host "$out$RST"`,
-    `}`
-  ].join("\n");
-}
-function buildPersistentPaneScript(params) {
-  const slotNum = params.slot + 1;
-  const safeQueue = escapePsSingleQuotes(params.queueFilePath);
-  const safePid = escapePsSingleQuotes(params.pidFilePath);
-  const safeExit = escapePsSingleQuotes(params.exitSignalPath);
-  return [
-    `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
-    `try { [System.IO.File]::WriteAllText('${safePid}', "$PID") } catch {}`,
-    buildTrueColorHighlighterSnippet(),
-    `function Draw-LabHeader([string]$titleText, [string]$subText, [string]$badgeColor, [string]$badgeText) {`,
-    `  Clear-Host`,
-    `  $H = [string][char]0x2500`,
-    `  $V = [string][char]0x2502`,
-    `  $TL = [string][char]0x256D`,
-    `  $TR = [string][char]0x256E`,
-    `  $BL = [string][char]0x2570`,
-    `  $BR = [string][char]0x256F`,
-    `  $bar = $H * 58`,
-    `  Write-Host "$C_CYAN$TL$bar$TR$RST"`,
-    `  Write-Host "$C_CYAN$V$RST \${badgeColor}[$badgeText]$RST \${C_YELLOW}$titleText$C_GRAY  [BAY 0${slotNum}/0${params.maxSlots}]$RST"`,
-    `  Write-Host "$C_CYAN$V$RST $C_PURPLE$subText$RST"`,
-    `  Write-Host "$C_CYAN$BL$bar$BR$RST"`,
-    `  Write-Host ""`,
-    `}`,
-    `Draw-LabHeader "ANTIGRAVITY LAB MONITOR" "Awaiting agent stream..." $C_GRAY "STANDBY"`,
-    `$cursorLine = 0`,
-    `while ($true) {`,
-    `  if (Test-Path -LiteralPath '${safeExit}') {`,
-    `    try { Remove-Item -LiteralPath '${safePid}' -Force -ErrorAction SilentlyContinue } catch {}`,
-    `    exit 0`,
-    `  }`,
-    `  if (Test-Path -LiteralPath '${safeQueue}') {`,
-    `    $rawLines = @()`,
-    `    try { $rawLines = [System.IO.File]::ReadAllLines('${safeQueue}') } catch {}`,
-    `    while ($cursorLine -lt $rawLines.Count) {`,
-    `      if (Test-Path -LiteralPath '${safeExit}') {`,
-    `        try { Remove-Item -LiteralPath '${safePid}' -Force -ErrorAction SilentlyContinue } catch {}`,
-    `        exit 0`,
-    `      }`,
-    `      $jsonLine = $rawLines[$cursorLine]`,
-    `      $cursorLine += 1`,
-    `      if (-not $jsonLine -or -not $jsonLine.Trim()) { continue }`,
-    `      try { $frame = $jsonLine | ConvertFrom-Json } catch { continue }`,
-    `      $badgeCol = if ($frame.color -eq 'Red') { $C_RED } else { $C_GREEN }`,
-    `      Draw-LabHeader ([string]$frame.title) ([string]$frame.subtitle) $badgeCol "LIVE"`,
-    `      foreach ($l in $frame.lines) {`,
-    `        $s = [string]$l`,
-    `        $t = Get-Date -Format 'HH:mm:ss.fff'`,
-    `        if ($s.StartsWith('- ')) {`,
-    `          Write-Host "\${C_GRAY}[$t] $BG_DEL$C_RED$s$RST"`,
-    `        } elseif ($s.StartsWith('[SECURITY]') -or $s.StartsWith('[REDACTED]')) {`,
-    `          Write-Host "\${C_GRAY}[$t] $BG_DEL$C_RED$s$RST"`,
-    `        } elseif ($s.StartsWith('[AGENT:') -or $s.StartsWith('[SUBAGENT]')) {`,
-    `          Write-Host "\${C_GRAY}[$t] $C_CYAN$s$RST"`,
-    `        } elseif ($s.StartsWith('[DONE]') -or $s.StartsWith('[TEST]')) {`,
-    `          Write-Host "\${C_GRAY}[$t] $C_GREEN$s$RST"`,
-    `        } elseif ($s.StartsWith('+ ')) {`,
-    `          Write-Host "\${C_GRAY}[$t] $BG_ADD$C_GREEN+ $RST" -NoNewline`,
-    `          Write-TrueColorCode $s.Substring(2) $BG_ADD`,
-    `        } else {`,
-    `          Write-Host "\${C_GRAY}[$t] $RST" -NoNewline`,
-    `          Write-TrueColorCode $s ""`,
-    `        }`,
-    `        Start-Sleep -Milliseconds 45`,
-    `      }`,
-    `      Write-Host ""`,
-    `      Write-Host "\${C_GREEN}[####################] 100% DONE $([char]0x00B7) READY FOR NEXT$RST"`,
-    `      Write-Host "\${C_GRAY}[ANTIGRAVITY] Idle auto-close armed...$RST"`,
-    `    }`,
-    `  }`,
-    `  Start-Sleep -Milliseconds 200`,
-    `}`
-  ].join("\n");
-}
-function defaultLaunchLab(slots, onDone, windowName = "new") {
-  const wtArgs = buildLabGridWtArgs(slots, windowName);
-  execFile3("wt.exe", wtArgs, { windowsHide: true }, (err) => {
-    if (!err) {
-      onDone(true);
-      return;
-    }
-    const primary = slots[0];
-    if (!primary) {
-      onDone(false);
-      return;
-    }
-    const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${escapePsSingleQuotes(primary.scriptPath)}' -WindowStyle Normal`;
-    execFile3(
-      "powershell.exe",
-      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", launcherCmd],
-      { windowsHide: true },
-      (fbErr) => {
-        onDone(!fbErr);
-      }
-    );
-  });
-}
-var NativePopupManager = class {
-  enabled;
-  maxWindows;
-  idleCloseMs;
-  tempRoot;
-  launchLabFn;
-  onError;
-  sessionDir = null;
-  windowName = "new";
-  labLaunched = false;
-  labLaunchedAt = 0;
-  nextSlot = 0;
-  idleCloseTimer = null;
-  constructor(options = {}) {
-    this.enabled = options.enabled ?? true;
-    this.maxWindows = Math.max(1, Math.min(4, options.maxWindows ?? 4));
-    this.idleCloseMs = Math.max(1e3, (options.holdSeconds ?? 12) * 1e3);
-    this.tempRoot = options.tempRoot ?? os2.tmpdir();
-    this.launchLabFn = options.launchLabFn ?? defaultLaunchLab;
-    this.onError = options.onError;
-  }
-  updateConfig(enabled, maxWindows) {
-    this.enabled = enabled;
-    if (typeof maxWindows === "number" && Number.isFinite(maxWindows)) {
-      this.maxWindows = Math.max(1, Math.min(4, maxWindows));
-    }
-    if (!enabled) {
-      this.killAll();
-    }
-  }
-  getActiveCount() {
-    return this.isLabAlive() ? this.maxWindows : 0;
-  }
-  getSessionDir() {
-    return this.sessionDir;
-  }
-  isLabAlive() {
-    if (!this.labLaunched || !this.sessionDir) return false;
-    if (Date.now() - this.labLaunchedAt < 4e3) return true;
-    for (let s = 0; s < this.maxWindows; s += 1) {
-      const pidFile = path6.join(this.sessionDir, `pane-${s}.pid`);
-      try {
-        const raw = fs4.readFileSync(pidFile, "utf8").trim();
-        const pid = Number.parseInt(raw, 10);
-        if (Number.isFinite(pid) && pid > 0) {
-          process.kill(pid, 0);
-          return true;
-        }
-      } catch {
-      }
-    }
-    return false;
-  }
-  cleanupStaleLabSessions() {
-    try {
-      const now = Date.now();
-      for (const entry of fs4.readdirSync(this.tempRoot)) {
-        if (!entry.startsWith("ag-live-lab-")) continue;
-        const fullDir = path6.join(this.tempRoot, entry);
-        if (fullDir === this.sessionDir) continue;
-        const sig = path6.join(fullDir, "exit.signal");
-        try {
-          if (!fs4.existsSync(sig)) {
-            fs4.writeFileSync(sig, "EXIT\n", "utf8");
-          }
-          const stat4 = fs4.statSync(fullDir);
-          if (now - stat4.mtimeMs > 5 * 60 * 1e3) {
-            fs4.rmSync(fullDir, { recursive: true, force: true });
-          }
-        } catch {
-        }
-      }
-    } catch {
-    }
-  }
-  scheduleIdleClose() {
-    if (this.idleCloseTimer) {
-      clearTimeout(this.idleCloseTimer);
-    }
-    this.idleCloseTimer = setTimeout(() => {
-      this.idleCloseTimer = null;
-      this.killAll();
-    }, this.idleCloseMs);
-    this.idleCloseTimer.unref?.();
-  }
-  ensureLabSession() {
-    if (!this.enabled) return false;
-    if (this.isLabAlive()) return true;
-    this.cleanupStaleLabSessions();
-    globalSessionSeq += 1;
-    const dir = path6.join(this.tempRoot, `ag-live-lab-${process.pid}-${globalSessionSeq}`);
-    fs4.mkdirSync(dir, { recursive: true });
-    this.sessionDir = dir;
-    this.windowName = `ag-lab-${process.pid}-${globalSessionSeq}`;
-    this.nextSlot = 0;
-    const exitSignalPath = path6.join(dir, "exit.signal");
-    const slots = [];
-    for (let s = 0; s < this.maxWindows; s += 1) {
-      const queueFilePath = path6.join(dir, `slot-${s}.jsonl`);
-      const pidFilePath = path6.join(dir, `pane-${s}.pid`);
-      const scriptPath = path6.join(dir, `pane-${s}.ps1`);
-      fs4.writeFileSync(queueFilePath, "", "utf8");
-      const script = buildPersistentPaneScript({
-        slot: s,
-        maxSlots: this.maxWindows,
-        queueFilePath,
-        pidFilePath,
-        exitSignalPath
-      });
-      fs4.writeFileSync(scriptPath, script, "utf8");
-      slots.push({
-        slot: s,
-        title: `[LAB ${s + 1}/${this.maxWindows}] Antigravity`,
-        scriptPath
-      });
-    }
-    this.labLaunched = true;
-    this.labLaunchedAt = Date.now();
-    try {
-      this.launchLabFn(
-        slots,
-        (ok) => {
-          if (!ok) {
-            this.labLaunched = false;
-            this.onError?.("Failed to launch Persistent 2x2 Lab Grid");
-          }
-        },
-        this.windowName
-      );
-      return true;
-    } catch (err) {
-      this.labLaunched = false;
-      this.onError?.(`ensureLabSession threw: ${String(err)}`);
-      return false;
-    }
-  }
-  enqueueFrame(frame) {
-    if (!this.ensureLabSession() || !this.sessionDir) return false;
-    const slot = this.nextSlot % this.maxWindows;
-    this.nextSlot = (slot + 1) % this.maxWindows;
-    const queueFilePath = path6.join(this.sessionDir, `slot-${slot}.jsonl`);
-    const safeFrame = {
-      title: frame.title.slice(0, 100),
-      subtitle: frame.subtitle.slice(0, 90),
-      color: frame.color,
-      lines: frame.lines.slice(0, 38).map((l) => l.replace(/[\r\n]+/g, " ").slice(0, 200))
-    };
-    try {
-      fs4.appendFileSync(queueFilePath, `${JSON.stringify(safeFrame)}
-`, "utf8");
-      this.scheduleIdleClose();
-      return true;
-    } catch (err) {
-      this.onError?.(`enqueueFrame failed: ${String(err)}`);
-      return false;
-    }
-  }
-  spawnCodePopup(params) {
-    const role = params.agentRole ?? "Main Agent";
-    const modelTag = params.agentModel ? ` \xB7 ${params.agentModel}` : "";
-    const safeLines = params.isSecret ? [
-      `[SECURITY] Guarded secret file: ${params.relPath}`,
-      `[REDACTED] Content hidden for safety`
-    ] : [
-      `[AGENT:${role}${modelTag}] Modifying ${params.relPath}`,
-      ...params.lines.slice(0, 35),
-      `[DONE] ${params.relPath} updated.`
-    ];
-    const color = params.isSecret || params.isGuarded ? "Red" : "Green";
-    return this.enqueueFrame({
-      title: `[CODE] ${params.relPath}`,
-      subtitle: `${role}${modelTag}`,
-      color,
-      lines: safeLines
-    });
-  }
-  focusLabWindow() {
-    if (this.launchLabFn !== defaultLaunchLab) return;
-    execFile3("wt.exe", ["-w", this.windowName, "focus-tab", "-t", "0"], { windowsHide: true }, () => {
-    });
-  }
-  spawnTestPopup() {
-    const wasAlive = this.isLabAlive();
-    const bay = this.nextSlot % this.maxWindows + 1;
-    const ok = this.enqueueFrame({
-      title: `[CODE] lab/bay-0${bay}.ts`,
-      subtitle: "Main Agent \xB7 gemini-4-neon-medium",
-      color: "Green",
-      lines: [
-        `[AGENT:Main Agent \xB7 gemini-4-neon-medium] Streaming bay-0${bay}.ts`,
-        `- const mode = 'popup-spam';`,
-        `+ import { LabGrid } from './lab-grid';`,
-        `+ export function monitorBay(id = ${bay}) {`,
-        `+   return { bay: id, status: "LIVE", exitCode: 0 };`,
-        `+ }`,
-        `[DONE] lab/bay-0${bay}.ts updated.`
-      ]
-    });
-    if (ok && wasAlive) {
-      this.focusLabWindow();
-    }
-    return ok;
-  }
-  closeLabTerminalWindow() {
-    if (this.launchLabFn !== defaultLaunchLab) return;
-    const cmd = "Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '\\[LAB \\d+/\\d+\\] Antigravity' } | ForEach-Object { $_.CloseMainWindow() | Out-Null }";
-    execFile3(
-      "powershell.exe",
-      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", cmd],
-      { windowsHide: true },
-      () => {
-      }
-    );
-  }
-  killAll() {
-    if (this.idleCloseTimer) {
-      clearTimeout(this.idleCloseTimer);
-      this.idleCloseTimer = null;
-    }
-    if (!this.sessionDir) return 0;
-    const dir = this.sessionDir;
-    const count = this.labLaunched ? this.maxWindows : 0;
-    try {
-      fs4.writeFileSync(path6.join(dir, "exit.signal"), "EXIT\n", "utf8");
-    } catch {
-    }
-    this.labLaunched = false;
-    this.sessionDir = null;
-    this.nextSlot = 0;
-    const closeWinTimer = setTimeout(() => {
-      this.closeLabTerminalWindow();
-    }, 350);
-    closeWinTimer.unref?.();
-    const cleanupTimer = setTimeout(() => {
-      try {
-        fs4.rmSync(dir, { recursive: true, force: true });
-      } catch {
-      }
-    }, 1500);
-    cleanupTimer.unref?.();
-    return count;
   }
 };
 
@@ -4383,7 +3960,7 @@ var SubagentRegistry = class {
     this.onChange?.();
     return info;
   }
-  recordFileTouch(convId, relPath, verb = "Modified") {
+  recordFileTouch(convId, relPath, verb = "Modified", action) {
     const info = this.ensureAgent(convId);
     let set = this.touchedFilesByAgent.get(convId);
     if (!set) {
@@ -4392,6 +3969,10 @@ var SubagentRegistry = class {
     }
     set.add(relPath);
     info.filesTouched = set.size;
+    info.activeFile = relPath;
+    if (action) {
+      info.activeAction = action;
+    }
     this.recordTimelineEvent({
       timestamp: Date.now(),
       agentId: info.id,
@@ -4488,8 +4069,8 @@ var SubagentRegistry = class {
 };
 
 // src/worker/workspace-tree.ts
-import fs5 from "node:fs/promises";
-import path7 from "node:path";
+import fs4 from "node:fs/promises";
+import path6 from "node:path";
 var IGNORED_NAMES = /* @__PURE__ */ new Set([
   ".git",
   "node_modules",
@@ -4506,7 +4087,7 @@ async function scanDir(dirPath, relBase, depth) {
   if (depth > MAX_SCAN_DEPTH) return [];
   let entries;
   try {
-    entries = await fs5.readdir(dirPath, { withFileTypes: true });
+    entries = await fs4.readdir(dirPath, { withFileTypes: true });
   } catch {
     return [];
   }
@@ -4516,7 +4097,7 @@ async function scanDir(dirPath, relBase, depth) {
     if (IGNORED_NAMES.has(entry.name)) continue;
     const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      const children = await scanDir(path7.join(dirPath, entry.name), relPath, depth + 1);
+      const children = await scanDir(path6.join(dirPath, entry.name), relPath, depth + 1);
       dirs.push({
         name: entry.name,
         relPath,
@@ -4565,12 +4146,6 @@ async function activate(orca) {
       if (typeof obj.autoExpandActiveFolders === "boolean") {
         settings.autoExpandActiveFolders = obj.autoExpandActiveFolders;
       }
-      if (typeof obj.nativePopupsEnabled === "boolean") {
-        settings.nativePopupsEnabled = obj.nativePopupsEnabled;
-      }
-      if (typeof obj.maxNativePopups === "number") {
-        settings.maxNativePopups = obj.maxNativePopups;
-      }
     }
   } catch {
   }
@@ -4578,12 +4153,6 @@ async function activate(orca) {
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
   let ipcBridge = null;
-  const lastPopupAt = /* @__PURE__ */ new Map();
-  const popupManager = new NativePopupManager({
-    enabled: settings.nativePopupsEnabled,
-    maxWindows: settings.maxNativePopups,
-    onError: (msg) => orca.log(`[antigravity-live-explorer] Popup: ${msg}`)
-  });
   const subagentRegistry = new SubagentRegistry(8e3, () => {
     ipcBridge?.scheduleDelta(false);
     syncStatusBar();
@@ -4605,40 +4174,6 @@ async function activate(orca) {
       stateMachine.getLastModifiedFile()
     );
   }
-  const maybeSpawnCodePopup = async (ev) => {
-    if (!workspaceRoot || !settings.nativePopupsEnabled) return;
-    if (ev.relPath.startsWith(".orca/")) return;
-    const isMutating = ev.action === "writing" || ev.action === "creating" || ev.action === "recently_modified";
-    if (!isMutating || ev.kind === "tool_start") return;
-    const now = Date.now();
-    const prev = lastPopupAt.get(ev.relPath) ?? 0;
-    if (now - prev < 2e3) return;
-    lastPopupAt.set(ev.relPath, now);
-    const isSecret = isSecretPath(ev.relPath);
-    const isGuarded = isGuardedPath(ev.relPath, settings.guardedPaths);
-    let lines = [];
-    if (!isSecret) {
-      const diff2 = await diffEngine.getDiff(
-        workspaceRoot,
-        ev.relPath,
-        "focused",
-        ev.action,
-        settings.guardedPaths
-      );
-      lines = diff2.hunks.flatMap((h) => h.lines).filter((l) => l.type !== "context").map((l) => `${l.type === "added" ? "+" : "-"} ${l.content}`);
-      if (lines.length === 0 && ev.previewContent) {
-        lines = ev.previewContent.split(/\r?\n/).slice(0, 35);
-      }
-    }
-    popupManager.spawnCodePopup({
-      relPath: ev.relPath,
-      agentRole: ev.agentRole,
-      agentModel: ev.agentModel,
-      lines,
-      isGuarded,
-      isSecret
-    });
-  };
   const handleEvent = (ev) => {
     if (workspaceRoot && (ev.kind === "tool_start" || ev.action === "reading")) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
@@ -4647,7 +4182,6 @@ async function activate(orca) {
       void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
-    void maybeSpawnCodePopup(ev);
   };
   const scheduleTreeRefresh = () => {
     if (treeRefreshTimer) return;
@@ -4678,7 +4212,6 @@ async function activate(orca) {
     getSettings: () => settings,
     saveSettings: async (partial) => {
       settings = { ...settings, ...partial };
-      popupManager.updateConfig(settings.nativePopupsEnabled, settings.maxNativePopups);
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings);
       } catch {
@@ -4690,8 +4223,6 @@ async function activate(orca) {
     getTokenMetrics: () => subagentRegistry.getTokenMetrics(),
     getTimeline: () => subagentRegistry.getTimeline(),
     clearCompletedCommands: () => commandStore.clearCompleted(),
-    killNativePopups: () => popupManager.killAll(),
-    testNativePopup: () => popupManager.spawnTestPopup(),
     openInEditor: (relPath) => openFileInOrca(orca, workspaceId, workspaceRoot, relPath),
     revertFile: async (relPath) => {
       const res = await revertWorkspaceFile(workspaceRoot, relPath);
@@ -4763,7 +4294,6 @@ async function activate(orca) {
     subagentRegistry.dispose();
     commandStore.dispose();
     ipcBridge?.dispose();
-    popupManager.killAll();
   };
   orca.log("[antigravity-live-explorer] Worker ready.");
 }

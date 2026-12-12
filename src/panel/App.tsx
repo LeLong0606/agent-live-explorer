@@ -1,21 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AgentInfo,
   CommandWindowEntry,
   DeltaPanelEvent,
-  DiffPayload,
   FileStatusEntry,
   TimelineEvent,
   TokenMetrics,
   TreeNode,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
+import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
-import { LiveCodeFrame } from './components/LiveCodeFrame.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
-import { MiniDesktop } from './components/MiniDesktop.tsx';
 import { PinnedActiveBar } from './components/PinnedActiveBar.tsx';
-import { SplitContainer } from './components/SplitContainer.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
 
@@ -28,11 +25,7 @@ const EMPTY_METRICS: TokenMetrics = {
 
 export function App() {
   const transport = useMemo(() => createTransport(), []);
-  const [activeTab, setActiveTab] = useState<'explorer' | 'desktop' | 'timeline'>('explorer');
-  const [treeCollapsed, setTreeCollapsed] = useState(false);
-  const [popupsEnabled, setPopupsEnabled] = useState(true);
-  const [popupsMenuOpen, setPopupsMenuOpen] = useState(false);
-  const popupsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [activeTab, setActiveTab] = useState<'files' | 'agents' | 'timeline'>('files');
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
@@ -45,61 +38,26 @@ export function App() {
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [autoFollow, setAutoFollow] = useState(true);
-  const [mode, setMode] = useState<'focused' | 'full'>('focused');
-  const [diff, setDiff] = useState<DiffPayload | null>(null);
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [animateStream, setAnimateStream] = useState(false);
-  const [streamTriggerId, setStreamTriggerId] = useState(0);
+  const [inspectedFile, setInspectedFile] = useState<string | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(() =>
     document.documentElement.classList.contains('light') ? 'light' : 'dark'
   );
 
-  const autoFollowRef = useRef(autoFollow);
-  autoFollowRef.current = autoFollow;
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
-  const lastEventStampRef = useRef<string | null>(null);
-
-  const loadDiff = useCallback(
-    async (relPath: string, diffMode: 'focused' | 'full') => {
-      setDiffLoading(true);
-      try {
-        const res = await transport.getFileDiff(relPath, diffMode);
-        setDiff(res);
-      } catch (err) {
-        console.error('[antigravity-live-explorer] getFileDiff failed:', err);
-      } finally {
-        setDiffLoading(false);
-      }
-    },
-    [transport]
-  );
-
-  const applySnapshot = useCallback(
-    (snap: WorkspaceSnapshot) => {
-      setWorkspaceRoot(snap.workspaceRoot);
-      setWorkspaceName(snap.workspaceName);
-      setBranch(snap.branch);
-      setTree(snap.tree);
-      setStatuses(snap.statuses);
-      setPinnedFiles(snap.pinnedFiles);
-      setAgents(snap.agents ?? []);
-      setCommands(snap.commands ?? []);
-      setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
-      setTimeline(snap.timeline ?? []);
-      setPopupsEnabled(snap.settings?.nativePopupsEnabled ?? true);
-      setLastModifiedFile(snap.lastModifiedFile);
-      if (snap.lastModifiedFile) {
-        setSelectedPath(snap.lastModifiedFile);
-        void loadDiff(snap.lastModifiedFile, modeRef.current);
-      } else {
-        setSelectedPath(null);
-        setDiff(null);
-      }
-    },
-    [loadDiff]
-  );
+  const applySnapshot = useCallback((snap: WorkspaceSnapshot) => {
+    setWorkspaceRoot(snap.workspaceRoot);
+    setWorkspaceName(snap.workspaceName);
+    setBranch(snap.branch);
+    setTree(snap.tree);
+    setStatuses(snap.statuses);
+    setPinnedFiles(snap.pinnedFiles);
+    setAgents(snap.agents ?? []);
+    setCommands(snap.commands ?? []);
+    setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
+    setTimeline(snap.timeline ?? []);
+    setLastModifiedFile(snap.lastModifiedFile);
+    setSelectedPath(snap.lastModifiedFile);
+    setInspectedFile(null);
+  }, []);
 
   useEffect(() => {
     void transport.getSnapshot().then(applySnapshot);
@@ -119,16 +77,8 @@ export function App() {
           void transport.getSnapshot().then((snap) => setTree(snap.tree));
         }
       }
-      if (autoFollowRef.current && delta.lastModifiedFile) {
-        const entry = delta.statuses[delta.lastModifiedFile];
-        const stamp = `${delta.lastModifiedFile}:${entry?.updatedAt ?? 0}`;
-        if (stamp !== lastEventStampRef.current) {
-          lastEventStampRef.current = stamp;
-          setSelectedPath(delta.lastModifiedFile);
-          setAnimateStream(true);
-          setStreamTriggerId((id) => id + 1);
-          void loadDiff(delta.lastModifiedFile, modeRef.current);
-        }
+      if (delta.lastModifiedFile) {
+        setSelectedPath(delta.lastModifiedFile);
       }
     });
 
@@ -148,79 +98,18 @@ export function App() {
       unsubSwitch();
       unsubTheme();
     };
-  }, [applySnapshot, loadDiff, transport]);
+  }, [applySnapshot, transport]);
 
-  const handleManualSelect = (relPath: string) => {
-    setAutoFollow(false);
-    setAnimateStream(false);
+  const handleOpenFile = (relPath: string) => {
     setSelectedPath(relPath);
-    void loadDiff(relPath, mode);
+    void transport.openInEditor(relPath);
   };
 
-  const handleToggleAutoFollow = () => {
-    setAutoFollow((prev) => {
-      const next = !prev;
-      if (next && selectedPath) {
-        void loadDiff(selectedPath, mode);
-      }
-      return next;
-    });
+  const handleInspectInAgents = (relPath: string) => {
+    setSelectedPath(relPath);
+    setInspectedFile(relPath);
+    setActiveTab('agents');
   };
-
-  const handleToggleMode = () => {
-    setMode((prev) => {
-      const next = prev === 'focused' ? 'full' : 'focused';
-      if (selectedPath) void loadDiff(selectedPath, next);
-      return next;
-    });
-  };
-
-  const handleRevealMasked = async (relPath: string) => {
-    await transport.revealMaskedFile(relPath);
-    void loadDiff(relPath, mode);
-  };
-
-  const handleTogglePopups = async () => {
-    const next = !popupsEnabled;
-    setPopupsEnabled(next);
-    await transport.updateSettings({ nativePopupsEnabled: next });
-  };
-
-  const handleTestPopup = async () => {
-    await transport.testNativePopup();
-  };
-
-  const handleKillPopups = async () => {
-    await transport.killNativePopups();
-  };
-
-  const handleOpenInEditor = (relPath: string) => transport.openInEditor(relPath);
-
-  const handleRevertFile = async (relPath: string) => {
-    const res = await transport.revertFile(relPath);
-    if (res.reverted) {
-      void loadDiff(relPath, mode);
-    }
-    return res;
-  };
-
-  useEffect(() => {
-    if (!popupsMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (popupsMenuRef.current && !popupsMenuRef.current.contains(e.target as Node)) {
-        setPopupsMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPopupsMenuOpen(false);
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [popupsMenuOpen]);
 
   const activeCount = Object.values(statuses).filter((s) => s.state !== 'idle').length;
   const workingAgents = agents.filter((a) => a.status === 'working').length;
@@ -237,21 +126,25 @@ export function App() {
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === 'explorer'}
-              className={`ag-tab-btn ${activeTab === 'explorer' ? 'active' : ''}`}
-              onClick={() => setActiveTab('explorer')}
+              aria-selected={activeTab === 'files'}
+              className={`ag-tab-btn ${activeTab === 'files' ? 'active' : ''}`}
+              onClick={() => setActiveTab('files')}
             >
-              Explorer
+              Files
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === 'desktop'}
-              className={`ag-tab-btn ${activeTab === 'desktop' ? 'active' : ''}`}
-              onClick={() => setActiveTab('desktop')}
+              aria-selected={activeTab === 'agents'}
+              className={`ag-tab-btn ${activeTab === 'agents' ? 'active' : ''}`}
+              onClick={() => setActiveTab('agents')}
             >
-              Desktop
-              {workingAgents > 0 && <span className="ag-tab-badge">{workingAgents}</span>}
+              Agents
+              {(workingAgents > 0 || agents.length > 0) && (
+                <span className="ag-tab-badge">
+                  {workingAgents > 0 ? workingAgents : agents.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -265,58 +158,6 @@ export function App() {
             </button>
           </div>
 
-          <div className="ag-popups-menu" ref={popupsMenuRef}>
-            <button
-              type="button"
-              className={`ag-btn ${popupsEnabled ? 'active' : ''}`}
-              aria-expanded={popupsMenuOpen}
-              aria-haspopup="menu"
-              onClick={() => setPopupsMenuOpen((prev) => !prev)}
-              title="Native PowerShell Popup Controls"
-            >
-              <span className={`ag-popups-dot ${popupsEnabled ? 'on' : ''}`} aria-hidden="true" />
-              <span>Popups</span>
-            </button>
-            {popupsMenuOpen && (
-              <div className="ag-popover-dropdown" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ag-popover-item"
-                  onClick={() => {
-                    void handleTogglePopups();
-                    setPopupsMenuOpen(false);
-                  }}
-                >
-                  <span>{popupsEnabled ? 'Disable Auto Popups' : 'Enable Auto Popups'}</span>
-                  <span className="ag-popover-hint">{popupsEnabled ? 'ON' : 'OFF'}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ag-popover-item"
-                  onClick={() => {
-                    void handleTestPopup();
-                    setPopupsMenuOpen(false);
-                  }}
-                >
-                  <span>Test Popup</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ag-popover-item danger"
-                  onClick={() => {
-                    void handleKillPopups();
-                    setPopupsMenuOpen(false);
-                  }}
-                >
-                  <span>Kill All Popups</span>
-                </button>
-              </div>
-            )}
-          </div>
-
           <span
             className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'ag-state-reading' : ''}`}
             title="Active files in current workspace"
@@ -328,54 +169,38 @@ export function App() {
 
       <TokenRibbon metrics={tokenMetrics} agents={agents} />
 
-      {activeTab === 'explorer' ? (
-        <SplitContainer
-          collapsed={treeCollapsed}
-          topPane={
-            <>
-              <PinnedActiveBar
-                pinnedFiles={pinnedFiles}
-                selectedPath={selectedPath}
-                onSelect={handleManualSelect}
-              />
-              <LiveFileTree
-                key={workspaceRoot ?? 'none'}
-                tree={tree}
-                statuses={statuses}
-                selectedPath={selectedPath}
-                onSelectFile={handleManualSelect}
-              />
-            </>
-          }
-          bottomPane={
-            <LiveCodeFrame
-              diff={diff}
-              loading={diffLoading}
-              autoFollow={autoFollow}
-              mode={mode}
-              colorScheme={colorScheme}
-              animateStream={animateStream}
-              streamTriggerId={streamTriggerId}
-              onToggleAutoFollow={handleToggleAutoFollow}
-              onToggleMode={handleToggleMode}
-              onRevealMasked={(p) => void handleRevealMasked(p)}
-              onOpenInEditor={handleOpenInEditor}
-              onRevertFile={handleRevertFile}
-              treeCollapsed={treeCollapsed}
-              onToggleTree={() => setTreeCollapsed((c) => !c)}
-            />
-          }
-        />
-      ) : activeTab === 'desktop' ? (
-        <MiniDesktop
+      {activeTab === 'files' ? (
+        <div className="ag-files-tab">
+          <PinnedActiveBar
+            pinnedFiles={pinnedFiles}
+            selectedPath={selectedPath}
+            onSelect={handleOpenFile}
+          />
+          <LiveFileTree
+            key={workspaceRoot ?? 'none'}
+            tree={tree}
+            statuses={statuses}
+            selectedPath={selectedPath}
+            workspaceRoot={workspaceRoot}
+            onSelectFile={handleOpenFile}
+            onInspectInAgents={handleInspectInAgents}
+          />
+        </div>
+      ) : activeTab === 'agents' ? (
+        <AgentsMonitor
           key={workspaceRoot ?? 'none'}
           agents={agents}
           commands={commands}
           statuses={statuses}
           lastModifiedFile={lastModifiedFile}
+          inspectedFile={inspectedFile}
+          workspaceRoot={workspaceRoot}
           colorScheme={colorScheme}
           loadDiff={(p, m) => transport.getFileDiff(p, m)}
           onRevealMasked={(p) => transport.revealMaskedFile(p)}
+          onOpenInEditor={(p) => transport.openInEditor(p)}
+          onRevertFile={(p) => transport.revertFile(p)}
+          onClearInspectedFile={() => setInspectedFile(null)}
           onClearCommands={() => transport.clearCompletedCommands()}
         />
       ) : (

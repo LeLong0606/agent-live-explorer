@@ -39,8 +39,6 @@ describe('IpcBridge', () => {
       getAgents: () => [],
       getCommands: () => [],
       clearCompletedCommands: () => {},
-      killNativePopups: () => 0,
-      testNativePopup: () => true,
       coalesceMs: 80,
     });
 

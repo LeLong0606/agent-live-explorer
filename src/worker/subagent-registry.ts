@@ -1,4 +1,9 @@
-import type { AgentInfo, TimelineEvent, TokenMetrics } from '../shared/types.ts';
+import type {
+  AgentInfo,
+  FileActivityState,
+  TimelineEvent,
+  TokenMetrics,
+} from '../shared/types.ts';
 
 const MAIN_COLOR = '#f59e0b';
 const SUBAGENT_PALETTE = [
@@ -233,7 +238,12 @@ export class SubagentRegistry {
     return info;
   }
 
-  recordFileTouch(convId: string, relPath: string, verb = 'Modified'): void {
+  recordFileTouch(
+    convId: string,
+    relPath: string,
+    verb = 'Modified',
+    action?: FileActivityState
+  ): void {
     const info = this.ensureAgent(convId);
     let set = this.touchedFilesByAgent.get(convId);
     if (!set) {
@@ -242,6 +252,10 @@ export class SubagentRegistry {
     }
     set.add(relPath);
     info.filesTouched = set.size;
+    info.activeFile = relPath;
+    if (action) {
+      info.activeAction = action;
+    }
     this.recordTimelineEvent({
       timestamp: Date.now(),
       agentId: info.id,

@@ -341,7 +341,7 @@ export class TranscriptTailer {
         if (root && commandLine) {
           const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
           for (const relPath of readPaths) {
-            this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, 'Read');
+            this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, 'Read', 'reading');
             this.onEvent({
               kind,
               toolName: 'run_command',
@@ -374,7 +374,7 @@ export class TranscriptTailer {
               : ev.action === 'creating'
                 ? 'Created'
                 : 'Modified';
-          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb);
+          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb, ev.action);
         }
         this.onEvent(ev);
       }

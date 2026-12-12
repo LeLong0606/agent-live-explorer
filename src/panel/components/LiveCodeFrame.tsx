@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DiffPayload } from '../../shared/types.ts';
 import { highlightCodeLines, type HighlightToken } from '../highlighter.ts';
+import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
 
 type Props = {
   diff: DiffPayload | null;
@@ -10,13 +11,12 @@ type Props = {
   colorScheme: 'dark' | 'light';
   animateStream: boolean;
   streamTriggerId: number;
+  workspaceRoot?: string | null;
   onToggleAutoFollow: () => void;
   onToggleMode: () => void;
   onRevealMasked: (relPath: string) => void;
   onOpenInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
   onRevertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
-  treeCollapsed?: boolean;
-  onToggleTree?: () => void;
 };
 
 function renderSlicedTokens(
@@ -64,28 +64,30 @@ export function LiveCodeFrame({
   colorScheme,
   animateStream,
   streamTriggerId,
+  workspaceRoot = null,
   onToggleAutoFollow,
   onToggleMode,
   onRevealMasked,
   onOpenInEditor,
   onRevertFile,
-  treeCollapsed,
-  onToggleTree,
 }: Props) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const typingLineRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledLineRef = useRef<number>(-1);
   const revertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedLines, setHighlightedLines] = useState<HighlightToken[][] | null>(null);
   const [revealedChars, setRevealedChars] = useState<number>(Number.MAX_SAFE_INTEGER);
   const [isStreaming, setIsStreaming] = useState(false);
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [copiedPath, setCopiedPath] = useState(false);
 
   useEffect(() => {
     setConfirmRevert(false);
     setActionFeedback(null);
+    setCopiedPath(false);
     if (revertTimerRef.current) {
       clearTimeout(revertTimerRef.current);
       revertTimerRef.current = null;
@@ -95,6 +97,7 @@ export function LiveCodeFrame({
   useEffect(() => {
     return () => {
       if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
@@ -244,16 +247,27 @@ export function LiveCodeFrame({
           </span>
         </div>
         <div className="ag-code-actions">
-          {onToggleTree && (
-            <button
-              type="button"
-              className="ag-btn"
-              onClick={onToggleTree}
-              title={treeCollapsed ? 'Show File Tree' : 'Expand Code View'}
-            >
-              {treeCollapsed ? 'Show Tree' : 'Expand'}
-            </button>
-          )}
+          <button
+            type="button"
+            className={`ag-btn ${copiedPath ? 'active' : ''}`}
+            onClick={async (e) => {
+              const text = e.shiftKey
+                ? formatAbsolutePath(workspaceRoot, diff.relPath)
+                : diff.relPath;
+              const ok = await copyToClipboard(text);
+              if (ok) {
+                setCopiedPath(true);
+                if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = setTimeout(() => {
+                  setCopiedPath(false);
+                  copyTimerRef.current = null;
+                }, 1200);
+              }
+            }}
+            title="Copy Relative Path (Shift+Click: Absolute)"
+          >
+            {copiedPath ? 'Copied' : 'Copy'}
+          </button>
           {isStreaming && (
             <button type="button" className="ag-btn active" onClick={skipStream}>
               Skip

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-live-explorer",
   "name": "Antigravity Live Explorer",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Real-time Split View file explorer and live code/diff monitor for Antigravity agent in Orca.",
   "engines": {
     "orca": ">=1.4.291"

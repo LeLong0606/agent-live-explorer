@@ -13,8 +13,7 @@ import { CommandStore } from './command-store.ts';
 import { DiffEngine } from './diff-engine.ts';
 import { openFileInOrca, revertWorkspaceFile } from './file-actions.ts';
 import { IpcBridge } from './ipc-bridge.ts';
-import { NativePopupManager } from './native-popup-manager.ts';
-import { isGuardedPath, isSecretPath, normalizeWindowsPath } from './path-utils.ts';
+import { isGuardedPath, normalizeWindowsPath } from './path-utils.ts';
 import { FileStateMachine } from './state-machine.ts';
 import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 import { SubagentRegistry } from './subagent-registry.ts';
@@ -45,12 +44,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (typeof obj.autoExpandActiveFolders === 'boolean') {
         settings.autoExpandActiveFolders = obj.autoExpandActiveFolders;
       }
-      if (typeof obj.nativePopupsEnabled === 'boolean') {
-        settings.nativePopupsEnabled = obj.nativePopupsEnabled;
-      }
-      if (typeof obj.maxNativePopups === 'number') {
-        settings.maxNativePopups = obj.maxNativePopups;
-      }
     }
   } catch {
     // Use default settings
@@ -60,13 +53,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
   let ipcBridge: IpcBridge | null = null;
-  const lastPopupAt = new Map<string, number>();
-
-  const popupManager = new NativePopupManager({
-    enabled: settings.nativePopupsEnabled,
-    maxWindows: settings.maxNativePopups,
-    onError: (msg) => orca.log(`[antigravity-live-explorer] Popup: ${msg}`),
-  });
 
   const subagentRegistry = new SubagentRegistry(8000, () => {
     ipcBridge?.scheduleDelta(false);
@@ -93,47 +79,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     );
   }
 
-  const maybeSpawnCodePopup = async (ev: NormalizedToolEvent) => {
-    if (!workspaceRoot || !settings.nativePopupsEnabled) return;
-    if (ev.relPath.startsWith('.orca/')) return;
-    const isMutating = ev.action === 'writing' || ev.action === 'creating' || ev.action === 'recently_modified';
-    if (!isMutating || ev.kind === 'tool_start') return;
-
-    const now = Date.now();
-    const prev = lastPopupAt.get(ev.relPath) ?? 0;
-    if (now - prev < 2000) return;
-    lastPopupAt.set(ev.relPath, now);
-
-    const isSecret = isSecretPath(ev.relPath);
-    const isGuarded = isGuardedPath(ev.relPath, settings.guardedPaths);
-    let lines: string[] = [];
-    if (!isSecret) {
-      const diff = await diffEngine.getDiff(
-        workspaceRoot,
-        ev.relPath,
-        'focused',
-        ev.action,
-        settings.guardedPaths
-      );
-      lines = diff.hunks
-        .flatMap((h) => h.lines)
-        .filter((l) => l.type !== 'context')
-        .map((l) => `${l.type === 'added' ? '+' : '-'} ${l.content}`);
-      if (lines.length === 0 && ev.previewContent) {
-        lines = ev.previewContent.split(/\r?\n/).slice(0, 35);
-      }
-    }
-
-    popupManager.spawnCodePopup({
-      relPath: ev.relPath,
-      agentRole: ev.agentRole,
-      agentModel: ev.agentModel,
-      lines,
-      isGuarded,
-      isSecret,
-    });
-  };
-
   const handleEvent = (ev: NormalizedToolEvent) => {
     if (workspaceRoot && (ev.kind === 'tool_start' || ev.action === 'reading')) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
@@ -142,7 +87,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
-    void maybeSpawnCodePopup(ev);
   };
 
   const scheduleTreeRefresh = () => {
@@ -177,7 +121,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getSettings: () => settings,
     saveSettings: async (partial) => {
       settings = { ...settings, ...partial };
-      popupManager.updateConfig(settings.nativePopupsEnabled, settings.maxNativePopups);
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings as unknown as JsonValue);
       } catch {
@@ -190,8 +133,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getTokenMetrics: () => subagentRegistry.getTokenMetrics(),
     getTimeline: () => subagentRegistry.getTimeline(),
     clearCompletedCommands: () => commandStore.clearCompleted(),
-    killNativePopups: () => popupManager.killAll(),
-    testNativePopup: () => popupManager.spawnTestPopup(),
     openInEditor: (relPath) => openFileInOrca(orca, workspaceId, workspaceRoot, relPath),
     revertFile: async (relPath) => {
       const res = await revertWorkspaceFile(workspaceRoot, relPath);
@@ -273,7 +214,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     subagentRegistry.dispose();
     commandStore.dispose();
     ipcBridge?.dispose();
-    popupManager.killAll();
   };
 
   orca.log('[antigravity-live-explorer] Worker ready.');
