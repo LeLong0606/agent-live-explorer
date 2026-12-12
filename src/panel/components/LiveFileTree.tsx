@@ -39,10 +39,15 @@ function getGuideClass(info?: { state: FileActivityState; isGuarded: boolean }):
   return 'ag-guide-saved';
 }
 
+function isMutedFileName(name: string): boolean {
+  return name.startsWith('.') || name.endsWith('.lock') || name === 'package-lock.json';
+}
+
 export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [filterText, setFilterText] = useState('');
+  const [focusedIndex, setFocusedIndex] = useState(0);
 
   const ancestorStateMap = useMemo(() => {
     const map = new Map<string, { state: FileActivityState; isGuarded: boolean }>();
@@ -120,7 +125,7 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 28,
+    estimateSize: () => 26,
     overscan: 12,
   });
 
@@ -131,6 +136,34 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
       else next.add(relPath);
       return next;
     });
+  };
+
+  const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (rows.length === 0) return;
+    const current = rows[focusedIndex] ?? rows[0];
+    if (!current) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextIdx = Math.min(rows.length - 1, focusedIndex + 1);
+      setFocusedIndex(nextIdx);
+      virtualizer.scrollToIndex(nextIdx, { align: 'auto' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx = Math.max(0, focusedIndex - 1);
+      setFocusedIndex(prevIdx);
+      virtualizer.scrollToIndex(prevIdx, { align: 'auto' });
+    } else if (e.key === 'ArrowRight' && current.node.kind === 'dir' && !current.isExpanded) {
+      e.preventDefault();
+      toggleDir(current.node.relPath);
+    } else if (e.key === 'ArrowLeft' && current.node.kind === 'dir' && current.isExpanded) {
+      e.preventDefault();
+      toggleDir(current.node.relPath);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (current.node.kind === 'dir') toggleDir(current.node.relPath);
+      else onSelectFile(current.node.relPath);
+    }
   };
 
   if (tree.length === 0) {
@@ -144,25 +177,65 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
   return (
     <div className="ag-tree-wrapper">
       <div className="ag-tree-toolbar">
-        <span className="ag-tree-title">EXPLORER</span>
-        <input
-          type="text"
-          className="ag-tree-filter"
-          placeholder="Filter files..."
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-        />
+        <div className="ag-tree-search">
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+            className="ag-search-icon"
+            aria-hidden="true"
+          >
+            <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+          <input
+            type="text"
+            className="ag-tree-filter"
+            placeholder="Filter files..."
+            aria-label="Filter files"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+          />
+          {filterText && (
+            <button
+              type="button"
+              className="ag-icon-btn"
+              onClick={() => setFilterText('')}
+              aria-label="Clear filter"
+              title="Clear filter"
+            >
+              ×
+            </button>
+          )}
+        </div>
         <button
           type="button"
-          className="ag-btn"
+          className="ag-icon-btn"
           onClick={() => setExpandedDirs(new Set())}
+          aria-label="Collapse all folders"
           title="Collapse All Folders"
         >
-          Collapse
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M4 6l4-3 4 3M4 10l4 3 4-3"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </button>
       </div>
 
-      <div ref={parentRef} className="ag-tree-container">
+      <div
+        ref={parentRef}
+        className="ag-tree-container"
+        role="tree"
+        aria-label="Workspace files"
+        tabIndex={0}
+        onKeyDown={handleTreeKeyDown}
+      >
         <div
           style={{
             height: `${virtualizer.getTotalSize()}px`,
@@ -179,6 +252,7 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
             const activeState = status?.state ?? 'idle';
             const isWriting = activeState === 'writing' || activeState === 'creating';
             const isReading = activeState === 'reading';
+            const isMuted = node.kind === 'file' && activeState === 'idle' && isMutedFileName(node.name);
             const stateClass =
               activeState !== 'idle'
                 ? status?.isGuarded
@@ -189,17 +263,22 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
             return (
               <div
                 key={node.relPath}
+                role="treeitem"
+                aria-expanded={node.kind === 'dir' ? isExpanded : undefined}
+                aria-selected={selectedPath === node.relPath}
                 className={`ag-tree-row ${
                   node.kind === 'dir' ? 'is-dir' : 'is-file'
-                } ${stateClass} ${selectedPath === node.relPath ? 'selected' : ''}`}
+                } ${isMuted ? 'is-muted' : ''} ${stateClass} ${
+                  selectedPath === node.relPath ? 'selected' : ''
+                } ${focusedIndex === vItem.index ? 'focused' : ''}`}
                 style={{
                   position: 'absolute',
                   top: 0,
                   left: 0,
-                  width: '100%',
                   transform: `translateY(${vItem.start}px)`,
                 }}
                 onClick={() => {
+                  setFocusedIndex(vItem.index);
                   if (node.kind === 'dir') toggleDir(node.relPath);
                   else onSelectFile(node.relPath);
                 }}
@@ -223,6 +302,9 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
                       isGuarded={ancestorInfo?.isGuarded}
                     />
                     <span className="ag-tree-name">{node.name}</span>
+                    {!isExpanded && node.children && node.children.length > 0 && (
+                      <span className="ag-dir-count">{node.children.length}</span>
+                    )}
                     {ancestorInfo && (
                       <span
                         className={`ag-dot ${
@@ -250,8 +332,14 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
                             : status.agentRole
                         }
                       >
-                        {status.agentRole}
-                        {status.agentModel ? ` · ${status.agentModel}` : ''}
+                        <span
+                          className="ag-agent-dot"
+                          style={{ backgroundColor: status.agentColor ?? '#a855f7' }}
+                        />
+                        <span className="ag-agent-label">
+                          {status.agentRole}
+                          {status.agentModel ? ` · ${status.agentModel}` : ''}
+                        </span>
                       </span>
                     )}
                     {activeState !== 'idle' && (
@@ -262,7 +350,7 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
                       >
                         {isWriting && <span className="ag-spinner" />}
                         {isReading && <span className="ag-spinner-blue" />}
-                        <span>{STATUS_LABELS[activeState]}</span>
+                        <span className="ag-status-label">{STATUS_LABELS[activeState]}</span>
                       </span>
                     )}
                   </>

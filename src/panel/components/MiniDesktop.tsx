@@ -74,14 +74,97 @@ export function MiniDesktop({
       (!state.activeAgentFilter || w.agentId === state.activeAgentFilter)
   );
   const minimizedWindows = state.windows.filter((w) => w.minimized);
+  const isLab = state.layout === 'lab';
+
+  const renderWindowCard = (win: (typeof visibleWindows)[number]) => {
+    if (win.kind === 'code') {
+      return (
+        <MiniCodeWindow
+          key={win.id}
+          win={win}
+          colorScheme={colorScheme}
+          isCascade={isCascade}
+          loadDiff={loadDiff}
+          onRevealMasked={onRevealMasked}
+          onFocus={() => dispatch({ type: 'BRING_TO_FRONT', id: win.id })}
+          onMinimize={() => dispatch({ type: 'MINIMIZE', id: win.id })}
+          onClose={() => dispatch({ type: 'CLOSE', id: win.id })}
+          onMove={(x, y) => dispatch({ type: 'MOVE', id: win.id, x, y })}
+        />
+      );
+    }
+
+    const cmd = win.commandId ? commandMap.get(win.commandId) : undefined;
+    if (!cmd) return null;
+
+    return (
+      <MiniTerminalWindow
+        key={win.id}
+        win={win}
+        command={cmd}
+        isCascade={isCascade}
+        onFocus={() => {
+          cancelAutoMinimize(win.id);
+          dispatch({ type: 'BRING_TO_FRONT', id: win.id });
+        }}
+        onMinimize={() => dispatch({ type: 'MINIMIZE', id: win.id })}
+        onClose={() => {
+          cancelAutoMinimize(win.id);
+          dispatch({ type: 'CLOSE', id: win.id });
+        }}
+        onMove={(x, y) => dispatch({ type: 'MOVE', id: win.id, x, y })}
+      />
+    );
+  };
 
   return (
     <div className="ag-desktop">
       <div
         ref={canvasRef}
-        className={`ag-desktop-canvas ${isCascade ? 'cascade' : 'grid'}`}
+        className={`ag-desktop-canvas ${isLab ? 'ag-lab-grid' : isCascade ? 'cascade' : 'grid'}`}
       >
-        {visibleWindows.length === 0 ? (
+        {isLab ? (
+          [0, 1, 2, 3].map((bayIdx) => {
+            const win = visibleWindows[bayIdx];
+            const bayCode = `BAY 0${bayIdx + 1}`;
+            const ledColor = win?.agentColor ?? '#22c55e';
+            return (
+              <div key={bayCode} className={`ag-lab-bay ${win ? 'live' : 'standby'}`}>
+                <div className="ag-lab-bay-header">
+                  <span
+                    className={`ag-lab-led ${win ? 'live' : 'standby'}`}
+                    style={win ? { backgroundColor: ledColor, boxShadow: `0 0 8px ${ledColor}` } : undefined}
+                  />
+                  <span className="ag-lab-bay-id">{bayCode}</span>
+                  <span className="ag-lab-bay-status">
+                    {win ? `${win.agentRole ?? 'Main Agent'} · LIVE` : 'STANDBY'}
+                  </span>
+                </div>
+                <div className="ag-lab-bay-body">
+                  {win ? (
+                    renderWindowCard(win)
+                  ) : (
+                    <div className="ag-lab-standby">
+                      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <rect
+                          x="3"
+                          y="4"
+                          width="18"
+                          height="13"
+                          rx="2"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                        />
+                        <path d="M8 20h8M12 17v3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                      </svg>
+                      <span>Awaiting agent stream...</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        ) : visibleWindows.length === 0 ? (
           <div className="ag-empty-card">
             <strong>Mini Agent Desktop sẵn sàng</strong>
             <span>
@@ -89,46 +172,7 @@ export function MiniDesktop({
             </span>
           </div>
         ) : (
-          visibleWindows.map((win) => {
-            if (win.kind === 'code') {
-              return (
-                <MiniCodeWindow
-                  key={win.id}
-                  win={win}
-                  colorScheme={colorScheme}
-                  isCascade={isCascade}
-                  loadDiff={loadDiff}
-                  onRevealMasked={onRevealMasked}
-                  onFocus={() => dispatch({ type: 'BRING_TO_FRONT', id: win.id })}
-                  onMinimize={() => dispatch({ type: 'MINIMIZE', id: win.id })}
-                  onClose={() => dispatch({ type: 'CLOSE', id: win.id })}
-                  onMove={(x, y) => dispatch({ type: 'MOVE', id: win.id, x, y })}
-                />
-              );
-            }
-
-            const cmd = win.commandId ? commandMap.get(win.commandId) : undefined;
-            if (!cmd) return null;
-
-            return (
-              <MiniTerminalWindow
-                key={win.id}
-                win={win}
-                command={cmd}
-                isCascade={isCascade}
-                onFocus={() => {
-                  cancelAutoMinimize(win.id);
-                  dispatch({ type: 'BRING_TO_FRONT', id: win.id });
-                }}
-                onMinimize={() => dispatch({ type: 'MINIMIZE', id: win.id })}
-                onClose={() => {
-                  cancelAutoMinimize(win.id);
-                  dispatch({ type: 'CLOSE', id: win.id });
-                }}
-                onMove={(x, y) => dispatch({ type: 'MOVE', id: win.id, x, y })}
-              />
-            );
-          })
+          visibleWindows.map((win) => renderWindowCard(win))
         )}
       </div>
 
@@ -137,6 +181,7 @@ export function MiniDesktop({
         minimizedWindows={minimizedWindows}
         activeAgentFilter={state.activeAgentFilter}
         layout={state.layout}
+        canCascade={canCascade}
         onSelectAgentFilter={(agentId) =>
           dispatch({ type: 'SET_AGENT_FILTER', agentId })
         }
@@ -144,12 +189,7 @@ export function MiniDesktop({
           cancelAutoMinimize(id);
           dispatch({ type: 'RESTORE', id });
         }}
-        onToggleLayout={() =>
-          dispatch({
-            type: 'SET_LAYOUT',
-            layout: state.layout === 'grid' ? 'cascade' : 'grid',
-          })
-        }
+        onSelectLayout={(layout) => dispatch({ type: 'SET_LAYOUT', layout })}
         onClearDone={() => {
           dispatch({ type: 'CLEAR_DONE' });
           void onClearCommands();

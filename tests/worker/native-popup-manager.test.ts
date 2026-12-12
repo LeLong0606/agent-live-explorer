@@ -2,60 +2,77 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
-  buildPowerShellPopupScript,
-  buildWtArgs,
+  buildLabGridWtArgs,
+  buildPersistentPaneScript,
+  buildTrueColorHighlighterSnippet,
   NativePopupManager,
-  type LaunchPopupFn,
+  type LabSlotLaunch,
+  type LaunchLabFn,
 } from '../../src/worker/native-popup-manager.ts';
 
-function makeFakeLauncher() {
-  const calls: Array<{ slot: number; title: string; encodedCommand: string }> = [];
-
-  const launchFn: LaunchPopupFn = (slot, title, encodedCommand, onDone) => {
-    calls.push({ slot, title, encodedCommand });
+function makeFakeLabLauncher() {
+  const launches: LabSlotLaunch[][] = [];
+  const launchLabFn: LaunchLabFn = (slots, onDone) => {
+    launches.push(slots);
     onDone(true);
   };
-
-  return { launchFn, calls };
+  return { launchLabFn, launches };
 }
 
-describe('NativePopupManager', () => {
-  it('builds Windows Terminal 2x2 split-pane args for slots 0..3', () => {
-    expect(buildWtArgs(0, 'T1', 'B64')).toContain('new-tab');
-    expect(buildWtArgs(1, 'T2', 'B64')).toContain('-V');
-    expect(buildWtArgs(2, 'T3', 'B64')).toContain('-H');
-    const s3 = buildWtArgs(3, 'T4', 'B64');
-    expect(s3).toContain('move-focus');
-    expect(s3).toContain('left');
-    expect(s3).toContain('-H');
+describe('NativePopupManager (Persistent 2x2 Lab Grid)', () => {
+  it('builds a single compound Windows Terminal 2x2 split-pane command for 4 bays', () => {
+    const slots: LabSlotLaunch[] = [0, 1, 2, 3].map((slot) => ({
+      slot,
+      title: `Bay ${slot + 1}`,
+      encodedCommand: `B64_${slot}`,
+    }));
+    const args = buildLabGridWtArgs(slots);
+
+    expect(args).toContain('new-tab');
+    expect(args).toContain('-V');
+    expect(args).toContain('-H');
+    expect(args).toContain('move-focus');
+    expect(args).toContain('left');
+    expect(args.filter((a) => a === 'new-tab')).toHaveLength(1);
+    expect(args.filter((a) => a === 'split-pane')).toHaveLength(3);
   });
 
-  it('enforces hard cap of 4 concurrent panes and assigns unique slots 0..3', () => {
-    const { launchFn, calls } = makeFakeLauncher();
-    const mgr = new NativePopupManager({ enabled: true, maxWindows: 4, launchFn });
+  it('launches 2x2 lab grid only once and enqueues frames round-robin into slot-*.jsonl', () => {
+    const { launchLabFn, launches } = makeFakeLabLauncher();
+    const mgr = new NativePopupManager({ enabled: true, maxWindows: 4, launchLabFn });
 
     expect(mgr.spawnTestPopup()).toBe(true);
     expect(mgr.spawnTestPopup()).toBe(true);
     expect(mgr.spawnTestPopup()).toBe(true);
     expect(mgr.spawnTestPopup()).toBe(true);
-    expect(mgr.spawnTestPopup()).toBe(false);
-    expect(calls.map((c) => c.slot)).toEqual([0, 1, 2, 3]);
-    expect(mgr.getActiveCount()).toBe(4);
+    expect(mgr.spawnTestPopup()).toBe(true);
+
+    // Only 1 terminal launch for all 5 events!
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toHaveLength(4);
+
+    const sessionDir = mgr.getSessionDir()!;
+    expect(fs.readFileSync(path.join(sessionDir, 'slot-0.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
+    expect(fs.readFileSync(path.join(sessionDir, 'slot-1.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(fs.readFileSync(path.join(sessionDir, 'slot-2.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(fs.readFileSync(path.join(sessionDir, 'slot-3.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+
     mgr.killAll();
+    expect(fs.existsSync(path.join(sessionDir, 'exit.signal'))).toBe(true);
   });
 
   it('spawns nothing when disabled', () => {
-    const { launchFn, calls } = makeFakeLauncher();
-    const mgr = new NativePopupManager({ enabled: false, launchFn });
+    const { launchLabFn, launches } = makeFakeLabLauncher();
+    const mgr = new NativePopupManager({ enabled: false, launchLabFn });
     expect(mgr.spawnTestPopup()).toBe(false);
-    expect(calls).toHaveLength(0);
+    expect(launches).toHaveLength(0);
   });
 
-  it('never embeds secret .env content in the encoded PowerShell script', () => {
-    const { launchFn, calls } = makeFakeLauncher();
-    const mgr = new NativePopupManager({ enabled: true, launchFn });
+  it('never writes secret .env content into slot JSONL files', () => {
+    const { launchLabFn } = makeFakeLabLauncher();
+    const mgr = new NativePopupManager({ enabled: true, launchLabFn });
 
     mgr.spawnCodePopup({
       relPath: '.env.local',
@@ -64,76 +81,51 @@ describe('NativePopupManager', () => {
       isSecret: true,
     });
 
-    const decoded = Buffer.from(calls[0].encodedCommand, 'base64').toString('utf16le');
-    expect(decoded).not.toContain('super_secret_12345');
-    expect(decoded).toContain('[REDACTED]');
+    const sessionDir = mgr.getSessionDir()!;
+    const rawSlot0 = fs.readFileSync(path.join(sessionDir, 'slot-0.jsonl'), 'utf8');
+    expect(rawSlot0).not.toContain('super_secret_12345');
+    expect(rawSlot0).toContain('[REDACTED]');
     mgr.killAll();
   });
 
-  it('uses 24-bit ANSI TrueColor without slow Add-Type/MoveWindow', () => {
-    const script = buildPowerShellPopupScript({
-      title: "test'title",
-      color: 'Green',
-      lines: ["+ const msg = 'hello'; // comment"],
-      slot: 2,
-      maxSlots: 4,
-    });
-    expect(script).toContain("''hello''");
-    expect(script).toContain("test''title");
-    expect(script).toContain('38;2;');
-    expect(script).toContain('[Pane 3/4]');
-    expect(script).not.toContain('Add-Type');
-    expect(script).not.toContain('MoveWindow');
-  });
-
-  it('kills pane PIDs from pid files on killAll()', () => {
-    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
-    const { launchFn } = makeFakeLauncher();
-    const mgr = new NativePopupManager({ enabled: true, launchFn });
-
-    mgr.spawnTestPopup();
-    mgr.spawnTestPopup();
-    fs.writeFileSync(path.join(os.tmpdir(), 'ag-live-pane-0.pid'), '11111', 'utf8');
-    fs.writeFileSync(path.join(os.tmpdir(), 'ag-live-pane-1.pid'), '22222', 'utf8');
-
-    const killed = mgr.killAll();
-    expect(killed).toBe(2);
-    expect(killSpy).toHaveBeenCalledWith(11111);
-    expect(killSpy).toHaveBeenCalledWith(22222);
-    expect(mgr.getActiveCount()).toBe(0);
-    killSpy.mockRestore();
-  });
-
-  it('produces 100% valid PowerShell syntax verified by PowerShell AST Parser', () => {
-    const script = buildPowerShellPopupScript({
-      title: '[CODE] demo/pane-1.ts',
-      subtitle: 'Main Agent · gemini-4-neon-medium',
-      color: 'Green',
-      lines: [
-        `+ const msg = "hello 'world'"; // comment`,
-        `- const old = 'foo';`,
-      ],
+  it('produces valid PowerShell AST and does not duplicate keywords like import/from', () => {
+    const script = buildPersistentPaneScript({
       slot: 0,
       maxSlots: 4,
+      queueFilePath: path.join(os.tmpdir(), 'slot-0.jsonl'),
+      pidFilePath: path.join(os.tmpdir(), 'pane-0.pid'),
+      exitSignalPath: path.join(os.tmpdir(), 'exit.signal'),
     });
 
-    if (process.platform === 'win32') {
-      const tmp = path.join(os.tmpdir(), `ag-ast-check-${Date.now()}.ps1`);
-      fs.writeFileSync(tmp, script, 'utf8');
-      try {
-        const out = execFileSync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-Command',
-            `$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('${tmp.replace(/'/g, "''")}', [ref]$null, [ref]$errs); Write-Output $errs.Count`,
-          ],
-          { encoding: 'utf8' }
-        ).trim();
-        expect(out).toBe('0');
-      } finally {
-        fs.unlinkSync(tmp);
-      }
+    expect(script).toContain('exit 0');
+    expect(script).toContain('(?:const|let|');
+
+    const tmpScript = path.join(os.tmpdir(), `ag-ast-lab-${Date.now()}.ps1`);
+    const tmpEval = path.join(os.tmpdir(), `ag-kw-eval-${Date.now()}.ps1`);
+    fs.writeFileSync(tmpScript, script, 'utf8');
+
+    const evalScript = [
+      buildTrueColorHighlighterSnippet(),
+      `$captured = Write-TrueColorCode "import { execFile } from 'node:child_process';" "" *>&1 | Out-String`,
+      `# Strip ANSI escapes`,
+      `$plain = [regex]::Replace($captured, "\\x1b\\[[0-9;]*m", "").Trim()`,
+      `Write-Output $plain`,
+    ].join('\n');
+    fs.writeFileSync(tmpEval, evalScript, 'utf8');
+
+    try {
+      const astCmd = `$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile('${tmpScript.replace(/'/g, "''")}', [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }`;
+      execFileSync('powershell.exe', ['-NoProfile', '-Command', astCmd], { stdio: 'pipe' });
+
+      const rendered = execFileSync('powershell.exe', ['-NoProfile', '-File', tmpEval], {
+        encoding: 'utf8',
+      });
+      expect(rendered.trim()).toBe("import { execFile } from 'node:child_process';");
+      expect(rendered).not.toContain('importimport');
+      expect(rendered).not.toContain('fromfrom');
+    } finally {
+      fs.unlinkSync(tmpScript);
+      fs.unlinkSync(tmpEval);
     }
   });
 });

@@ -3426,50 +3426,37 @@ import path5 from "node:path";
 function escapePsSingleQuotes(value) {
   return value.replace(/'/g, "''");
 }
-function buildWtArgs(slot, title, encodedCommand) {
-  const paneTarget = [
-    "--title",
-    title,
-    "--suppressApplicationTitle",
-    "powershell.exe",
-    "-NoProfile",
-    "-EncodedCommand",
-    encodedCommand
-  ];
-  if (slot === 0) {
-    return ["-w", "antigravity-live", "--size", "140,38", "new-tab", ...paneTarget];
-  }
-  if (slot === 1) {
-    return ["-w", "antigravity-live", "split-pane", "-V", ...paneTarget];
-  }
-  if (slot === 2) {
-    return ["-w", "antigravity-live", "split-pane", "-H", ...paneTarget];
-  }
-  return [
-    "-w",
-    "antigravity-live",
-    "move-focus",
-    "left",
-    ";",
-    "split-pane",
-    "-H",
-    ...paneTarget
-  ];
+function encodePowerShellUtf16(script) {
+  return Buffer.from(script, "utf16le").toString("base64");
 }
-function buildPowerShellPopupScript(params) {
-  const safeTitle = escapePsSingleQuotes(params.title.slice(0, 100));
-  const safeSubtitle = escapePsSingleQuotes((params.subtitle ?? "Antigravity Live").slice(0, 90));
-  const hold = Math.max(1, Math.min(20, params.holdSeconds ?? 8));
-  const slot = Math.max(0, Math.min(7, params.slot ?? 0));
-  const maxSlots = Math.max(1, Math.min(8, params.maxSlots ?? 4));
-  const safeLines = params.lines.slice(0, 40).map((line) => `'${escapePsSingleQuotes(line.replace(/[\r\n]+/g, " ").slice(0, 200))}'`);
-  if (safeLines.length === 0) {
-    safeLines.push("'...done'");
-  }
-  const pidWriteLine = params.pidFilePath ? `try { [System.IO.File]::WriteAllText('${escapePsSingleQuotes(params.pidFilePath)}', "$PID") } catch {}` : "";
-  const pidCleanupLine = params.pidFilePath ? `try { Remove-Item -LiteralPath '${escapePsSingleQuotes(params.pidFilePath)}' -Force -ErrorAction SilentlyContinue } catch {}` : "";
+function buildLabGridWtArgs(slots) {
+  const args = ["-w", "antigravity-live"];
+  slots.forEach((item, idx) => {
+    const paneTarget = [
+      "--title",
+      item.title,
+      "--suppressApplicationTitle",
+      "powershell.exe",
+      "-NoProfile",
+      "-EncodedCommand",
+      item.encodedCommand
+    ];
+    if (idx === 0) {
+      args.push("--size", "145,40", "new-tab", ...paneTarget);
+    } else if (idx === 1) {
+      args.push(";", "split-pane", "-V", ...paneTarget);
+    } else if (idx === 2) {
+      args.push(";", "split-pane", "-H", ...paneTarget);
+    } else if (idx === 3) {
+      args.push(";", "move-focus", "left", ";", "split-pane", "-H", ...paneTarget);
+    } else {
+      args.push(";", "split-pane", "-V", ...paneTarget);
+    }
+  });
+  return args;
+}
+function buildTrueColorHighlighterSnippet() {
   return [
-    pidWriteLine,
     `$E = [char]27`,
     `$Q = [char]34`,
     `$SQ = [char]39`,
@@ -3484,14 +3471,7 @@ function buildPowerShellPopupScript(params) {
     `$C_TEXT = "$E[38;2;226;232;240m"`,
     `$BG_ADD = "$E[48;2;20;48;32m"`,
     `$BG_DEL = "$E[48;2;58;24;28m"`,
-    `Clear-Host`,
-    `$border = '============================================================'`,
-    `Write-Host "$C_CYAN$border$RST"`,
-    `Write-Host "$C_YELLOW  ${safeTitle}$C_GRAY  [Pane ${slot + 1}/${maxSlots}]$RST"`,
-    `Write-Host "$C_PURPLE  ${safeSubtitle}$RST"`,
-    `Write-Host "$C_CYAN$border$RST"`,
-    `Write-Host ""`,
-    `$kw = '\\b(const|let|var|function|async|await|return|import|export|from|if|else|for|while|class|def|try|catch|type|interface|new|true|false|null)\\b'`,
+    `$kw = '\\b(?:const|let|var|function|async|await|return|import|export|from|if|else|for|while|class|def|try|catch|type|interface|new|true|false|null)\\b'`,
     `$tokenPattern = "(\\/\\/.*$|#.*$|$SQ[^$SQ]*$SQ|$Q[^$Q]*$Q|$kw|\\b\\d+(?:\\.\\d+)?\\b)"`,
     `function Write-TrueColorCode([string]$codeText, [string]$bgPrefix) {`,
     `  $parts = [regex]::Split($codeText, $tokenPattern)`,
@@ -3505,47 +3485,94 @@ function buildPowerShellPopupScript(params) {
     `    else { $out += "$C_TEXT$p" }`,
     `  }`,
     `  Write-Host "$out$RST"`,
+    `}`
+  ].join("\n");
+}
+function buildPersistentPaneScript(params) {
+  const slotNum = params.slot + 1;
+  const safeQueue = escapePsSingleQuotes(params.queueFilePath);
+  const safePid = escapePsSingleQuotes(params.pidFilePath);
+  const safeExit = escapePsSingleQuotes(params.exitSignalPath);
+  return [
+    `try { [System.IO.File]::WriteAllText('${safePid}', "$PID") } catch {}`,
+    buildTrueColorHighlighterSnippet(),
+    `function Draw-LabHeader([string]$titleText, [string]$subText, [string]$badgeColor, [string]$badgeText) {`,
+    `  Clear-Host`,
+    `  $H = [string][char]0x2500`,
+    `  $V = [string][char]0x2502`,
+    `  $TL = [string][char]0x256D`,
+    `  $TR = [string][char]0x256E`,
+    `  $BL = [string][char]0x2570`,
+    `  $BR = [string][char]0x256F`,
+    `  $bar = $H * 58`,
+    `  Write-Host "$C_CYAN$TL$bar$TR$RST"`,
+    `  Write-Host "$C_CYAN$V$RST \${badgeColor}[$badgeText]$RST \${C_YELLOW}$titleText$C_GRAY  [BAY 0${slotNum}/0${params.maxSlots}]$RST"`,
+    `  Write-Host "$C_CYAN$V$RST $C_PURPLE$subText$RST"`,
+    `  Write-Host "$C_CYAN$BL$bar$BR$RST"`,
+    `  Write-Host ""`,
     `}`,
-    `$lines = @(
-  ${safeLines.join(",\n  ")}
-)`,
-    `foreach ($l in $lines) {`,
-    `  $t = Get-Date -Format 'HH:mm:ss.fff'`,
-    `  if ($l.StartsWith('- ')) {`,
-    `    Write-Host "$C_GRAY[$t] $BG_DEL$C_RED$l$RST"`,
-    `  } elseif ($l.StartsWith('[SECURITY]') -or $l.StartsWith('[REDACTED]')) {`,
-    `    Write-Host "$C_GRAY[$t] $BG_DEL$C_RED$l$RST"`,
-    `  } elseif ($l.StartsWith('[AGENT:') -or $l.StartsWith('[SUBAGENT]')) {`,
-    `    Write-Host "$C_GRAY[$t] $C_CYAN$l$RST"`,
-    `  } elseif ($l.StartsWith('[DONE]') -or $l.StartsWith('[TEST]')) {`,
-    `    Write-Host "$C_GRAY[$t] $C_GREEN$l$RST"`,
-    `  } elseif ($l.StartsWith('+ ')) {`,
-    `    Write-Host "$C_GRAY[$t] $BG_ADD$C_GREEN+ $RST" -NoNewline`,
-    `    Write-TrueColorCode $l.Substring(2) $BG_ADD`,
-    `  } else {`,
-    `    Write-Host "$C_GRAY[$t] $RST" -NoNewline`,
-    `    Write-TrueColorCode $l ""`,
+    `Draw-LabHeader "ANTIGRAVITY LAB MONITOR" "Awaiting agent stream..." $C_GRAY "STANDBY"`,
+    `$cursorLine = 0`,
+    `while ($true) {`,
+    `  if (Test-Path -LiteralPath '${safeExit}') {`,
+    `    try { Remove-Item -LiteralPath '${safePid}' -Force -ErrorAction SilentlyContinue } catch {}`,
+    `    exit 0`,
     `  }`,
-    `  Start-Sleep -Milliseconds 65`,
-    `}`,
-    `Write-Host ""`,
-    `Write-Host "$C_GREEN[####################] 100% DONE$RST"`,
-    `Write-Host "$C_GRAY[ANTIGRAVITY] Auto-closing in ${hold}s...$RST"`,
-    `Start-Sleep -Seconds ${hold}`,
-    pidCleanupLine
-  ].filter((s) => s.length > 0).join("\n");
+    `  if (Test-Path -LiteralPath '${safeQueue}') {`,
+    `    $rawLines = @()`,
+    `    try { $rawLines = [System.IO.File]::ReadAllLines('${safeQueue}') } catch {}`,
+    `    while ($cursorLine -lt $rawLines.Count) {`,
+    `      if (Test-Path -LiteralPath '${safeExit}') {`,
+    `        try { Remove-Item -LiteralPath '${safePid}' -Force -ErrorAction SilentlyContinue } catch {}`,
+    `        exit 0`,
+    `      }`,
+    `      $jsonLine = $rawLines[$cursorLine]`,
+    `      $cursorLine += 1`,
+    `      if (-not $jsonLine -or -not $jsonLine.Trim()) { continue }`,
+    `      try { $frame = $jsonLine | ConvertFrom-Json } catch { continue }`,
+    `      $badgeCol = if ($frame.color -eq 'Red') { $C_RED } else { $C_GREEN }`,
+    `      Draw-LabHeader ([string]$frame.title) ([string]$frame.subtitle) $badgeCol "LIVE"`,
+    `      foreach ($l in $frame.lines) {`,
+    `        $s = [string]$l`,
+    `        $t = Get-Date -Format 'HH:mm:ss.fff'`,
+    `        if ($s.StartsWith('- ')) {`,
+    `          Write-Host "\${C_GRAY}[$t] $BG_DEL$C_RED$s$RST"`,
+    `        } elseif ($s.StartsWith('[SECURITY]') -or $s.StartsWith('[REDACTED]')) {`,
+    `          Write-Host "\${C_GRAY}[$t] $BG_DEL$C_RED$s$RST"`,
+    `        } elseif ($s.StartsWith('[AGENT:') -or $s.StartsWith('[SUBAGENT]')) {`,
+    `          Write-Host "\${C_GRAY}[$t] $C_CYAN$s$RST"`,
+    `        } elseif ($s.StartsWith('[DONE]') -or $s.StartsWith('[TEST]')) {`,
+    `          Write-Host "\${C_GRAY}[$t] $C_GREEN$s$RST"`,
+    `        } elseif ($s.StartsWith('+ ')) {`,
+    `          Write-Host "\${C_GRAY}[$t] $BG_ADD$C_GREEN+ $RST" -NoNewline`,
+    `          Write-TrueColorCode $s.Substring(2) $BG_ADD`,
+    `        } else {`,
+    `          Write-Host "\${C_GRAY}[$t] $RST" -NoNewline`,
+    `          Write-TrueColorCode $s ""`,
+    `        }`,
+    `        Start-Sleep -Milliseconds 45`,
+    `      }`,
+    `      Write-Host ""`,
+    `      Write-Host "\${C_GREEN}[####################] 100% DONE \xB7 READY FOR NEXT$RST"`,
+    `    }`,
+    `  }`,
+    `  Start-Sleep -Milliseconds 200`,
+    `}`
+  ].join("\n");
 }
-function encodePowerShellUtf16(script) {
-  return Buffer.from(script, "utf16le").toString("base64");
-}
-function defaultLaunchPopup(slot, title, encodedCommand, onDone) {
-  const wtArgs = buildWtArgs(slot, title, encodedCommand);
+function defaultLaunchLab(slots, onDone) {
+  const wtArgs = buildLabGridWtArgs(slots);
   execFile3("wt.exe", wtArgs, { windowsHide: true }, (err) => {
     if (!err) {
       onDone(true);
       return;
     }
-    const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-EncodedCommand','${encodedCommand}' -WindowStyle Normal`;
+    const primary = slots[0];
+    if (!primary) {
+      onDone(false);
+      return;
+    }
+    const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-EncodedCommand','${primary.encodedCommand}' -WindowStyle Normal`;
     execFile3(
       "powershell.exe",
       ["-NoProfile", "-WindowStyle", "Hidden", "-Command", launcherCmd],
@@ -3559,33 +3586,113 @@ function defaultLaunchPopup(slot, title, encodedCommand, onDone) {
 var NativePopupManager = class {
   enabled;
   maxWindows;
-  holdSeconds;
-  launchFn;
+  launchLabFn;
   onError;
-  slots = /* @__PURE__ */ new Map();
+  sessionDir = null;
+  labLaunched = false;
+  labLaunchedAt = 0;
+  nextSlot = 0;
+  sessionSeq = 0;
   constructor(options = {}) {
     this.enabled = options.enabled ?? true;
-    this.maxWindows = Math.max(1, Math.min(8, options.maxWindows ?? 4));
-    this.holdSeconds = options.holdSeconds ?? 8;
-    this.launchFn = options.launchFn ?? defaultLaunchPopup;
+    this.maxWindows = Math.max(1, Math.min(4, options.maxWindows ?? 4));
+    this.launchLabFn = options.launchLabFn ?? defaultLaunchLab;
     this.onError = options.onError;
   }
   updateConfig(enabled, maxWindows) {
     this.enabled = enabled;
     if (typeof maxWindows === "number" && Number.isFinite(maxWindows)) {
-      this.maxWindows = Math.max(1, Math.min(8, maxWindows));
+      this.maxWindows = Math.max(1, Math.min(4, maxWindows));
+    }
+    if (!enabled) {
+      this.killAll();
     }
   }
   getActiveCount() {
-    return this.slots.size;
+    return this.isLabAlive() ? this.maxWindows : 0;
   }
-  allocateSlot() {
+  getSessionDir() {
+    return this.sessionDir;
+  }
+  isLabAlive() {
+    if (!this.labLaunched || !this.sessionDir) return false;
+    if (Date.now() - this.labLaunchedAt < 4e3) return true;
     for (let s = 0; s < this.maxWindows; s += 1) {
-      if (!this.slots.has(s)) {
-        return s;
+      const pidFile = path5.join(this.sessionDir, `pane-${s}.pid`);
+      try {
+        const raw = fs3.readFileSync(pidFile, "utf8").trim();
+        const pid = Number.parseInt(raw, 10);
+        if (Number.isFinite(pid) && pid > 0) {
+          process.kill(pid, 0);
+          return true;
+        }
+      } catch {
       }
     }
-    return null;
+    return false;
+  }
+  ensureLabSession() {
+    if (!this.enabled) return false;
+    if (this.isLabAlive()) return true;
+    this.sessionSeq += 1;
+    const dir = path5.join(os2.tmpdir(), `ag-live-lab-${process.pid}-${this.sessionSeq}`);
+    fs3.mkdirSync(dir, { recursive: true });
+    this.sessionDir = dir;
+    this.nextSlot = 0;
+    const exitSignalPath = path5.join(dir, "exit.signal");
+    const slots = [];
+    for (let s = 0; s < this.maxWindows; s += 1) {
+      const queueFilePath = path5.join(dir, `slot-${s}.jsonl`);
+      const pidFilePath = path5.join(dir, `pane-${s}.pid`);
+      fs3.writeFileSync(queueFilePath, "", "utf8");
+      const script = buildPersistentPaneScript({
+        slot: s,
+        maxSlots: this.maxWindows,
+        queueFilePath,
+        pidFilePath,
+        exitSignalPath
+      });
+      slots.push({
+        slot: s,
+        title: `[LAB ${s + 1}/${this.maxWindows}] Antigravity`,
+        encodedCommand: encodePowerShellUtf16(script)
+      });
+    }
+    this.labLaunched = true;
+    this.labLaunchedAt = Date.now();
+    try {
+      this.launchLabFn(slots, (ok) => {
+        if (!ok) {
+          this.labLaunched = false;
+          this.onError?.("Failed to launch Persistent 2x2 Lab Grid");
+        }
+      });
+      return true;
+    } catch (err) {
+      this.labLaunched = false;
+      this.onError?.(`ensureLabSession threw: ${String(err)}`);
+      return false;
+    }
+  }
+  enqueueFrame(frame) {
+    if (!this.ensureLabSession() || !this.sessionDir) return false;
+    const slot = this.nextSlot % this.maxWindows;
+    this.nextSlot = (slot + 1) % this.maxWindows;
+    const queueFilePath = path5.join(this.sessionDir, `slot-${slot}.jsonl`);
+    const safeFrame = {
+      title: frame.title.slice(0, 100),
+      subtitle: frame.subtitle.slice(0, 90),
+      color: frame.color,
+      lines: frame.lines.slice(0, 38).map((l) => l.replace(/[\r\n]+/g, " ").slice(0, 200))
+    };
+    try {
+      fs3.appendFileSync(queueFilePath, `${JSON.stringify(safeFrame)}
+`, "utf8");
+      return true;
+    } catch (err) {
+      this.onError?.(`enqueueFrame failed: ${String(err)}`);
+      return false;
+    }
   }
   spawnCodePopup(params) {
     const role = params.agentRole ?? "Main Agent";
@@ -3595,92 +3702,53 @@ var NativePopupManager = class {
       `[REDACTED] Content hidden for safety`
     ] : [
       `[AGENT:${role}${modelTag}] Modifying ${params.relPath}`,
-      ...params.lines.slice(0, 38),
+      ...params.lines.slice(0, 35),
       `[DONE] ${params.relPath} updated.`
     ];
     const color = params.isSecret || params.isGuarded ? "Red" : "Green";
-    return this.spawnScriptWindow(
-      `[CODE] ${params.relPath}`,
-      `${role}${modelTag}`,
+    return this.enqueueFrame({
+      title: `[CODE] ${params.relPath}`,
+      subtitle: `${role}${modelTag}`,
       color,
-      safeLines
-    );
+      lines: safeLines
+    });
   }
   spawnTestPopup() {
-    const nextIdx = this.slots.size + 1;
-    return this.spawnScriptWindow(
-      `[CODE] demo/pane-${nextIdx}.ts`,
-      "Main Agent \xB7 gemini-4-neon-medium",
-      "Green",
-      [
-        `[AGENT:Main Agent \xB7 gemini-4-neon-medium] Modifying demo/pane-${nextIdx}.ts`,
-        `- const layout = 'overlap'; // old floating windows`,
-        `+ const layout = 'fancy-2x2'; // Windows Terminal auto-grid`,
-        `+ export async function streamPane(slot = ${nextIdx}) {`,
-        `+   const msg = "TrueColor 24-bit ANSI syntax stream";`,
-        `+   return { slot, layout, msg };`,
+    const bay = this.nextSlot % this.maxWindows + 1;
+    return this.enqueueFrame({
+      title: `[CODE] lab/bay-0${bay}.ts`,
+      subtitle: "Main Agent \xB7 gemini-4-neon-medium",
+      color: "Green",
+      lines: [
+        `[AGENT:Main Agent \xB7 gemini-4-neon-medium] Streaming bay-0${bay}.ts`,
+        `- const mode = 'popup-spam';`,
+        `+ import { LabGrid } from './lab-grid';`,
+        `+ export function monitorBay(id = ${bay}) {`,
+        `+   return { bay: id, status: "LIVE", exitCode: 0 };`,
         `+ }`,
-        `[DONE] demo/pane-${nextIdx}.ts updated.`
+        `[DONE] lab/bay-0${bay}.ts updated.`
       ]
-    );
-  }
-  spawnScriptWindow(title, subtitle, color, lines) {
-    if (!this.enabled) return false;
-    const slot = this.allocateSlot();
-    if (slot === null) return false;
-    const pidFilePath = path5.join(os2.tmpdir(), `ag-live-pane-${slot}.pid`);
-    const script = buildPowerShellPopupScript({
-      title,
-      subtitle,
-      color,
-      lines,
-      slot,
-      maxSlots: this.maxWindows,
-      holdSeconds: this.holdSeconds,
-      pidFilePath
     });
-    const encoded = encodePowerShellUtf16(script);
-    const expectedLifeMs = this.holdSeconds * 1e3 + lines.length * 75 + 2500;
-    const timer = setTimeout(() => {
-      this.slots.delete(slot);
-    }, expectedLifeMs);
-    this.slots.set(slot, { title, pidFilePath, timer });
-    try {
-      this.launchFn(slot, title, encoded, (ok) => {
-        if (!ok) {
-          clearTimeout(timer);
-          this.slots.delete(slot);
-          this.onError?.(`Failed to launch Windows Terminal pane for slot ${slot}`);
-        }
-      });
-      return true;
-    } catch (err) {
-      clearTimeout(timer);
-      this.slots.delete(slot);
-      this.onError?.(`spawnScriptWindow threw: ${String(err)}`);
-      return false;
-    }
   }
   killAll() {
-    let killed = 0;
-    for (const [slot, entry] of Array.from(this.slots.entries())) {
-      clearTimeout(entry.timer);
-      this.slots.delete(slot);
-      try {
-        const rawPid = fs3.readFileSync(entry.pidFilePath, "utf8").trim();
-        const pid = Number.parseInt(rawPid, 10);
-        if (Number.isFinite(pid) && pid > 0) {
-          process.kill(pid);
-          killed += 1;
-        }
-      } catch {
-      }
-      try {
-        fs3.unlinkSync(entry.pidFilePath);
-      } catch {
-      }
+    if (!this.sessionDir) return 0;
+    const dir = this.sessionDir;
+    const count = this.labLaunched ? this.maxWindows : 0;
+    try {
+      fs3.writeFileSync(path5.join(dir, "exit.signal"), "EXIT\n", "utf8");
+    } catch {
     }
-    return killed;
+    this.labLaunched = false;
+    this.sessionDir = null;
+    this.nextSlot = 0;
+    const cleanupTimer = setTimeout(() => {
+      try {
+        fs3.rmSync(dir, { recursive: true, force: true });
+      } catch {
+      }
+    }, 1200);
+    cleanupTimer.unref?.();
+    return count;
   }
 };
 

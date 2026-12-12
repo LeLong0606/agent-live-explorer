@@ -1,14 +1,15 @@
 import type { AgentInfo } from '../../shared/types.ts';
-import type { DesktopWindow } from '../hooks/useWindowManager.ts';
+import type { DesktopLayout, DesktopWindow } from '../hooks/useWindowManager.ts';
 
 type Props = {
   agents: AgentInfo[];
   minimizedWindows: DesktopWindow[];
   activeAgentFilter: string | null;
-  layout: 'grid' | 'cascade';
+  layout: DesktopLayout;
+  canCascade: boolean;
   onSelectAgentFilter: (agentId: string | null) => void;
   onRestoreWindow: (id: string) => void;
-  onToggleLayout: () => void;
+  onSelectLayout: (layout: DesktopLayout) => void;
   onClearDone: () => void;
 };
 
@@ -17,9 +18,10 @@ export function DesktopTaskbar({
   minimizedWindows,
   activeAgentFilter,
   layout,
+  canCascade,
   onSelectAgentFilter,
   onRestoreWindow,
-  onToggleLayout,
+  onSelectLayout,
   onClearDone,
 }: Props) {
   return (
@@ -73,9 +75,31 @@ export function DesktopTaskbar({
       </div>
 
       <div className="ag-taskbar-group">
-        <button type="button" className="ag-btn" onClick={onToggleLayout}>
-          {layout === 'grid' ? 'Grid' : 'Cascade'}
-        </button>
+        <div className="ag-tabs" role="group" aria-label="Desktop layout">
+          <button
+            type="button"
+            className={`ag-tab-btn ${layout === 'lab' ? 'active' : ''}`}
+            onClick={() => onSelectLayout('lab')}
+          >
+            Lab 2×2
+          </button>
+          <button
+            type="button"
+            className={`ag-tab-btn ${layout === 'grid' ? 'active' : ''}`}
+            onClick={() => onSelectLayout('grid')}
+          >
+            Grid
+          </button>
+          {canCascade && (
+            <button
+              type="button"
+              className={`ag-tab-btn ${layout === 'cascade' ? 'active' : ''}`}
+              onClick={() => onSelectLayout('cascade')}
+            >
+              Cascade
+            </button>
+          )}
+        </div>
         <button type="button" className="ag-btn" onClick={onClearDone}>
           Clear Done
         </button>

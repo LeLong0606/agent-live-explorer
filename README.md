@@ -20,10 +20,10 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
    * Mặc định **che nội dung** các file `.env*` / secret ở tầng Worker cho tới khi bấm mở khóa.
    * Tự động bỏ qua tính diff cho file nhị phân và file `> 500KB`.
    * Tự giải phóng spinner sau tối đa `15s` nếu agent bị dừng đột ngột.
-4. **Subagent Tracker & Mini Agent Desktop:**
+4. **Subagent Tracker & Mini Agent Desktop (`Lab 2×2`):**
    * Nhận diện `invoke_subagent` và gắn badge màu/Role riêng cho từng subagent trên cây thư mục, Pinned Bar và Taskbar.
-   * Tab **Mini Desktop**: tự động bật **cửa sổ Code mini** (gõ live `▎`) khi sửa/tạo file và **cửa sổ PowerShell mini** khi gọi `run_command` (tự thu gọn xuống Taskbar sau `10s` khi chạy xong), giới hạn tối đa `6` cửa sổ nổi.
-   * **Native Windows PowerShell Popups:** Tự động bật cửa sổ PowerShell rời (nền đen chữ xanh/vàng/cyan) chạy dòng code đang sửa hoặc lệnh đang thực thi, khóa cứng tối đa `4` cửa sổ cùng lúc và tự đóng gọn sau vài giây. Trên thanh topbar có nút **Popups: ON/OFF**, **Test Popup**, và **Kill Popups** để đóng toàn bộ ngay lập tức.
+   * Tab **Desktop (`Lab 2×2 | Grid | Cascade`)**: chế độ phòng lab `Lab 2×2` chia cố định 4 khoang màn hình (`BAY 01..04`) với đèn LED trạng thái, thẻ `STANDBY` khi chờ stream, và tự chuyển về 1 cột khi panel hẹp (`< 600px`).
+   * **Persistent 2×2 Lab Grid (Windows Terminal):** Chỉ mở 1 cửa sổ Windows Terminal duy nhất gồm 1 tab và 4 pane cố định 2×2 (`slot 0..3`), nhận code stream qua hàng đợi JSONL xoay vòng (không mở thêm tab rác, tự thoát bằng `exit 0` khi bấm `Kill All Popups` trong menu `Popups`).
 5. **Mission Control Suite (`v0.2.0`):**
    * **Token & Context Ribbon:** Thanh đo ngữ cảnh trực tiếp dưới topbar (`Ctx`, `Cache`, `Out`, `Turns`) kèm ticker hiển thị tóm tắt `thinking` mới nhất của agent (`<= 120` ký tự).
    * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, token, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).

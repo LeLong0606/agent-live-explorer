@@ -29,7 +29,10 @@ const EMPTY_METRICS: TokenMetrics = {
 export function App() {
   const transport = useMemo(() => createTransport(), []);
   const [activeTab, setActiveTab] = useState<'explorer' | 'desktop' | 'timeline'>('explorer');
+  const [treeCollapsed, setTreeCollapsed] = useState(false);
   const [popupsEnabled, setPopupsEnabled] = useState(true);
+  const [popupsMenuOpen, setPopupsMenuOpen] = useState(false);
+  const popupsMenuRef = useRef<HTMLDivElement | null>(null);
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
@@ -196,6 +199,24 @@ export function App() {
     return res;
   };
 
+  useEffect(() => {
+    if (!popupsMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (popupsMenuRef.current && !popupsMenuRef.current.contains(e.target as Node)) {
+        setPopupsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopupsMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [popupsMenuOpen]);
+
   const activeCount = Object.values(statuses).filter((s) => s.state !== 'idle').length;
   const workingAgents = agents.filter((a) => a.status === 'working').length;
 
@@ -203,8 +224,8 @@ export function App() {
     <div className="ag-app">
       <div className="ag-topbar">
         <div className="ag-workspace-badge">
-          <span>{workspaceName ?? 'Antigravity Live Explorer'}</span>
-          {branch && <span className="ag-branch-pill">{branch}</span>}
+          <span className="ag-workspace-name">{workspaceName ?? 'Antigravity Live Explorer'}</span>
+          {branch && <span className="ag-branch-pill ag-branch-name">{branch}</span>}
         </div>
         <div className="ag-topbar-actions">
           <div className="ag-tabs" role="tablist">
@@ -224,7 +245,7 @@ export function App() {
               className={`ag-tab-btn ${activeTab === 'desktop' ? 'active' : ''}`}
               onClick={() => setActiveTab('desktop')}
             >
-              Mini Desktop
+              Desktop
               {workingAgents > 0 && <span className="ag-tab-badge">{workingAgents}</span>}
             </button>
             <button
@@ -238,32 +259,61 @@ export function App() {
               {timeline.length > 0 && <span className="ag-tab-badge">{timeline.length}</span>}
             </button>
           </div>
-          <button
-            type="button"
-            className={`ag-btn ${popupsEnabled ? 'active' : ''}`}
-            onClick={() => void handleTogglePopups()}
-            title="Toggle Native PowerShell Popup Windows (max 4)"
-          >
-            {popupsEnabled ? 'Popups: ON' : 'Popups: OFF'}
-          </button>
-          <button
-            type="button"
-            className="ag-btn"
-            onClick={() => void handleTestPopup()}
-            title="Spawn a sample PowerShell popup window"
-          >
-            Test Popup
-          </button>
-          <button
-            type="button"
-            className="ag-btn"
-            onClick={() => void handleKillPopups()}
-            title="Close all open PowerShell popup windows"
-          >
-            Kill Popups
-          </button>
+
+          <div className="ag-popups-menu" ref={popupsMenuRef}>
+            <button
+              type="button"
+              className={`ag-btn ${popupsEnabled ? 'active' : ''}`}
+              aria-expanded={popupsMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setPopupsMenuOpen((prev) => !prev)}
+              title="Native PowerShell Popup Controls"
+            >
+              <span className={`ag-popups-dot ${popupsEnabled ? 'on' : ''}`} aria-hidden="true" />
+              <span>Popups</span>
+            </button>
+            {popupsMenuOpen && (
+              <div className="ag-popover-dropdown" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ag-popover-item"
+                  onClick={() => {
+                    void handleTogglePopups();
+                    setPopupsMenuOpen(false);
+                  }}
+                >
+                  <span>{popupsEnabled ? 'Disable Auto Popups' : 'Enable Auto Popups'}</span>
+                  <span className="ag-popover-hint">{popupsEnabled ? 'ON' : 'OFF'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ag-popover-item"
+                  onClick={() => {
+                    void handleTestPopup();
+                    setPopupsMenuOpen(false);
+                  }}
+                >
+                  <span>Test Popup</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ag-popover-item danger"
+                  onClick={() => {
+                    void handleKillPopups();
+                    setPopupsMenuOpen(false);
+                  }}
+                >
+                  <span>Kill All Popups</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           <span
-            className={`ag-branch-pill ${activeCount > 0 ? 'ag-state-reading' : ''}`}
+            className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'ag-state-reading' : ''}`}
             title="Active files in current workspace"
           >
             {activeCount > 0 ? `${activeCount} active` : 'Idle'}
@@ -275,6 +325,7 @@ export function App() {
 
       {activeTab === 'explorer' ? (
         <SplitContainer
+          collapsed={treeCollapsed}
           topPane={
             <>
               <PinnedActiveBar
@@ -304,6 +355,8 @@ export function App() {
               onRevealMasked={(p) => void handleRevealMasked(p)}
               onOpenInEditor={handleOpenInEditor}
               onRevertFile={handleRevertFile}
+              treeCollapsed={treeCollapsed}
+              onToggleTree={() => setTreeCollapsed((c) => !c)}
             />
           }
         />

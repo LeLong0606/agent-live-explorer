@@ -23,9 +23,11 @@ export type DesktopWindow = {
   flashUntil?: number;
 };
 
+export type DesktopLayout = 'lab' | 'grid' | 'cascade';
+
 export type WindowManagerState = {
   windows: DesktopWindow[];
-  layout: 'grid' | 'cascade';
+  layout: DesktopLayout;
   nextZ: number;
   activeAgentFilter: string | null;
 };
@@ -51,12 +53,12 @@ export type WindowAction =
   | { type: 'CLOSE'; id: string }
   | { type: 'MOVE'; id: string; x: number; y: number }
   | { type: 'CLEAR_DONE' }
-  | { type: 'SET_LAYOUT'; layout: 'grid' | 'cascade' }
+  | { type: 'SET_LAYOUT'; layout: DesktopLayout }
   | { type: 'SET_AGENT_FILTER'; agentId: string | null };
 
 export const INITIAL_WINDOW_STATE: WindowManagerState = {
   windows: [],
-  layout: 'grid',
+  layout: 'lab',
   nextZ: 10,
   activeAgentFilter: null,
 };

@@ -88,4 +88,18 @@ describe('windowManagerReducer', () => {
     expect(state.windows).toHaveLength(1);
     expect(state.windows[0].commandId).toBe('cmd-2');
   });
+
+  it('defaults to lab layout and supports switching between lab, grid, and cascade', () => {
+    expect(INITIAL_WINDOW_STATE.layout).toBe('lab');
+    const grid = windowManagerReducer(INITIAL_WINDOW_STATE, {
+      type: 'SET_LAYOUT',
+      layout: 'grid',
+    });
+    expect(grid.layout).toBe('grid');
+    const cascade = windowManagerReducer(grid, {
+      type: 'SET_LAYOUT',
+      layout: 'cascade',
+    });
+    expect(cascade.layout).toBe('cascade');
+  });
 });

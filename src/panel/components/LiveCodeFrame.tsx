@@ -15,6 +15,8 @@ type Props = {
   onRevealMasked: (relPath: string) => void;
   onOpenInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
   onRevertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
+  treeCollapsed?: boolean;
+  onToggleTree?: () => void;
 };
 
 function renderSlicedTokens(
@@ -67,6 +69,8 @@ export function LiveCodeFrame({
   onRevealMasked,
   onOpenInEditor,
   onRevertFile,
+  treeCollapsed,
+  onToggleTree,
 }: Props) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const firstChangedRef = useRef<HTMLDivElement | null>(null);
@@ -227,79 +231,99 @@ export function LiveCodeFrame({
   return (
     <>
       <div className="ag-code-header">
-        <span className="ag-code-path" title={diff.relPath}>
-          {diff.relPath}
-        </span>
-        <span
-          className={`ag-branch-pill ${
-            diff.isGuarded ? 'ag-state-guarded' : isStreaming ? 'ag-state-writing' : ''
-          }`}
-        >
-          {loading ? 'Loading...' : statusBadge}
-        </span>
-        {isStreaming && (
-          <button type="button" className="ag-btn active" onClick={skipStream}>
-            Skip
+        <div className="ag-code-meta">
+          <span className="ag-code-path" title={diff.relPath}>
+            {diff.relPath}
+          </span>
+          <span
+            className={`ag-branch-pill ${
+              diff.isGuarded ? 'ag-state-guarded' : isStreaming ? 'ag-state-writing' : ''
+            }`}
+          >
+            {loading ? 'Loading...' : statusBadge}
+          </span>
+        </div>
+        <div className="ag-code-actions">
+          {onToggleTree && (
+            <button
+              type="button"
+              className="ag-btn"
+              onClick={onToggleTree}
+              title={treeCollapsed ? 'Show File Tree' : 'Expand Code View'}
+            >
+              {treeCollapsed ? 'Show Tree' : 'Expand'}
+            </button>
+          )}
+          {isStreaming && (
+            <button type="button" className="ag-btn active" onClick={skipStream}>
+              Skip
+            </button>
+          )}
+          <button
+            type="button"
+            className={`ag-btn ${autoFollow ? 'active' : 'paused'}`}
+            onClick={onToggleAutoFollow}
+            title="Auto-Follow modified files"
+          >
+            {autoFollow ? 'Follow: ON' : 'Resume'}
           </button>
-        )}
-        <button
-          type="button"
-          className={`ag-btn ${autoFollow ? 'active' : 'paused'}`}
-          onClick={onToggleAutoFollow}
-        >
-          {autoFollow ? 'Auto-Follow ON' : 'Paused — Resume'}
-        </button>
-        <button type="button" className="ag-btn" onClick={onToggleMode}>
-          {mode === 'focused' ? 'Focused Diff' : 'Full File'}
-        </button>
-        {onOpenInEditor && (
           <button
             type="button"
             className="ag-btn"
-            disabled={actionBusy}
-            onClick={async () => {
-              setActionBusy(true);
-              const res = await onOpenInEditor(diff.relPath);
-              setActionBusy(false);
-              if (!res.opened) setActionFeedback(res.error ?? 'Open failed');
-            }}
-            title="Open this file in Orca editor"
+            onClick={onToggleMode}
+            title="Switch between Focused Diff and Full File"
           >
-            Open
+            {mode === 'focused' ? 'Diff' : 'Full'}
           </button>
-        )}
-        {onRevertFile && (
-          <button
-            type="button"
-            className={`ag-btn ${confirmRevert ? 'danger' : ''}`}
-            disabled={actionBusy}
-            onClick={async () => {
-              if (!confirmRevert) {
-                setConfirmRevert(true);
-                setActionFeedback(null);
-                if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
-                revertTimerRef.current = setTimeout(() => {
-                  setConfirmRevert(false);
+          {onOpenInEditor && (
+            <button
+              type="button"
+              className="ag-btn"
+              disabled={actionBusy}
+              onClick={async () => {
+                setActionBusy(true);
+                const res = await onOpenInEditor(diff.relPath);
+                setActionBusy(false);
+                if (!res.opened) setActionFeedback(res.error ?? 'Open failed');
+              }}
+              title="Open this file in Orca editor"
+            >
+              Open
+            </button>
+          )}
+          {onRevertFile && (
+            <button
+              type="button"
+              className={`ag-btn ${confirmRevert ? 'danger' : ''}`}
+              disabled={actionBusy}
+              onClick={async () => {
+                if (!confirmRevert) {
+                  setConfirmRevert(true);
+                  setActionFeedback(null);
+                  if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
+                  revertTimerRef.current = setTimeout(() => {
+                    setConfirmRevert(false);
+                    revertTimerRef.current = null;
+                  }, 4000);
+                  return;
+                }
+                if (revertTimerRef.current) {
+                  clearTimeout(revertTimerRef.current);
                   revertTimerRef.current = null;
-                }, 4000);
-                return;
-              }
-              if (revertTimerRef.current) {
-                clearTimeout(revertTimerRef.current);
-                revertTimerRef.current = null;
-              }
-              setConfirmRevert(false);
-              setActionBusy(true);
-              const res = await onRevertFile(diff.relPath);
-              setActionBusy(false);
-              setActionFeedback(res.reverted ? 'Reverted' : res.error ?? 'Revert failed');
-            }}
-            title="Revert workspace changes via git checkout (2-step confirm)"
-          >
-            {confirmRevert ? 'Confirm Revert?' : 'Revert'}
-          </button>
-        )}
-        {actionFeedback && <span className="ag-action-msg">{actionFeedback}</span>}
+                }
+                setConfirmRevert(false);
+                setActionBusy(true);
+                const res = await onRevertFile(diff.relPath);
+                setActionBusy(false);
+                setActionFeedback(res.reverted ? 'Reverted' : res.error ?? 'Revert failed');
+              }}
+              title="Revert workspace changes via git checkout (2-step confirm)"
+            >
+              {confirmRevert ? 'Confirm?' : 'Revert'}
+            </button>
+          )}
+          {actionFeedback && <span className="ag-action-msg">{actionFeedback}</span>}
+        </div>
       </div>
 
       <div

@@ -3,24 +3,24 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 type Props = {
   topPane: ReactNode;
   bottomPane: ReactNode;
+  collapsed?: boolean;
 };
 
-export function SplitContainer({ topPane, bottomPane }: Props) {
+export function SplitContainer({ topPane, bottomPane, collapsed = false }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [isHorizontal, setIsHorizontal] = useState(false);
   const [ratio, setRatio] = useState(() => {
     const saved = localStorage.getItem('ag-live-explorer-split');
-    const parsed = saved ? Number(saved) : 0.45;
-    return Number.isFinite(parsed) && parsed > 0.15 && parsed < 0.85 ? parsed : 0.45;
+    const parsed = saved ? Number(saved) : 0.42;
+    return Number.isFinite(parsed) && parsed > 0.15 && parsed < 0.85 ? parsed : 0.42;
   });
-  const [collapsed, setCollapsed] = useState<'none' | 'first' | 'second'>('none');
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        setIsHorizontal(entry.contentRect.width >= 480);
+        setIsHorizontal(entry.contentRect.width >= 640);
       }
     });
     ro.observe(el);
@@ -34,10 +34,15 @@ export function SplitContainer({ topPane, bottomPane }: Props) {
     const rect = el.getBoundingClientRect();
 
     const onMove = (moveEvent: MouseEvent) => {
+      const total = isHorizontal ? rect.width : rect.height;
+      if (total <= 0) return;
+      const minPx = isHorizontal ? 180 : 120;
+      const minRatio = Math.min(0.4, minPx / total);
+      const maxRatio = 1 - minRatio;
       const nextRatio = isHorizontal
-        ? (moveEvent.clientX - rect.left) / rect.width
-        : (moveEvent.clientY - rect.top) / rect.height;
-      const clamped = Math.min(0.82, Math.max(0.18, nextRatio));
+        ? (moveEvent.clientX - rect.left) / total
+        : (moveEvent.clientY - rect.top) / total;
+      const clamped = Math.min(maxRatio, Math.max(minRatio, nextRatio));
       setRatio(clamped);
       localStorage.setItem('ag-live-explorer-split', String(clamped));
     };
@@ -51,7 +56,7 @@ export function SplitContainer({ topPane, bottomPane }: Props) {
     window.addEventListener('mouseup', onUp);
   };
 
-  const firstPercent = collapsed === 'first' ? 0 : collapsed === 'second' ? 100 : ratio * 100;
+  const firstPercent = collapsed ? 0 : ratio * 100;
   const secondPercent = 100 - firstPercent;
 
   return (
@@ -59,9 +64,9 @@ export function SplitContainer({ topPane, bottomPane }: Props) {
       ref={containerRef}
       className={`ag-split ${isHorizontal ? 'horizontal' : 'vertical'}`}
     >
-      {collapsed !== 'first' && (
+      {!collapsed && (
         <div
-          className="ag-pane"
+          className="ag-pane ag-pane-first"
           style={{
             flexBasis: `${firstPercent}%`,
             flexGrow: 0,
@@ -72,37 +77,24 @@ export function SplitContainer({ topPane, bottomPane }: Props) {
         </div>
       )}
 
-      {collapsed === 'none' && (
+      {!collapsed && (
         <div
           className="ag-splitter"
           onMouseDown={startDrag}
-          onDoubleClick={() => setCollapsed('none')}
           title="Drag to resize"
         />
       )}
 
-      {collapsed !== 'second' && (
-        <div
-          className="ag-pane"
-          style={{
-            flexBasis: `${secondPercent}%`,
-            flexGrow: 1,
-            flexShrink: 1,
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '2px 6px', gap: 4 }}>
-            <button
-              type="button"
-              className="ag-btn"
-              onClick={() => setCollapsed((c) => (c === 'first' ? 'none' : 'first'))}
-              title="Toggle File Tree"
-            >
-              {collapsed === 'first' ? 'Show Tree' : 'Expand Code'}
-            </button>
-          </div>
-          {bottomPane}
-        </div>
-      )}
+      <div
+        className="ag-pane ag-pane-second"
+        style={{
+          flexBasis: `${secondPercent}%`,
+          flexGrow: 1,
+          flexShrink: 1,
+        }}
+      >
+        {bottomPane}
+      </div>
     </div>
   );
 }
