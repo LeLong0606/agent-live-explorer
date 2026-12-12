@@ -5,7 +5,11 @@ import type { JsonValue } from 'orca/worker';
 import type { NormalizedToolEvent } from '../../shared/types.ts';
 import type { CommandStore } from '../command-store.ts';
 import type { SubagentRegistry } from '../subagent-registry.ts';
-import { mapToolCallToEvent, unwrapArgString } from './orca-hook-adapter.ts';
+import {
+  extractWorkspacePathsFromCommand,
+  mapToolCallToEvent,
+  unwrapArgString,
+} from './orca-hook-adapter.ts';
 
 type TranscriptLine = {
   step_index?: number;
@@ -333,6 +337,26 @@ export class TranscriptTailer {
           ...(commandLine ? { detail: commandLine } : {}),
         });
         cursor.pendingCommandIds.push(entry.id);
+
+        if (root && commandLine) {
+          const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
+          for (const relPath of readPaths) {
+            this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, 'Read');
+            this.onEvent({
+              kind,
+              toolName: 'run_command',
+              filePath: path.resolve(root, relPath),
+              relPath,
+              action: 'reading',
+              timestamp: Date.now(),
+              source: 'transcript',
+              agentId: agent.id,
+              agentRole: agent.role,
+              ...(agent.model ? { agentModel: agent.model } : {}),
+              agentColor: agent.color,
+            });
+          }
+        }
         continue;
       }
 

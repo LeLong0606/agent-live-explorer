@@ -8,15 +8,20 @@ export type PopupColor = 'Green' | 'Yellow' | 'Cyan' | 'Red';
 export type LabSlotLaunch = {
   slot: number;
   title: string;
-  encodedCommand: string;
+  scriptPath: string;
 };
 
-export type LaunchLabFn = (slots: LabSlotLaunch[], onDone: (ok: boolean) => void) => void;
+export type LaunchLabFn = (
+  slots: LabSlotLaunch[],
+  onDone: (ok: boolean) => void,
+  windowName?: string
+) => void;
 
 export type NativePopupManagerOptions = {
   enabled?: boolean;
   maxWindows?: number;
   holdSeconds?: number;
+  tempRoot?: string;
   launchLabFn?: LaunchLabFn;
   onError?: (msg: string) => void;
 };
@@ -28,16 +33,14 @@ type LabFramePayload = {
   lines: string[];
 };
 
+let globalSessionSeq = 0;
+
 function escapePsSingleQuotes(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-export function encodePowerShellUtf16(script: string): string {
-  return Buffer.from(script, 'utf16le').toString('base64');
-}
-
-export function buildLabGridWtArgs(slots: LabSlotLaunch[]): string[] {
-  const args: string[] = ['-w', 'antigravity-live'];
+export function buildLabGridWtArgs(slots: LabSlotLaunch[], windowName = 'new'): string[] {
+  const args: string[] = ['-w', windowName];
 
   slots.forEach((item, idx) => {
     const paneTarget = [
@@ -46,8 +49,10 @@ export function buildLabGridWtArgs(slots: LabSlotLaunch[]): string[] {
       '--suppressApplicationTitle',
       'powershell.exe',
       '-NoProfile',
-      '-EncodedCommand',
-      item.encodedCommand,
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      item.scriptPath,
     ];
 
     if (idx === 0) {
@@ -113,6 +118,7 @@ export function buildPersistentPaneScript(params: {
   const safeExit = escapePsSingleQuotes(params.exitSignalPath);
 
   return [
+    `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
     `try { [System.IO.File]::WriteAllText('${safePid}', "$PID") } catch {}`,
     buildTrueColorHighlighterSnippet(),
     `function Draw-LabHeader([string]$titleText, [string]$subText, [string]$badgeColor, [string]$badgeText) {`,
@@ -172,7 +178,8 @@ export function buildPersistentPaneScript(params: {
     `        Start-Sleep -Milliseconds 45`,
     `      }`,
     `      Write-Host ""`,
-    `      Write-Host "\${C_GREEN}[####################] 100% DONE · READY FOR NEXT$RST"`,
+    `      Write-Host "\${C_GREEN}[####################] 100% DONE \$([char]0x00B7) READY FOR NEXT$RST"`,
+    `      Write-Host "\${C_GRAY}[ANTIGRAVITY] Idle auto-close armed...$RST"`,
     `    }`,
     `  }`,
     `  Start-Sleep -Milliseconds 200`,
@@ -180,8 +187,12 @@ export function buildPersistentPaneScript(params: {
   ].join('\n');
 }
 
-function defaultLaunchLab(slots: LabSlotLaunch[], onDone: (ok: boolean) => void): void {
-  const wtArgs = buildLabGridWtArgs(slots);
+function defaultLaunchLab(
+  slots: LabSlotLaunch[],
+  onDone: (ok: boolean) => void,
+  windowName = 'new'
+): void {
+  const wtArgs = buildLabGridWtArgs(slots, windowName);
   execFile('wt.exe', wtArgs, { windowsHide: true }, (err) => {
     if (!err) {
       onDone(true);
@@ -192,7 +203,7 @@ function defaultLaunchLab(slots: LabSlotLaunch[], onDone: (ok: boolean) => void)
       onDone(false);
       return;
     }
-    const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-EncodedCommand','${primary.encodedCommand}' -WindowStyle Normal`;
+    const launcherCmd = `Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${escapePsSingleQuotes(primary.scriptPath)}' -WindowStyle Normal`;
     execFile(
       'powershell.exe',
       ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', launcherCmd],
@@ -207,17 +218,22 @@ function defaultLaunchLab(slots: LabSlotLaunch[], onDone: (ok: boolean) => void)
 export class NativePopupManager {
   private enabled: boolean;
   private maxWindows: number;
+  private readonly idleCloseMs: number;
+  private readonly tempRoot: string;
   private readonly launchLabFn: LaunchLabFn;
   private readonly onError?: (msg: string) => void;
   private sessionDir: string | null = null;
+  private windowName = 'new';
   private labLaunched = false;
   private labLaunchedAt = 0;
   private nextSlot = 0;
-  private sessionSeq = 0;
+  private idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: NativePopupManagerOptions = {}) {
     this.enabled = options.enabled ?? true;
     this.maxWindows = Math.max(1, Math.min(4, options.maxWindows ?? 4));
+    this.idleCloseMs = Math.max(1000, (options.holdSeconds ?? 12) * 1000);
+    this.tempRoot = options.tempRoot ?? os.tmpdir();
     this.launchLabFn = options.launchLabFn ?? defaultLaunchLab;
     this.onError = options.onError;
   }
@@ -260,14 +276,52 @@ export class NativePopupManager {
     return false;
   }
 
+  private cleanupStaleLabSessions(): void {
+    try {
+      const now = Date.now();
+      for (const entry of fs.readdirSync(this.tempRoot)) {
+        if (!entry.startsWith('ag-live-lab-')) continue;
+        const fullDir = path.join(this.tempRoot, entry);
+        if (fullDir === this.sessionDir) continue;
+        const sig = path.join(fullDir, 'exit.signal');
+        try {
+          if (!fs.existsSync(sig)) {
+            fs.writeFileSync(sig, 'EXIT\n', 'utf8');
+          }
+          const stat = fs.statSync(fullDir);
+          if (now - stat.mtimeMs > 5 * 60 * 1000) {
+            fs.rmSync(fullDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore stale dir write/prune error
+        }
+      }
+    } catch {
+      // Ignore tmpdir scan error
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    if (this.idleCloseTimer) {
+      clearTimeout(this.idleCloseTimer);
+    }
+    this.idleCloseTimer = setTimeout(() => {
+      this.idleCloseTimer = null;
+      this.killAll();
+    }, this.idleCloseMs);
+    this.idleCloseTimer.unref?.();
+  }
+
   private ensureLabSession(): boolean {
     if (!this.enabled) return false;
     if (this.isLabAlive()) return true;
 
-    this.sessionSeq += 1;
-    const dir = path.join(os.tmpdir(), `ag-live-lab-${process.pid}-${this.sessionSeq}`);
+    this.cleanupStaleLabSessions();
+    globalSessionSeq += 1;
+    const dir = path.join(this.tempRoot, `ag-live-lab-${process.pid}-${globalSessionSeq}`);
     fs.mkdirSync(dir, { recursive: true });
     this.sessionDir = dir;
+    this.windowName = `ag-lab-${process.pid}-${globalSessionSeq}`;
     this.nextSlot = 0;
 
     const exitSignalPath = path.join(dir, 'exit.signal');
@@ -276,6 +330,7 @@ export class NativePopupManager {
     for (let s = 0; s < this.maxWindows; s += 1) {
       const queueFilePath = path.join(dir, `slot-${s}.jsonl`);
       const pidFilePath = path.join(dir, `pane-${s}.pid`);
+      const scriptPath = path.join(dir, `pane-${s}.ps1`);
       fs.writeFileSync(queueFilePath, '', 'utf8');
       const script = buildPersistentPaneScript({
         slot: s,
@@ -284,10 +339,11 @@ export class NativePopupManager {
         pidFilePath,
         exitSignalPath,
       });
+      fs.writeFileSync(scriptPath, script, 'utf8');
       slots.push({
         slot: s,
         title: `[LAB ${s + 1}/${this.maxWindows}] Antigravity`,
-        encodedCommand: encodePowerShellUtf16(script),
+        scriptPath,
       });
     }
 
@@ -295,12 +351,16 @@ export class NativePopupManager {
     this.labLaunchedAt = Date.now();
 
     try {
-      this.launchLabFn(slots, (ok) => {
-        if (!ok) {
-          this.labLaunched = false;
-          this.onError?.('Failed to launch Persistent 2x2 Lab Grid');
-        }
-      });
+      this.launchLabFn(
+        slots,
+        (ok) => {
+          if (!ok) {
+            this.labLaunched = false;
+            this.onError?.('Failed to launch Persistent 2x2 Lab Grid');
+          }
+        },
+        this.windowName
+      );
       return true;
     } catch (err) {
       this.labLaunched = false;
@@ -325,6 +385,7 @@ export class NativePopupManager {
 
     try {
       fs.appendFileSync(queueFilePath, `${JSON.stringify(safeFrame)}\n`, 'utf8');
+      this.scheduleIdleClose();
       return true;
     } catch (err) {
       this.onError?.(`enqueueFrame failed: ${String(err)}`);
@@ -362,9 +423,17 @@ export class NativePopupManager {
     });
   }
 
+  private focusLabWindow(): void {
+    if (this.launchLabFn !== defaultLaunchLab) return;
+    execFile('wt.exe', ['-w', this.windowName, 'focus-tab', '-t', '0'], { windowsHide: true }, () => {
+      // Ignore focus errors if wt.exe is unavailable
+    });
+  }
+
   spawnTestPopup(): boolean {
+    const wasAlive = this.isLabAlive();
     const bay = (this.nextSlot % this.maxWindows) + 1;
-    return this.enqueueFrame({
+    const ok = this.enqueueFrame({
       title: `[CODE] lab/bay-0${bay}.ts`,
       subtitle: 'Main Agent · gemini-4-neon-medium',
       color: 'Green',
@@ -378,9 +447,31 @@ export class NativePopupManager {
         `[DONE] lab/bay-0${bay}.ts updated.`,
       ],
     });
+    if (ok && wasAlive) {
+      this.focusLabWindow();
+    }
+    return ok;
+  }
+
+  private closeLabTerminalWindow(): void {
+    if (this.launchLabFn !== defaultLaunchLab) return;
+    const cmd =
+      "Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '\\[LAB \\d+/\\d+\\] Antigravity' } | ForEach-Object { $_.CloseMainWindow() | Out-Null }";
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', cmd],
+      { windowsHide: true },
+      () => {
+        // Ignore close errors
+      }
+    );
   }
 
   killAll(): number {
+    if (this.idleCloseTimer) {
+      clearTimeout(this.idleCloseTimer);
+      this.idleCloseTimer = null;
+    }
     if (!this.sessionDir) return 0;
     const dir = this.sessionDir;
     const count = this.labLaunched ? this.maxWindows : 0;
@@ -395,13 +486,18 @@ export class NativePopupManager {
     this.sessionDir = null;
     this.nextSlot = 0;
 
+    const closeWinTimer = setTimeout(() => {
+      this.closeLabTerminalWindow();
+    }, 350);
+    closeWinTimer.unref?.();
+
     const cleanupTimer = setTimeout(() => {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {
         // Ignore cleanup errors
       }
-    }, 1200);
+    }, 1500);
     cleanupTimer.unref?.();
 
     return count;

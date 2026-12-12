@@ -45,6 +45,7 @@ function isMutedFileName(name: string): boolean {
 
 export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
+  const lastAutoScrolledRef = useRef<string | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [filterText, setFilterText] = useState('');
   const [focusedIndex, setFocusedIndex] = useState(0);
@@ -128,6 +129,32 @@ export function LiveFileTree({ tree, statuses, selectedPath, onSelectFile }: Pro
     estimateSize: () => 26,
     overscan: 12,
   });
+
+  useEffect(() => {
+    let latestPath: string | null = null;
+    let latestAt = 0;
+    for (const [relPath, entry] of Object.entries(statuses)) {
+      if (
+        entry.state === 'reading' ||
+        entry.state === 'writing' ||
+        entry.state === 'creating'
+      ) {
+        if (entry.updatedAt >= latestAt) {
+          latestAt = entry.updatedAt;
+          latestPath = relPath;
+        }
+      }
+    }
+    if (!latestPath) return;
+    const stamp = `${latestPath}:${latestAt}`;
+    if (stamp === lastAutoScrolledRef.current) return;
+
+    const idx = rows.findIndex((r) => r.node.relPath === latestPath);
+    if (idx !== -1) {
+      lastAutoScrolledRef.current = stamp;
+      virtualizer.scrollToIndex(idx, { align: 'center' });
+    }
+  }, [statuses, rows, virtualizer]);
 
   const toggleDir = (relPath: string) => {
     setExpandedDirs((prev) => {

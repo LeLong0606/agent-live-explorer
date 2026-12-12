@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { extractWorkspacePathsFromCommand } from '../../src/worker/adapters/orca-hook-adapter.ts';
 import { TranscriptTailer } from '../../src/worker/adapters/transcript-tailer.ts';
 import type { NormalizedToolEvent } from '../../src/shared/types.ts';
 
@@ -135,5 +136,22 @@ describe('TranscriptTailer', () => {
     expect(events).toHaveLength(1);
     expect(events[0].relPath).toBe('game/script_version.txt');
     expect(events[0].action).toBe('reading');
+  });
+
+  it('extracts existing workspace file paths from run_command PowerShell Select-String', async () => {
+    const ws = await makeTempDir();
+    await fs.mkdir(path.join(ws, 'web/src/components'), { recursive: true });
+    await fs.mkdir(path.join(ws, 'web/src/lib'), { recursive: true });
+    await fs.writeFile(path.join(ws, 'web/src/components/SpeakingPracticeView.tsx'), '', 'utf8');
+    await fs.writeFile(path.join(ws, 'web/src/lib/hanzi.ts'), '', 'utf8');
+
+    const cmd =
+      'Select-String -Path "web\\\\src\\\\components\\\\SpeakingPracticeView.tsx" -Pattern "setRemainingMs"; Select-String -Path "web/src/lib/hanzi.ts", "web/src/lib/missing.ts" -Pattern "fetch"';
+
+    const extracted = extractWorkspacePathsFromCommand(cmd, ws);
+    expect(extracted).toEqual([
+      'web/src/components/SpeakingPracticeView.tsx',
+      'web/src/lib/hanzi.ts',
+    ]);
   });
 });

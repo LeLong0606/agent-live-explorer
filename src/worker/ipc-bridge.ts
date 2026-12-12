@@ -183,7 +183,7 @@ export class IpcBridge {
   }
 
   flushNow(): void {
-    const { orca, stateMachine, getWorkspaceInfo } = this.deps;
+    const { orca, stateMachine } = this.deps;
     const payload: DeltaPanelEvent = {
       statuses: stateMachine.getStatuses(),
       pinnedFiles: stateMachine.getPinnedFiles(),
@@ -212,7 +212,7 @@ export class IpcBridge {
       workspaceRoot: info.workspaceRoot,
       workspaceName: info.workspaceName,
       branch: info.branch,
-      tree: info.tree,
+      tree: [],
       statuses: stateMachine.getStatuses(),
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),

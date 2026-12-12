@@ -73,7 +73,6 @@ export function LiveCodeFrame({
   onToggleTree,
 }: Props) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const firstChangedRef = useRef<HTMLDivElement | null>(null);
   const typingLineRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledLineRef = useRef<number>(-1);
   const revertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -182,17 +181,19 @@ export function LiveCodeFrame({
   }, [animateStream, streamTriggerId, mode, streamStats]);
 
   useEffect(() => {
-    if (isStreaming && typingLineRef.current && bodyRef.current) {
-      const bodyEl = bodyRef.current;
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+
+    if (isStreaming && typingLineRef.current) {
       const lineEl = typingLineRef.current;
       const targetTop = Math.max(0, lineEl.offsetTop - bodyEl.clientHeight + 56);
-      if (targetTop > bodyEl.scrollTop || lineEl.offsetTop < bodyEl.scrollTop) {
+      if (targetTop > bodyEl.scrollTop) {
         bodyEl.scrollTop = targetTop;
       }
-    } else if (!isStreaming && firstChangedRef.current) {
-      firstChangedRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (!isStreaming && autoFollow) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
     }
-  }, [isStreaming, revealedChars, diff?.relPath]);
+  }, [isStreaming, revealedChars, diff?.relPath, autoFollow]);
 
   const skipStream = () => {
     setRevealedChars(Number.MAX_SAFE_INTEGER);
@@ -226,7 +227,6 @@ export function LiveCodeFrame({
         : `Saved +${diff.added} -${diff.removed}`;
 
   let flatIndex = 0;
-  let assignedFirstChanged = false;
 
   return (
     <>
@@ -382,14 +382,7 @@ export function LiveCodeFrame({
               </div>
               {hunk.lines.map((line, lIdx) => {
                 const lineIdx = flatIndex++;
-                const isChanged = line.type !== 'context';
                 let refProp: ((el: HTMLDivElement | null) => void) | undefined;
-                if (isChanged && !assignedFirstChanged) {
-                  assignedFirstChanged = true;
-                  refProp = (el) => {
-                    firstChangedRef.current = el;
-                  };
-                }
 
                 let maxChars: number | null = null;
                 let isTypingThisLine = false;

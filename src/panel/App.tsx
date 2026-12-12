@@ -33,6 +33,7 @@ export function App() {
   const [popupsEnabled, setPopupsEnabled] = useState(true);
   const [popupsMenuOpen, setPopupsMenuOpen] = useState(false);
   const popupsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
@@ -77,6 +78,7 @@ export function App() {
 
   const applySnapshot = useCallback(
     (snap: WorkspaceSnapshot) => {
+      setWorkspaceRoot(snap.workspaceRoot);
       setWorkspaceName(snap.workspaceName);
       setBranch(snap.branch);
       setTree(snap.tree);
@@ -132,6 +134,9 @@ export function App() {
 
     const unsubSwitch = transport.onWorkspaceSwitched((snap: WorkspaceSnapshot) => {
       applySnapshot(snap);
+      if (snap.workspaceRoot && snap.tree.length === 0) {
+        void transport.getSnapshot().then(applySnapshot);
+      }
     });
 
     const unsubTheme = transport.onTheme((scheme) => {
@@ -334,6 +339,7 @@ export function App() {
                 onSelect={handleManualSelect}
               />
               <LiveFileTree
+                key={workspaceRoot ?? 'none'}
                 tree={tree}
                 statuses={statuses}
                 selectedPath={selectedPath}
@@ -362,6 +368,7 @@ export function App() {
         />
       ) : activeTab === 'desktop' ? (
         <MiniDesktop
+          key={workspaceRoot ?? 'none'}
           agents={agents}
           commands={commands}
           statuses={statuses}

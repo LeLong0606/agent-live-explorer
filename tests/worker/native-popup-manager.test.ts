@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildLabGridWtArgs,
   buildPersistentPaneScript,
@@ -11,6 +11,21 @@ import {
   type LabSlotLaunch,
   type LaunchLabFn,
 } from '../../src/worker/native-popup-manager.ts';
+
+const testTempRoots: string[] = [];
+
+function makeTestTempRoot(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-test-labroot-'));
+  testTempRoots.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (testTempRoots.length > 0) {
+    const dir = testTempRoots.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function makeFakeLabLauncher() {
   const launches: LabSlotLaunch[][] = [];
@@ -22,26 +37,33 @@ function makeFakeLabLauncher() {
 }
 
 describe('NativePopupManager (Persistent 2x2 Lab Grid)', () => {
-  it('builds a single compound Windows Terminal 2x2 split-pane command for 4 bays', () => {
+  it('builds a single compound Windows Terminal 2x2 split-pane command under Windows arg limit', () => {
     const slots: LabSlotLaunch[] = [0, 1, 2, 3].map((slot) => ({
       slot,
       title: `Bay ${slot + 1}`,
-      encodedCommand: `B64_${slot}`,
+      scriptPath: `C:\\Temp\\ag-live-lab\\pane-${slot}.ps1`,
     }));
     const args = buildLabGridWtArgs(slots);
 
+    expect(args.slice(0, 2)).toEqual(['-w', 'new']);
     expect(args).toContain('new-tab');
     expect(args).toContain('-V');
     expect(args).toContain('-H');
     expect(args).toContain('move-focus');
     expect(args).toContain('left');
+    expect(args).toContain('-File');
     expect(args.filter((a) => a === 'new-tab')).toHaveLength(1);
     expect(args.filter((a) => a === 'split-pane')).toHaveLength(3);
+    expect(args.join(' ').length).toBeLessThan(2000);
+
+    const namedArgs = buildLabGridWtArgs(slots, 'ag-lab-123-1');
+    expect(namedArgs.slice(0, 2)).toEqual(['-w', 'ag-lab-123-1']);
   });
 
   it('launches 2x2 lab grid only once and enqueues frames round-robin into slot-*.jsonl', () => {
     const { launchLabFn, launches } = makeFakeLabLauncher();
-    const mgr = new NativePopupManager({ enabled: true, maxWindows: 4, launchLabFn });
+    const tempRoot = makeTestTempRoot();
+    const mgr = new NativePopupManager({ enabled: true, maxWindows: 4, tempRoot, launchLabFn });
 
     expect(mgr.spawnTestPopup()).toBe(true);
     expect(mgr.spawnTestPopup()).toBe(true);
@@ -54,6 +76,8 @@ describe('NativePopupManager (Persistent 2x2 Lab Grid)', () => {
     expect(launches[0]).toHaveLength(4);
 
     const sessionDir = mgr.getSessionDir()!;
+    expect(fs.existsSync(path.join(sessionDir, 'pane-0.ps1'))).toBe(true);
+    expect(fs.existsSync(path.join(sessionDir, 'pane-3.ps1'))).toBe(true);
     expect(fs.readFileSync(path.join(sessionDir, 'slot-0.jsonl'), 'utf8').trim().split('\n')).toHaveLength(2);
     expect(fs.readFileSync(path.join(sessionDir, 'slot-1.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
     expect(fs.readFileSync(path.join(sessionDir, 'slot-2.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
@@ -61,6 +85,40 @@ describe('NativePopupManager (Persistent 2x2 Lab Grid)', () => {
 
     mgr.killAll();
     expect(fs.existsSync(path.join(sessionDir, 'exit.signal'))).toBe(true);
+  });
+
+  it('auto-closes lab grid cleanly via exit.signal after idle holdSeconds and resets on new frame', () => {
+    vi.useFakeTimers();
+    try {
+      const { launchLabFn } = makeFakeLabLauncher();
+      const tempRoot = makeTestTempRoot();
+      const mgr = new NativePopupManager({
+        enabled: true,
+        maxWindows: 4,
+        holdSeconds: 5,
+        tempRoot,
+        launchLabFn,
+      });
+
+      expect(mgr.spawnTestPopup()).toBe(true);
+      const sessionDir = mgr.getSessionDir()!;
+      expect(mgr.getActiveCount()).toBe(4);
+
+      // Advance 3s, then enqueue another frame -> should reset 5s idle timer
+      vi.advanceTimersByTime(3000);
+      expect(fs.existsSync(path.join(sessionDir, 'exit.signal'))).toBe(false);
+      expect(mgr.spawnTestPopup()).toBe(true);
+
+      vi.advanceTimersByTime(3000);
+      expect(fs.existsSync(path.join(sessionDir, 'exit.signal'))).toBe(false);
+
+      // Finish remaining 2s -> idle close triggers
+      vi.advanceTimersByTime(2100);
+      expect(fs.existsSync(path.join(sessionDir, 'exit.signal'))).toBe(true);
+      expect(mgr.getActiveCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('spawns nothing when disabled', () => {
@@ -72,7 +130,8 @@ describe('NativePopupManager (Persistent 2x2 Lab Grid)', () => {
 
   it('never writes secret .env content into slot JSONL files', () => {
     const { launchLabFn } = makeFakeLabLauncher();
-    const mgr = new NativePopupManager({ enabled: true, launchLabFn });
+    const tempRoot = makeTestTempRoot();
+    const mgr = new NativePopupManager({ enabled: true, tempRoot, launchLabFn });
 
     mgr.spawnCodePopup({
       relPath: '.env.local',

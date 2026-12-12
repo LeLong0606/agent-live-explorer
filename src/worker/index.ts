@@ -95,6 +95,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const maybeSpawnCodePopup = async (ev: NormalizedToolEvent) => {
     if (!workspaceRoot || !settings.nativePopupsEnabled) return;
+    if (ev.relPath.startsWith('.orca/')) return;
     const isMutating = ev.action === 'writing' || ev.action === 'creating' || ev.action === 'recently_modified';
     if (!isMutating || ev.kind === 'tool_start') return;
 
@@ -205,12 +206,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   hookAdapter.start();
   await tailer.start();
 
-  const resolveActiveWorkspace = async (workspaceId?: string) => {
+  const resolveActiveWorkspace = async (targetWorkspaceId?: string) => {
     try {
       const listRes = await orca.host.call('workspace.list');
       const workspaces = listRes.workspaces ?? [];
-      let match = workspaceId
-        ? workspaces.find((w) => w.id === workspaceId)
+      let match = targetWorkspaceId
+        ? workspaces.find((w) => w.id === targetWorkspaceId)
         : undefined;
       if (!match) {
         const ctx = await orca.host.call('workspace.readContext');
@@ -233,9 +234,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         workspaceName = nextName;
         branch = nextBranch;
         stateMachine.reset();
+        subagentRegistry.reset();
+        commandStore.reset();
         diffEngine.clearRevealed();
         tree = await buildWorkspaceTree(workspaceRoot);
         fsAdapter.setWorkspaceRoot(workspaceRoot);
+        syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();
       } else {
         workspaceName = nextName;

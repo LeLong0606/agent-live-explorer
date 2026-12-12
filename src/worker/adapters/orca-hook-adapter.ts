@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker';
 import type { NormalizedToolEvent } from '../../shared/types.ts';
 import { toWorkspaceRelative } from '../path-utils.ts';
@@ -79,6 +81,50 @@ export function mapToolCallToEvent(
     previewReplacement: extractStringField(args, ['Replacement', 'new_string']),
     previewContent: extractStringField(args, ['Content', 'content']),
   };
+}
+
+const FILE_TOKEN_REGEX =
+  /"([^"]+)"|'([^']+)'|([A-Za-z0-9_.\-\\/:~]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|css|scss|html|htm|md|py|rpy|txt|yml|yaml|toml|sql|sh|ps1))/gi;
+
+export function extractWorkspacePathsFromCommand(
+  commandLine: string,
+  workspaceRoot: string,
+  maxPaths = 12
+): string[] {
+  if (!commandLine || !workspaceRoot) return [];
+
+  const found = new Set<string>();
+  const matches = commandLine.matchAll(FILE_TOKEN_REGEX);
+
+  for (const m of matches) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!raw || raw.includes('*') || raw.includes('?')) continue;
+    if (/^https?:\/\//i.test(raw)) continue;
+
+    const cleaned = raw
+      .replace(/^["']+|["']+$/g, '')
+      .replace(/[;,)\]:]+$/g, '')
+      .replace(/\\{2,}/g, '\\');
+    if (!cleaned || (!cleaned.includes('/') && !cleaned.includes('\\') && !/\.[a-z0-9]{1,5}$/i.test(cleaned))) {
+      continue;
+    }
+
+    const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(workspaceRoot, cleaned);
+    const rel = toWorkspaceRelative(abs, workspaceRoot);
+    if (!rel) continue;
+
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isFile()) {
+        found.add(rel);
+        if (found.size >= maxPaths) break;
+      }
+    } catch {
+      // Ignore non-existent paths
+    }
+  }
+
+  return Array.from(found);
 }
 
 export class OrcaHookAdapter {
