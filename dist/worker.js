@@ -1402,7 +1402,7 @@ var CodexTailer = class {
 };
 
 // src/worker/adapters/fs-fallback-adapter.ts
-import path5 from "node:path";
+import path6 from "node:path";
 
 // node_modules/chokidar/esm/index.js
 import { stat as statcb } from "fs";
@@ -3095,18 +3095,242 @@ function watch(paths, options = {}) {
 }
 var esm_default = { watch, FSWatcher };
 
+// src/worker/workspace-tree.ts
+import fs5 from "node:fs/promises";
+import path5 from "node:path";
+var IGNORED_DIR_NAMES = /* @__PURE__ */ new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  ".next",
+  ".orca",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  "build",
+  "out",
+  "target",
+  "bin",
+  "obj",
+  "vendor",
+  "Pods",
+  ".gradle",
+  ".dart_tool",
+  ".nuxt",
+  ".svelte-kit",
+  ".angular",
+  ".cache",
+  "coverage",
+  "Library",
+  "Temp",
+  "Intermediate",
+  "DerivedData",
+  ".terraform",
+  ".idea",
+  ".vs",
+  ".turbo",
+  ".parcel-cache",
+  ".yarn"
+]);
+var DEFAULT_MAX_TREE_NODES = 4e3;
+var DEFAULT_MAX_SCAN_DEPTH = 10;
+var DEFAULT_MAX_SCAN_MS = 1500;
+var MAX_GITIGNORE_BYTES = 64 * 1024;
+async function loadRootGitignoreDirs(workspaceRoot) {
+  const ignored = /* @__PURE__ */ new Set();
+  const gitignorePath = path5.join(workspaceRoot, ".gitignore");
+  try {
+    const stat4 = await fs5.stat(gitignorePath);
+    if (!stat4.isFile() || stat4.size > MAX_GITIGNORE_BYTES) return ignored;
+    const raw = await fs5.readFile(gitignorePath, "utf8");
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+      const cleaned = line.replace(/^\/+/, "").replace(/\/+$/, "");
+      if (!cleaned) continue;
+      if (/[*?[\]{}]/.test(cleaned) || cleaned.includes("/")) continue;
+      ignored.add(cleaned);
+    }
+  } catch {
+  }
+  return ignored;
+}
+function compareTreeNodes(a, b) {
+  if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+  return a.name.localeCompare(b.name);
+}
+function getFsErrorInfo(err) {
+  if (err && typeof err === "object") {
+    const e = err;
+    return {
+      code: typeof e.code === "string" ? e.code : void 0,
+      message: typeof e.message === "string" ? e.message : String(err)
+    };
+  }
+  return { message: String(err) };
+}
+async function buildWorkspaceTreeDetailed(workspaceRoot, opts = {}) {
+  if (!workspaceRoot) {
+    return {
+      nodes: [],
+      meta: { truncated: false, scannedCount: 0 }
+    };
+  }
+  const maxNodes = opts.maxNodes ?? DEFAULT_MAX_TREE_NODES;
+  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_SCAN_DEPTH;
+  const maxMs = opts.maxMs ?? DEFAULT_MAX_SCAN_MS;
+  const startedAt = Date.now();
+  let rootEntries;
+  try {
+    rootEntries = await fs5.readdir(workspaceRoot, { withFileTypes: true });
+  } catch (err) {
+    const info = getFsErrorInfo(err);
+    return {
+      nodes: [],
+      meta: {
+        truncated: false,
+        scannedCount: 0,
+        errorCode: info.code ?? "ERR_READ_DIR",
+        errorMessage: info.message
+      }
+    };
+  }
+  const gitignoreDirs = await loadRootGitignoreDirs(workspaceRoot);
+  const rootNodes = [];
+  let scannedCount = 0;
+  let truncated = false;
+  const queue = [
+    {
+      absPath: workspaceRoot,
+      relBase: "",
+      depth: 0,
+      targetList: rootNodes,
+      prefetchedEntries: rootEntries
+    }
+  ];
+  let head = 0;
+  while (head < queue.length) {
+    if (scannedCount >= maxNodes) {
+      truncated = true;
+      break;
+    }
+    if (head > 0 && Date.now() - startedAt >= maxMs) {
+      truncated = true;
+      break;
+    }
+    const item = queue[head++];
+    if (item.depth > maxDepth) continue;
+    let entries;
+    if (item.prefetchedEntries) {
+      entries = item.prefetchedEntries;
+    } else {
+      try {
+        entries = await fs5.readdir(item.absPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+    }
+    const dirs = [];
+    const files = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (IGNORED_DIR_NAMES.has(entry.name)) continue;
+      if (entry.isDirectory() && gitignoreDirs.has(entry.name)) continue;
+      const relPath = item.relBase ? `${item.relBase}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        dirs.push({
+          name: entry.name,
+          relPath,
+          kind: "dir",
+          depth: item.depth,
+          children: []
+        });
+      } else if (entry.isFile()) {
+        files.push({
+          name: entry.name,
+          relPath,
+          kind: "file",
+          depth: item.depth
+        });
+      }
+    }
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    const combined = [...dirs, ...files];
+    for (const node of combined) {
+      if (scannedCount >= maxNodes) {
+        truncated = true;
+        break;
+      }
+      item.targetList.push(node);
+      scannedCount += 1;
+      if (node.kind === "dir" && item.depth < maxDepth && node.children) {
+        queue.push({
+          absPath: path5.join(item.absPath, node.name),
+          relBase: node.relPath,
+          depth: item.depth + 1,
+          targetList: node.children
+        });
+      }
+    }
+  }
+  return {
+    nodes: rootNodes,
+    meta: {
+      truncated,
+      scannedCount
+    }
+  };
+}
+function injectPathsIntoTree(nodes, extraRelPaths) {
+  const pathsToInject = [];
+  for (const raw of extraRelPaths) {
+    const normalized = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!normalized || normalized.includes("..")) continue;
+    pathsToInject.push(normalized);
+  }
+  if (pathsToInject.length === 0) return nodes;
+  const cloneTree = (list) => list.map((n) => n.children ? { ...n, children: cloneTree(n.children) } : { ...n });
+  const root = cloneTree(nodes);
+  for (const relPath of pathsToInject) {
+    const parts = relPath.split("/").filter(Boolean);
+    if (parts.length === 0) continue;
+    let currentLevel = root;
+    let prefix = "";
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      prefix = prefix ? `${prefix}/${part}` : part;
+      const isFile = i === parts.length - 1;
+      let existing = currentLevel.find((n) => n.name === part);
+      if (!existing) {
+        existing = isFile ? {
+          name: part,
+          relPath: prefix,
+          kind: "file",
+          depth: i
+        } : {
+          name: part,
+          relPath: prefix,
+          kind: "dir",
+          depth: i,
+          children: []
+        };
+        currentLevel.push(existing);
+        currentLevel.sort(compareTreeNodes);
+      }
+      if (!isFile) {
+        if (!existing.children) existing.children = [];
+        currentLevel = existing.children;
+      }
+    }
+  }
+  return root;
+}
+
 // src/worker/adapters/fs-fallback-adapter.ts
-var IGNORED_DIRS = [
-  "**/.git/**",
-  "**/node_modules/**",
-  "**/dist/**",
-  "**/.next/**",
-  "**/.orca/**",
-  "**/.venv/**",
-  "**/venv/**",
-  "**/__pycache__/**",
-  "**/.pytest_cache/**"
-];
+var IGNORED_DIRS = Array.from(IGNORED_DIR_NAMES, (dir) => `**/${dir}/**`);
+var WATCH_MAX_DEPTH = 8;
 var FsFallbackAdapter = class {
   constructor(workspaceRoot, onEvent, onTreeChange, onGitMetaChange) {
     this.workspaceRoot = workspaceRoot;
@@ -3124,10 +3348,13 @@ var FsFallbackAdapter = class {
       ignored: IGNORED_DIRS,
       ignoreInitial: true,
       persistent: true,
+      depth: WATCH_MAX_DEPTH,
       awaitWriteFinish: {
         stabilityThreshold: 80,
         pollInterval: 30
       }
+    });
+    this.watcher.on("error", () => {
     });
     const emitChange = (filePath, action) => {
       const relPath = toWorkspaceRelative(filePath, root);
@@ -3165,8 +3392,8 @@ var FsFallbackAdapter = class {
     });
     if (this.onGitMetaChange) {
       const gitTargets = [
-        path5.join(root, ".git", "HEAD"),
-        path5.join(root, ".git", "index")
+        path6.join(root, ".git", "HEAD"),
+        path6.join(root, ".git", "index")
       ];
       this.gitMetaWatcher = esm_default.watch(gitTargets, {
         ignoreInitial: true,
@@ -3201,9 +3428,9 @@ var FsFallbackAdapter = class {
 };
 
 // src/worker/adapters/transcript-tailer.ts
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import os4 from "node:os";
-import path6 from "node:path";
+import path7 from "node:path";
 var FULL_STEP_TAIL_BYTES = 256 * 1024;
 var PATH_ARG_KEYS = [
   "Path",
@@ -3218,7 +3445,7 @@ function extractConversationId(transcriptPath) {
   const normalized = transcriptPath.replace(/\\/g, "/");
   const match = normalized.match(/\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/i);
   if (match?.[1]) return match[1];
-  return path6.basename(path6.dirname(transcriptPath));
+  return path7.basename(path7.dirname(transcriptPath));
 }
 function evaluateToolCallsAffinity(toolCalls, workspaceRoot) {
   if (!workspaceRoot || !Array.isArray(toolCalls) || toolCalls.length === 0) {
@@ -3235,7 +3462,7 @@ function evaluateToolCallsAffinity(toolCalls, workspaceRoot) {
       if (toWorkspaceRelative(rawPath, workspaceRoot)) {
         return "match";
       }
-      if (path6.isAbsolute(rawPath) && !isSharedSystemPath(rawPath)) {
+      if (path7.isAbsolute(rawPath) && !isSharedSystemPath(rawPath)) {
         sawExternalPath = true;
       }
     }
@@ -3271,7 +3498,7 @@ var TranscriptTailer = class {
   reading = false;
   stopped = false;
   constructor(options) {
-    this.brainDir = options.brainDir ?? path6.join(os4.homedir(), ".gemini", "antigravity-cli", "brain");
+    this.brainDir = options.brainDir ?? path7.join(os4.homedir(), ".gemini", "antigravity-cli", "brain");
     this.pollIntervalMs = options.pollIntervalMs ?? 150;
     this.rescanIntervalMs = options.rescanIntervalMs ?? 2e3;
     this.isEnabled = options.isEnabled ?? (() => true);
@@ -3301,12 +3528,12 @@ var TranscriptTailer = class {
   async discoverActiveTranscripts(seekToEnd) {
     if (this.stopped || !this.isEnabled()) return;
     try {
-      const entries = await fs5.readdir(this.brainDir, { withFileTypes: true });
+      const entries = await fs6.readdir(this.brainDir, { withFileTypes: true });
       const cutoff = Date.now() - ACTIVE_TRANSCRIPT_WINDOW_MS;
       const activeSet = /* @__PURE__ */ new Set();
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
-        const candidate = path6.join(
+        const candidate = path7.join(
           this.brainDir,
           entry.name,
           ".system_generated",
@@ -3314,7 +3541,7 @@ var TranscriptTailer = class {
           "transcript.jsonl"
         );
         try {
-          const stat4 = await fs5.stat(candidate);
+          const stat4 = await fs6.stat(candidate);
           if (stat4.mtimeMs >= cutoff) {
             activeSet.add(candidate);
             if (!this.cursors.has(candidate)) {
@@ -3353,7 +3580,7 @@ var TranscriptTailer = class {
     await this.discoverActiveTranscripts(true);
     for (const [transcriptPath, cursor] of this.cursors.entries()) {
       try {
-        const stat4 = await fs5.stat(transcriptPath);
+        const stat4 = await fs6.stat(transcriptPath);
         if (stat4.size === 0) continue;
         const readLen = Math.min(stat4.size, TAIL_HYDRATE_BYTES);
         const startOffset = stat4.size - readLen;
@@ -3426,7 +3653,7 @@ var TranscriptTailer = class {
   }
   async pollSingleFile(transcriptPath, cursor) {
     try {
-      const stat4 = await fs5.stat(transcriptPath);
+      const stat4 = await fs6.stat(transcriptPath);
       if (stat4.size < cursor.offset) {
         cursor.offset = 0;
         cursor.partialLine = "";
@@ -3578,7 +3805,7 @@ var TranscriptTailer = class {
             this.onEvent({
               kind,
               toolName: "run_command",
-              filePath: path6.resolve(root, relPath),
+              filePath: path7.resolve(root, relPath),
               relPath,
               action: "reading",
               timestamp: Date.now(),
@@ -3630,9 +3857,9 @@ var TranscriptTailer = class {
     return null;
   }
   async readFullStep(transcriptPath, stepIndex) {
-    const fullPath = path6.join(path6.dirname(transcriptPath), "transcript_full.jsonl");
+    const fullPath = path7.join(path7.dirname(transcriptPath), "transcript_full.jsonl");
     try {
-      const stat4 = await fs5.stat(fullPath);
+      const stat4 = await fs6.stat(fullPath);
       if (stat4.size > FULL_STEP_TAIL_BYTES) {
         const tailBuf = await readRangeWithRetry(
           fullPath,
@@ -3772,8 +3999,8 @@ var CommandStore = class {
 
 // src/worker/diff-engine.ts
 import { execFile } from "node:child_process";
-import fs6 from "node:fs/promises";
-import path7 from "node:path";
+import fs7 from "node:fs/promises";
+import path8 from "node:path";
 import { promisify } from "node:util";
 
 // node_modules/diff/lib/index.mjs
@@ -4341,7 +4568,7 @@ function isBinaryBuffer(buf) {
   return false;
 }
 function detectLanguage(relPath) {
-  const ext = path7.posix.extname(relPath).toLowerCase();
+  const ext = path8.posix.extname(relPath).toLowerCase();
   switch (ext) {
     case ".ts":
     case ".mts":
@@ -4468,11 +4695,11 @@ var DiffEngine = class {
   async captureBaseline(workspaceRoot, relPath) {
     if (isSecretPath(relPath) && !this.revealedPaths.has(relPath)) return;
     if (this.cache.has(relPath)) return;
-    const absPath = path7.join(workspaceRoot, relPath);
+    const absPath = path8.join(workspaceRoot, relPath);
     try {
-      const stat4 = await fs6.stat(absPath);
+      const stat4 = await fs7.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) return;
-      const buf = await fs6.readFile(absPath);
+      const buf = await fs7.readFile(absPath);
       if (isBinaryBuffer(buf)) return;
       this.setCache(relPath, buf.toString("utf8"));
     } catch {
@@ -4518,10 +4745,10 @@ var DiffEngine = class {
         language
       };
     }
-    const absPath = path7.join(workspaceRoot, relPath);
+    const absPath = path8.join(workspaceRoot, relPath);
     let buf;
     try {
-      const stat4 = await fs6.stat(absPath);
+      const stat4 = await fs7.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) {
         return {
           relPath,
@@ -4537,7 +4764,7 @@ var DiffEngine = class {
           language
         };
       }
-      buf = await fs6.readFile(absPath);
+      buf = await fs7.readFile(absPath);
     } catch (err) {
       return {
         relPath,
@@ -4597,14 +4824,14 @@ var DiffEngine = class {
 
 // src/worker/file-actions.ts
 import { execFile as execFile2 } from "node:child_process";
-import path8 from "node:path";
+import path9 from "node:path";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
 async function openFileInOrca(orca, workspaceId, workspaceRoot, relPath) {
   if (!workspaceId || !workspaceRoot) {
     return { opened: false, error: "No active workspace" };
   }
-  const absPath = path8.resolve(workspaceRoot, relPath);
+  const absPath = path9.resolve(workspaceRoot, relPath);
   if (!isInsideWorkspace(absPath, workspaceRoot)) {
     return { opened: false, error: "Path outside workspace" };
   }
@@ -4623,7 +4850,7 @@ async function revertWorkspaceFile(workspaceRoot, relPath) {
   if (!workspaceRoot) {
     return { reverted: false, error: "No active workspace" };
   }
-  const absPath = path8.resolve(workspaceRoot, relPath);
+  const absPath = path9.resolve(workspaceRoot, relPath);
   if (!isInsideWorkspace(absPath, workspaceRoot)) {
     return { reverted: false, error: "Path outside workspace" };
   }
@@ -4645,7 +4872,7 @@ async function revertWorkspaceFile(workspaceRoot, relPath) {
 
 // src/worker/git-changes.ts
 import { execFile as execFile3 } from "node:child_process";
-import path9 from "node:path";
+import path10 from "node:path";
 import { promisify as promisify3 } from "node:util";
 var execFileAsync3 = promisify3(execFile3);
 function normalizeGitPath(rawPath, workspaceRoot) {
@@ -4659,7 +4886,7 @@ function normalizeGitPath(rawPath, workspaceRoot) {
   cleaned = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
   if (!cleaned) return null;
   if (workspaceRoot) {
-    return toWorkspaceRelative(path9.resolve(workspaceRoot, cleaned), workspaceRoot);
+    return toWorkspaceRelative(path10.resolve(workspaceRoot, cleaned), workspaceRoot);
   }
   return cleaned;
 }
@@ -4765,6 +4992,7 @@ var IpcBridge = class {
           workspaceName: info.workspaceName,
           branch: info.branch,
           tree: info.tree,
+          treeMeta: info.treeMeta,
           statuses: stateMachine.getStatuses(),
           gitChanges: this.deps.getGitChanges?.() ?? {},
           pinnedFiles: stateMachine.getPinnedFiles(),
@@ -4781,6 +5009,18 @@ var IpcBridge = class {
           },
           timeline: this.deps.getTimeline?.() ?? [],
           settings: getSettings()
+        };
+      })
+    );
+    this.disposables.push(
+      orca.panels.handle("refreshTree", async () => {
+        if (this.deps.refreshTree) {
+          return this.deps.refreshTree();
+        }
+        const info = getWorkspaceInfo();
+        return {
+          tree: info.tree,
+          treeMeta: info.treeMeta ?? { truncated: false, scannedCount: info.tree.length }
         };
       })
     );
@@ -4884,6 +5124,7 @@ var IpcBridge = class {
     };
     if (this.pendingTreeChanged) {
       payload.treeChanged = true;
+      payload.treeMeta = this.deps.getWorkspaceInfo().treeMeta;
       this.pendingTreeChanged = false;
     }
     orca.panels.post("state:delta", payload);
@@ -4896,6 +5137,7 @@ var IpcBridge = class {
       workspaceName: info.workspaceName,
       branch: info.branch,
       tree: [],
+      treeMeta: info.treeMeta,
       statuses: stateMachine.getStatuses(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
@@ -5668,61 +5910,6 @@ var SubagentRegistry = class {
   }
 };
 
-// src/worker/workspace-tree.ts
-import fs7 from "node:fs/promises";
-import path10 from "node:path";
-var IGNORED_NAMES = /* @__PURE__ */ new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  ".next",
-  ".orca",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".pytest_cache"
-]);
-var MAX_SCAN_DEPTH = 12;
-async function scanDir(dirPath, relBase, depth) {
-  if (depth > MAX_SCAN_DEPTH) return [];
-  let entries;
-  try {
-    entries = await fs7.readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const dirs = [];
-  const files = [];
-  for (const entry of entries) {
-    if (IGNORED_NAMES.has(entry.name)) continue;
-    const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      const children = await scanDir(path10.join(dirPath, entry.name), relPath, depth + 1);
-      dirs.push({
-        name: entry.name,
-        relPath,
-        kind: "dir",
-        depth,
-        children
-      });
-    } else if (entry.isFile()) {
-      files.push({
-        name: entry.name,
-        relPath,
-        kind: "file",
-        depth
-      });
-    }
-  }
-  dirs.sort((a, b) => a.name.localeCompare(b.name));
-  files.sort((a, b) => a.name.localeCompare(b.name));
-  return [...dirs, ...files];
-}
-async function buildWorkspaceTree(workspaceRoot) {
-  if (!workspaceRoot) return [];
-  return scanDir(workspaceRoot, "", 0);
-}
-
 // src/worker/index.ts
 var SETTINGS_STORAGE_KEY = "agent-live-explorer.settings";
 var cleanupFn = null;
@@ -5732,6 +5919,8 @@ async function activate(orca) {
   let workspaceName = null;
   let branch = null;
   let tree = [];
+  let treeMeta = { truncated: false, scannedCount: 0 };
+  let treeScanSeq = 0;
   let gitChanges = {};
   let settings = { ...DEFAULT_PLUGIN_SETTINGS };
   let treeRefreshTimer = null;
@@ -5858,15 +6047,40 @@ async function activate(orca) {
       void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
+    if (treeMeta.truncated && ev.relPath) {
+      tree = injectPathsIntoTree(tree, [ev.relPath]);
+      ipcBridge?.scheduleDelta(true);
+    }
     if (ev.action !== "reading") {
       scheduleGitRefresh();
     }
+  };
+  const collectPinnedTreePaths = () => {
+    const extra = /* @__PURE__ */ new Set();
+    for (const relPath of Object.keys(stateMachine.getStatuses())) {
+      extra.add(relPath);
+    }
+    for (const relPath of Object.keys(gitChanges)) {
+      extra.add(relPath);
+    }
+    return Array.from(extra);
+  };
+  const rebuildTree = async (targetRoot) => {
+    const seq = ++treeScanSeq;
+    const scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
+      return { tree, treeMeta };
+    }
+    const mergedNodes = scanned.meta.truncated ? injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths()) : scanned.nodes;
+    tree = mergedNodes;
+    treeMeta = scanned.meta;
+    return { tree, treeMeta };
   };
   const scheduleTreeRefresh = () => {
     if (treeRefreshTimer) return;
     treeRefreshTimer = setTimeout(async () => {
       treeRefreshTimer = null;
-      tree = await buildWorkspaceTree(workspaceRoot);
+      await rebuildTree(workspaceRoot);
       ipcBridge?.scheduleDelta(true);
       scheduleGitRefresh();
     }, 150);
@@ -5927,7 +6141,12 @@ async function activate(orca) {
     orca,
     stateMachine,
     diffEngine,
-    getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
+    getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree, treeMeta }),
+    refreshTree: async () => {
+      const res = await rebuildTree(workspaceRoot);
+      ipcBridge?.scheduleDelta(true);
+      return res;
+    },
     getSettings: () => settings,
     saveSettings: async (partial) => {
       const prevProviders = settings.enabledProviders;
@@ -6012,13 +6231,16 @@ async function activate(orca) {
         commandStore.reset();
         smartNotifier.resetWorkspace();
         diffEngine.clearRevealed();
-        tree = await buildWorkspaceTree(workspaceRoot);
         gitChanges = await readGitChanges(workspaceRoot);
+        await rebuildTree(workspaceRoot);
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
           claudeTailer.hydrateForWorkspace(workspaceRoot),
           codexTailer.hydrateForWorkspace(workspaceRoot)
         ]);
+        if (treeMeta.truncated) {
+          tree = injectPathsIntoTree(tree, collectPinnedTreePaths());
+        }
         fsAdapter.setWorkspaceRoot(workspaceRoot);
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();

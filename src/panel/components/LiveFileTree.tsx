@@ -5,12 +5,16 @@ import type {
   FileStatusEntry,
   GitFileChange,
   TreeNode,
+  TreeScanMeta,
 } from '../../shared/types.ts';
 import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
 import { CheckIcon, ChevronIcon, CopyIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
 
 type Props = {
   tree: TreeNode[];
+  treeMeta?: TreeScanMeta | null;
+  treeLoading?: boolean;
+  treeError?: string | null;
   statuses: Record<string, FileStatusEntry>;
   gitChanges?: Record<string, GitFileChange>;
   selectedPath: string | null;
@@ -18,6 +22,7 @@ type Props = {
   autoExpandActiveFolders?: boolean;
   onSelectFile: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
+  onRefreshTree?: () => void;
 };
 
 type FlatRow = {
@@ -58,6 +63,9 @@ function isMutedFileName(name: string): boolean {
 
 export function LiveFileTree({
   tree,
+  treeMeta = null,
+  treeLoading = false,
+  treeError = null,
   statuses,
   gitChanges = {},
   selectedPath,
@@ -65,6 +73,7 @@ export function LiveFileTree({
   autoExpandActiveFolders = true,
   onSelectFile,
   onInspectInAgents,
+  onRefreshTree,
 }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledRef = useRef<string | null>(null);
@@ -335,9 +344,38 @@ export function LiveFileTree({
   };
 
   if (tree.length === 0) {
+    let headline = 'No workspace open or directory is empty.';
+    let detail: string | null = null;
+
+    if (treeLoading) {
+      headline = 'Scanning workspace files...';
+    } else if (treeMeta?.errorCode === 'EPERM' || treeMeta?.errorCode === 'EACCES') {
+      headline = `Cannot read workspace directory (${treeMeta.errorCode}).`;
+      detail = 'Check OS folder permissions for Orca IDE, then retry.';
+    } else if (treeMeta?.errorCode === 'ENOENT') {
+      headline = 'Workspace path is not accessible from local filesystem (ENOENT).';
+      detail = 'Remote/WSL paths may not be directly readable from the local worker.';
+    } else if (treeError) {
+      headline = 'Could not load workspace tree.';
+      detail = treeError;
+    } else if (treeMeta?.errorCode) {
+      headline = `Workspace scan failed (${treeMeta.errorCode}).`;
+      detail = treeMeta.errorMessage ?? null;
+    }
+
     return (
       <div className="ag-empty-card">
-        <span>No workspace open or directory is empty.</span>
+        <span>{headline}</span>
+        {detail && <span className="ag-empty-detail">{detail}</span>}
+        {onRefreshTree && !treeLoading && (
+          <button
+            type="button"
+            className="ag-btn ag-empty-action"
+            onClick={onRefreshTree}
+          >
+            Refresh Tree
+          </button>
+        )}
       </div>
     );
   }
@@ -396,6 +434,26 @@ export function LiveFileTree({
             {copiedAllChanged ? <CheckIcon /> : <CopyIcon />}
           </button>
         )}
+        {onRefreshTree && (
+          <button
+            type="button"
+            className="ag-icon-btn"
+            onClick={onRefreshTree}
+            aria-label="Refresh workspace tree"
+            title="Refresh workspace tree"
+            disabled={treeLoading}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           className="ag-icon-btn"
@@ -414,6 +472,15 @@ export function LiveFileTree({
           </svg>
         </button>
       </div>
+
+      {treeMeta?.truncated && (
+        <div className="ag-tree-notice" role="status">
+          <span>
+            Showing first {treeMeta.scannedCount.toLocaleString()} items · active &amp; Git changed
+            files are always included.
+          </span>
+        </div>
+      )}
 
       <div
         ref={parentRef}

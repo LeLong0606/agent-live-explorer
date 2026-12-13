@@ -119,6 +119,14 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for architecture details and guidelines
 
 ---
 
+## Troubleshooting
+
+- **`ORCA REQUIRES APPROVAL` during install:** Orca IDE requires explicit one-time user consent (`--approve <fingerprint>`) for every `trusted-worker` plugin. Press `Y` or `Enter` in the installer prompt to grant permissions — this is Orca's built-in security gate, not an error.
+- **Empty tree or `EPERM` on macOS/Windows:** Click the **Refresh Tree** button in the Files toolbar. On macOS, if your project lives under `Desktop`, `Documents`, or `Downloads`, grant Orca IDE folder access in *System Settings → Privacy & Security → Files and Folders*.
+- **Very large repositories:** The tree scanner uses breadth-first traversal capped at 4,000 items to keep IPC instant; active agent files and Git-changed files are always injected into the tree automatically.
+
+---
+
 ## License
 
 Released under the [MIT License](./LICENSE).

@@ -9,6 +9,7 @@ import type {
   TimelineEvent,
   TokenMetrics,
   TreeNode,
+  TreeScanMeta,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
 import type { DiffEngine } from './diff-engine.ts';
@@ -23,7 +24,9 @@ export type IpcBridgeDeps = {
     workspaceName: string | null;
     branch: string | null;
     tree: TreeNode[];
+    treeMeta?: TreeScanMeta;
   };
+  refreshTree?: () => Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }>;
   getSettings: () => PluginSettings;
   saveSettings: (next: Partial<PluginSettings>) => Promise<PluginSettings>;
   getAgents: () => AgentInfo[];
@@ -66,6 +69,7 @@ export class IpcBridge {
           workspaceName: info.workspaceName,
           branch: info.branch,
           tree: info.tree,
+          treeMeta: info.treeMeta,
           statuses: stateMachine.getStatuses(),
           gitChanges: this.deps.getGitChanges?.() ?? {},
           pinnedFiles: stateMachine.getPinnedFiles(),
@@ -82,6 +86,19 @@ export class IpcBridge {
           },
           timeline: this.deps.getTimeline?.() ?? [],
           settings: getSettings(),
+        };
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('refreshTree', async () => {
+        if (this.deps.refreshTree) {
+          return this.deps.refreshTree();
+        }
+        const info = getWorkspaceInfo();
+        return {
+          tree: info.tree,
+          treeMeta: info.treeMeta ?? { truncated: false, scannedCount: info.tree.length },
         };
       })
     );
@@ -194,6 +211,7 @@ export class IpcBridge {
     };
     if (this.pendingTreeChanged) {
       payload.treeChanged = true;
+      payload.treeMeta = this.deps.getWorkspaceInfo().treeMeta;
       this.pendingTreeChanged = false;
     }
     orca.panels.post('state:delta', payload);
@@ -207,6 +225,7 @@ export class IpcBridge {
       workspaceName: info.workspaceName,
       branch: info.branch,
       tree: [],
+      treeMeta: info.treeMeta,
       statuses: stateMachine.getStatuses(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),

@@ -11,6 +11,7 @@ import {
   type TimelineEvent,
   type TokenMetrics,
   type TreeNode,
+  type TreeScanMeta,
   type WorkspaceSnapshot,
 } from '../shared/types.ts';
 import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
@@ -45,6 +46,9 @@ export function App() {
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
+  const [treeMeta, setTreeMeta] = useState<TreeScanMeta | null>(null);
+  const [treeLoading, setTreeLoading] = useState<boolean>(true);
+  const [treeError, setTreeError] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<Record<string, FileStatusEntry>>({});
   const [gitChanges, setGitChanges] = useState<Record<string, GitFileChange>>({});
   const [pinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
@@ -69,6 +73,11 @@ export function App() {
     setWorkspaceName(snap.workspaceName);
     setBranch(snap.branch);
     setTree(snap.tree);
+    setTreeMeta(snap.treeMeta ?? null);
+    setTreeError(null);
+    if (snap.tree.length > 0 || snap.treeMeta?.errorCode) {
+      setTreeLoading(false);
+    }
     setStatuses(snap.statuses);
     setGitChanges(snap.gitChanges ?? {});
     setPinnedFiles(snap.pinnedFiles);
@@ -94,7 +103,48 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void transport.getSnapshot().then(applySnapshot);
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const RETRY_DELAYS_MS = [400, 1200, 2500];
+
+    const clearRetry = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const loadInitialSnapshot = async (attempt = 0) => {
+      try {
+        const snap = await transport.getSnapshot();
+        if (cancelled) return;
+        applySnapshot(snap);
+
+        const needsRetry =
+          (!snap.workspaceRoot || snap.tree.length === 0) && !snap.treeMeta?.errorCode;
+        if (needsRetry && attempt < RETRY_DELAYS_MS.length) {
+          clearRetry();
+          retryTimer = setTimeout(() => {
+            void loadInitialSnapshot(attempt + 1);
+          }, RETRY_DELAYS_MS[attempt]);
+        } else {
+          setTreeLoading(false);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (attempt < RETRY_DELAYS_MS.length) {
+          clearRetry();
+          retryTimer = setTimeout(() => {
+            void loadInitialSnapshot(attempt + 1);
+          }, RETRY_DELAYS_MS[attempt]);
+        } else {
+          setTreeLoading(false);
+          setTreeError(err instanceof Error ? err.message : 'Failed to load workspace tree.');
+        }
+      }
+    };
+
+    void loadInitialSnapshot(0);
 
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
       setStatuses(delta.statuses);
@@ -105,11 +155,33 @@ export function App() {
       if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
       if (delta.timeline) setTimeline(delta.timeline);
       setLastModifiedFile(delta.lastModifiedFile);
+      if (delta.treeMeta) {
+        setTreeMeta(delta.treeMeta);
+      }
       if (delta.treeChanged) {
         if (delta.tree) {
           setTree(delta.tree);
+          setTreeLoading(false);
+          setTreeError(null);
+          clearRetry();
         } else {
-          void transport.getSnapshot().then((snap) => setTree(snap.tree));
+          void transport
+            .getSnapshot()
+            .then((snap) => {
+              if (cancelled) return;
+              setTree(snap.tree);
+              setTreeMeta(snap.treeMeta ?? null);
+              setTreeLoading(false);
+              setTreeError(null);
+              clearRetry();
+            })
+            .catch((err) => {
+              if (cancelled) return;
+              setTreeLoading(false);
+              setTreeError(
+                err instanceof Error ? err.message : 'Failed to refresh workspace tree.'
+              );
+            });
         }
       }
       if (delta.lastModifiedFile) {
@@ -162,9 +234,24 @@ export function App() {
     });
 
     const unsubSwitch = transport.onWorkspaceSwitched((snap: WorkspaceSnapshot) => {
+      clearRetry();
       applySnapshot(snap);
-      if (snap.workspaceRoot && snap.tree.length === 0) {
-        void transport.getSnapshot().then(applySnapshot);
+      if (snap.workspaceRoot && snap.tree.length === 0 && !snap.treeMeta?.errorCode) {
+        setTreeLoading(true);
+        void transport
+          .getSnapshot()
+          .then((fullSnap) => {
+            if (cancelled) return;
+            applySnapshot(fullSnap);
+            setTreeLoading(false);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setTreeLoading(false);
+            setTreeError(err instanceof Error ? err.message : 'Failed to load workspace tree.');
+          });
+      } else {
+        setTreeLoading(false);
       }
     });
 
@@ -182,6 +269,8 @@ export function App() {
     setColorScheme(detectColorScheme());
 
     return () => {
+      cancelled = true;
+      clearRetry();
       unsubDelta();
       unsubSwitch();
       unsubTheme();
@@ -193,6 +282,20 @@ export function App() {
     setSelectedPath(relPath);
     void transport.openInEditor(relPath);
   };
+
+  const handleRefreshTree = useCallback(async () => {
+    setTreeLoading(true);
+    setTreeError(null);
+    try {
+      const res = await transport.refreshTree();
+      setTree(res.tree);
+      setTreeMeta(res.treeMeta);
+    } catch (err) {
+      setTreeError(err instanceof Error ? err.message : 'Failed to refresh workspace tree.');
+    } finally {
+      setTreeLoading(false);
+    }
+  }, [transport]);
 
   const handleInspectInAgents = (relPath: string) => {
     setSelectedPath(relPath);
@@ -293,6 +396,9 @@ export function App() {
           <LiveFileTree
             key={workspaceRoot ?? 'none'}
             tree={tree}
+            treeMeta={treeMeta}
+            treeLoading={treeLoading}
+            treeError={treeError}
             statuses={statuses}
             gitChanges={gitChanges}
             selectedPath={selectedPath}
@@ -300,6 +406,7 @@ export function App() {
             autoExpandActiveFolders={settings.autoExpandActiveFolders}
             onSelectFile={handleOpenFile}
             onInspectInAgents={handleInspectInAgents}
+            onRefreshTree={() => void handleRefreshTree()}
           />
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}

@@ -2,18 +2,10 @@ import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import type { NormalizedToolEvent } from '../../shared/types.ts';
 import { toWorkspaceRelative } from '../path-utils.ts';
+import { IGNORED_DIR_NAMES } from '../workspace-tree.ts';
 
-const IGNORED_DIRS = [
-  '**/.git/**',
-  '**/node_modules/**',
-  '**/dist/**',
-  '**/.next/**',
-  '**/.orca/**',
-  '**/.venv/**',
-  '**/venv/**',
-  '**/__pycache__/**',
-  '**/.pytest_cache/**',
-];
+const IGNORED_DIRS = Array.from(IGNORED_DIR_NAMES, (dir) => `**/${dir}/**`);
+const WATCH_MAX_DEPTH = 8;
 
 export type TreeChangeCallback = (kind: 'add' | 'unlink' | 'addDir' | 'unlinkDir', relPath: string) => void;
 
@@ -37,10 +29,14 @@ export class FsFallbackAdapter {
       ignored: IGNORED_DIRS,
       ignoreInitial: true,
       persistent: true,
+      depth: WATCH_MAX_DEPTH,
       awaitWriteFinish: {
         stabilityThreshold: 80,
         pollInterval: 30,
       },
+    });
+    this.watcher.on('error', () => {
+      // Ignore EMFILE/EPERM/ENOSPC watcher errors so the worker stays healthy
     });
 
     const emitChange = (

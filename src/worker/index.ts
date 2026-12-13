@@ -11,6 +11,7 @@ import {
   type NormalizedToolEvent,
   type PluginSettings,
   type TreeNode,
+  type TreeScanMeta,
 } from '../shared/types.ts';
 import { ClaudeCodeTailer } from './adapters/claude-code-tailer.ts';
 import { CodexTailer } from './adapters/codex-tailer.ts';
@@ -26,7 +27,10 @@ import { isGuardedPath, normalizeWindowsPath } from './path-utils.ts';
 import { FileStateMachine } from './state-machine.ts';
 import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 import { SubagentRegistry } from './subagent-registry.ts';
-import { buildWorkspaceTree } from './workspace-tree.ts';
+import {
+  buildWorkspaceTreeDetailed,
+  injectPathsIntoTree,
+} from './workspace-tree.ts';
 
 const SETTINGS_STORAGE_KEY = 'agent-live-explorer.settings';
 
@@ -38,6 +42,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let workspaceName: string | null = null;
   let branch: string | null = null;
   let tree: TreeNode[] = [];
+  let treeMeta: TreeScanMeta = { truncated: false, scannedCount: 0 };
+  let treeScanSeq = 0;
   let gitChanges: Record<string, GitFileChange> = {};
   let settings: PluginSettings = { ...DEFAULT_PLUGIN_SETTINGS };
   let treeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -184,16 +190,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void smartNotifier.notifyGuardedPath(ev.relPath, ev.agentRole);
     }
     stateMachine.applyEvent(ev);
+    if (treeMeta.truncated && ev.relPath) {
+      tree = injectPathsIntoTree(tree, [ev.relPath]);
+      ipcBridge?.scheduleDelta(true);
+    }
     if (ev.action !== 'reading') {
       scheduleGitRefresh();
     }
+  };
+
+  const collectPinnedTreePaths = (): string[] => {
+    const extra = new Set<string>();
+    for (const relPath of Object.keys(stateMachine.getStatuses())) {
+      extra.add(relPath);
+    }
+    for (const relPath of Object.keys(gitChanges)) {
+      extra.add(relPath);
+    }
+    return Array.from(extra);
+  };
+
+  const rebuildTree = async (
+    targetRoot: string | null
+  ): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }> => {
+    const seq = ++treeScanSeq;
+    const scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
+      return { tree, treeMeta };
+    }
+    const mergedNodes = scanned.meta.truncated
+      ? injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths())
+      : scanned.nodes;
+    tree = mergedNodes;
+    treeMeta = scanned.meta;
+    return { tree, treeMeta };
   };
 
   const scheduleTreeRefresh = () => {
     if (treeRefreshTimer) return;
     treeRefreshTimer = setTimeout(async () => {
       treeRefreshTimer = null;
-      tree = await buildWorkspaceTree(workspaceRoot);
+      await rebuildTree(workspaceRoot);
       ipcBridge?.scheduleDelta(true);
       scheduleGitRefresh();
     }, 150);
@@ -258,7 +295,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca,
     stateMachine,
     diffEngine,
-    getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
+    getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree, treeMeta }),
+    refreshTree: async () => {
+      const res = await rebuildTree(workspaceRoot);
+      ipcBridge?.scheduleDelta(true);
+      return res;
+    },
     getSettings: () => settings,
     saveSettings: async (partial) => {
       const prevProviders = settings.enabledProviders;
@@ -353,13 +395,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         commandStore.reset();
         smartNotifier.resetWorkspace();
         diffEngine.clearRevealed();
-        tree = await buildWorkspaceTree(workspaceRoot);
         gitChanges = await readGitChanges(workspaceRoot);
+        await rebuildTree(workspaceRoot);
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
           claudeTailer.hydrateForWorkspace(workspaceRoot),
           codexTailer.hydrateForWorkspace(workspaceRoot),
         ]);
+        if (treeMeta.truncated) {
+          tree = injectPathsIntoTree(tree, collectPinnedTreePaths());
+        }
         fsAdapter.setWorkspaceRoot(workspaceRoot);
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();

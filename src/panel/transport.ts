@@ -2,11 +2,14 @@ import type {
   DeltaPanelEvent,
   DiffPayload,
   PluginSettings,
+  TreeNode,
+  TreeScanMeta,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
 
 export type TransportClient = {
   getSnapshot(): Promise<WorkspaceSnapshot>;
+  refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }>;
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload>;
   revealMaskedFile(relPath: string): Promise<void>;
   clearCompletedCommands(): Promise<void>;
@@ -21,6 +24,10 @@ export type TransportClient = {
 class OrcaTransport implements TransportClient {
   getSnapshot(): Promise<WorkspaceSnapshot> {
     return window.orca.plugin.request('getSnapshot');
+  }
+
+  refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }> {
+    return window.orca.plugin.request('refreshTree');
   }
 
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload> {

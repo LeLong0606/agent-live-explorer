@@ -128,6 +128,13 @@ export type TreeNode = {
   children?: TreeNode[];
 };
 
+export type TreeScanMeta = {
+  truncated: boolean;
+  scannedCount: number;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
 export type HunkLine = {
   type: 'context' | 'added' | 'removed';
   content: string;
@@ -201,6 +208,7 @@ export type WorkspaceSnapshot = {
   workspaceName: string | null;
   branch: string | null;
   tree: TreeNode[];
+  treeMeta?: TreeScanMeta;
   statuses: Record<string, FileStatusEntry>;
   gitChanges: Record<string, GitFileChange>;
   pinnedFiles: FileStatusEntry[];
@@ -223,6 +231,7 @@ export type DeltaPanelEvent = {
   timeline: TimelineEvent[];
   treeChanged?: boolean;
   tree?: TreeNode[];
+  treeMeta?: TreeScanMeta;
 };
 
 declare module 'orca' {
@@ -234,6 +243,10 @@ declare module 'orca' {
     getSnapshot: {
       input: undefined;
       output: WorkspaceSnapshot;
+    };
+    refreshTree: {
+      input: undefined;
+      output: { tree: TreeNode[]; treeMeta: TreeScanMeta };
     };
     getFileDiff: {
       input: { relPath: string; mode: 'focused' | 'full' };
