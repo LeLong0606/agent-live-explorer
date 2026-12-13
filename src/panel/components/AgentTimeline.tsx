@@ -52,7 +52,7 @@ export function AgentTimeline({ agents, timeline }: Props) {
               <div className="ag-agent-card-stats">
                 <span>{ag.turns} turns</span>
                 <span>{ag.filesTouched} files</span>
-                <span>Ctx {formatCompact(ag.inputTokens)}</span>
+                <span>Ctx {formatCompact(ag.contextTokens)}</span>
                 <span>Out {formatCompact(ag.outputTokens)}</span>
               </div>
               {ag.lastThinking && (
@@ -93,11 +93,9 @@ export function AgentTimeline({ agents, timeline }: Props) {
           filtered.map((ev) => (
             <div key={ev.id} className="ag-timeline-item">
               <span className="ag-timeline-time">{formatRelative(ev.timestamp)}</span>
-              <span
-                className="ag-agent-pill"
-                style={{ borderColor: ev.agentColor, color: ev.agentColor }}
-              >
-                {ev.agentRole}
+              <span className="ag-agent-pill" style={{ borderColor: ev.agentColor }}>
+                <span className="ag-agent-dot" style={{ backgroundColor: ev.agentColor }} />
+                <span>{ev.agentRole}</span>
               </span>
               <span className={`ag-kind-badge kind-${ev.kind}`}>{ev.kind}</span>
               <div className="ag-timeline-content">

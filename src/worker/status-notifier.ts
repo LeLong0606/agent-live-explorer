@@ -55,7 +55,7 @@ export class StatusBarUpdater {
     const text = truncateText(rawText, MAX_STATUS_TEXT_LEN);
     const workingNames = working.map((a) => a.role).join(', ') || 'None';
     const tooltip = truncateText(
-      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} | Cache: ${metrics.cacheReadTokens.toLocaleString()} | Output: ${metrics.outputTokens.toLocaleString()}`,
+      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} | Cache Hit: ${metrics.cacheHitPct}% | Output: ${metrics.outputTokens.toLocaleString()}`,
       MAX_TOOLTIP_LEN
     );
 
@@ -103,9 +103,13 @@ export class SmartNotifier {
   }
 
   updateSettings(settings: PluginSettings): void {
+    const nextWarn = Math.max(10_000, settings.contextWarnTokens);
+    if (nextWarn !== this.contextWarnTokens) {
+      this.contextWarned = false;
+    }
     this.enabled = settings.notificationsEnabled;
     this.minRunDurationMs = Math.max(1, settings.longRunThresholdSec) * 1000;
-    this.contextWarnTokens = Math.max(10_000, settings.contextWarnTokens);
+    this.contextWarnTokens = nextWarn;
   }
 
   resetWorkspace(): void {

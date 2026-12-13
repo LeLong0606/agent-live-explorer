@@ -14,6 +14,8 @@ function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
     lastActivityAt: 1000,
     startedAt: 1000,
     inputTokens: 12000,
+    contextTokens: 16000,
+    latestCacheReadTokens: 4000,
     cacheReadTokens: 4000,
     outputTokens: 300,
     turns: 2,
@@ -30,7 +32,9 @@ describe('StatusBarUpdater & SmartNotifier', () => {
 
     const metrics: TokenMetrics = {
       contextTokens: 52400,
-      cacheReadTokens: 10000,
+      latestCacheReadTokens: 48000,
+      cacheHitPct: 92,
+      cacheReadTokens: 100000,
       outputTokens: 800,
       totalTurns: 4,
     };

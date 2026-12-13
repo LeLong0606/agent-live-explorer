@@ -136,9 +136,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }, 150);
   };
 
-  const fsAdapter = new FsFallbackAdapter(null, handleEvent, () => {
-    scheduleTreeRefresh();
-  });
+  const fsAdapter = new FsFallbackAdapter(
+    null,
+    handleEvent,
+    () => {
+      scheduleTreeRefresh();
+    },
+    () => {
+      scheduleGitRefresh();
+    }
+  );
 
   const hookAdapter = new OrcaHookAdapter(orca, () => workspaceRoot, handleEvent);
   const tailer = new TranscriptTailer({
@@ -160,6 +167,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     saveSettings: async (partial) => {
       settings = { ...settings, ...partial };
       smartNotifier.updateSettings(settings);
+      void smartNotifier.checkContextThreshold(subagentRegistry.getTokenMetrics().contextTokens);
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings as unknown as JsonValue);
       } catch {
@@ -222,6 +230,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         diffEngine.clearRevealed();
         tree = await buildWorkspaceTree(workspaceRoot);
         gitChanges = await readGitChanges(workspaceRoot);
+        await tailer.hydrateForWorkspace(workspaceRoot);
         fsAdapter.setWorkspaceRoot(workspaceRoot);
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();

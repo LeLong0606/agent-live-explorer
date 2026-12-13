@@ -12,10 +12,10 @@ import {
   type TreeNode,
   type WorkspaceSnapshot,
 } from '../shared/types.ts';
+import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
 import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
-import { PinnedActiveBar } from './components/PinnedActiveBar.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
@@ -23,10 +23,19 @@ import { playChime } from './utils/sound.ts';
 
 const EMPTY_METRICS: TokenMetrics = {
   contextTokens: 0,
+  latestCacheReadTokens: 0,
+  cacheHitPct: 0,
   cacheReadTokens: 0,
   outputTokens: 0,
   totalTurns: 0,
 };
+
+function detectColorScheme(): 'dark' | 'light' {
+  const cl = document.documentElement.classList;
+  if (cl.contains('light')) return 'light';
+  if (cl.contains('dark')) return 'dark';
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
 
 export function App() {
   const transport = useMemo(() => createTransport(), []);
@@ -46,9 +55,7 @@ export function App() {
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
-  const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(() =>
-    document.documentElement.classList.contains('light') ? 'light' : 'dark'
-  );
+  const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -105,7 +112,10 @@ export function App() {
       if (curSettings.soundEnabled) {
         // Sound cue on guarded file write
         for (const [relPath, entry] of Object.entries(delta.statuses)) {
-          if (entry.isGuarded && (entry.state === 'writing' || entry.state === 'creating')) {
+          if (
+            entry.isGuarded &&
+            (entry.state === 'writing' || entry.state === 'creating' || entry.state === 'deleting')
+          ) {
             const stamp = `${relPath}:${entry.updatedAt}`;
             if (stamp !== lastGuardedStampRef.current) {
               lastGuardedStampRef.current = stamp;
@@ -149,10 +159,20 @@ export function App() {
       setColorScheme(scheme);
     });
 
+    const themeObserver = new MutationObserver(() => {
+      setColorScheme(detectColorScheme());
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+    setColorScheme(detectColorScheme());
+
     return () => {
       unsubDelta();
       unsubSwitch();
       unsubTheme();
+      themeObserver.disconnect();
     };
   }, [applySnapshot, transport]);
 
@@ -227,7 +247,7 @@ export function App() {
           <SettingsPopover settings={settings} onUpdateSettings={handleUpdateSettings} />
 
           <span
-            className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'ag-state-reading' : ''}`}
+            className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'active' : ''}`}
             title="Active files in current workspace"
           >
             {activeCount > 0 ? `${activeCount} active` : 'Idle'}
@@ -243,11 +263,6 @@ export function App() {
 
       {activeTab === 'files' ? (
         <div className="ag-files-tab ag-tab-panel">
-          <PinnedActiveBar
-            pinnedFiles={pinnedFiles}
-            selectedPath={selectedPath}
-            onSelect={handleOpenFile}
-          />
           <LiveFileTree
             key={workspaceRoot ?? 'none'}
             tree={tree}
@@ -255,8 +270,14 @@ export function App() {
             gitChanges={gitChanges}
             selectedPath={selectedPath}
             workspaceRoot={workspaceRoot}
+            autoExpandActiveFolders={settings.autoExpandActiveFolders}
             onSelectFile={handleOpenFile}
             onInspectInAgents={handleInspectInAgents}
+          />
+          <ActiveFilesDock
+            pinnedFiles={pinnedFiles}
+            selectedPath={selectedPath}
+            onSelect={handleOpenFile}
           />
         </div>
       ) : activeTab === 'agents' ? (

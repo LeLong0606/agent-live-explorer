@@ -24,6 +24,7 @@ type Timers = {
 };
 
 const PRIORITY: Record<FileActivityState, number> = {
+  deleting: 5,
   creating: 4,
   writing: 3,
   reading: 2,
@@ -123,7 +124,12 @@ export class FileStateMachine {
         this.onChange?.([relPath]);
       }
 
-      const targetDisplayMs = isMutating ? this.minDisplayMs : this.readDisplayMs;
+      const targetDisplayMs =
+        ev.action === 'deleting'
+          ? this.decayMs
+          : isMutating
+            ? this.minDisplayMs
+            : this.readDisplayMs;
       const remainingMin = Math.max(0, targetDisplayMs - elapsed);
       this.clearTimers(relPath);
       const t = this.getOrCreateTimers(relPath);
@@ -141,6 +147,16 @@ export class FileStateMachine {
 
     // fs_change fallback
     if (ev.kind === 'fs_change') {
+      if (ev.action === 'deleting') {
+        this.clearTimers(relPath);
+        entry.state = 'deleting';
+        entry.startedAt = now;
+        this.entries.set(relPath, entry);
+        this.scheduleIdleAfterDecay(relPath);
+        this.scheduleSafetyTimeout(relPath);
+        this.onChange?.([relPath]);
+        return;
+      }
       this.lastModifiedFile = relPath;
       // Do not clobber an active writing/creating spinner that started recently
       if (

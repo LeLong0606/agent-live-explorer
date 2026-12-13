@@ -86,6 +86,8 @@ export class SubagentRegistry {
       lastActivityAt: now,
       startedAt: now,
       inputTokens: 0,
+      contextTokens: 0,
+      latestCacheReadTokens: 0,
       cacheReadTokens: 0,
       outputTokens: 0,
       turns: 0,
@@ -146,6 +148,8 @@ export class SubagentRegistry {
       lastActivityAt: now,
       startedAt: now,
       inputTokens: 0,
+      contextTokens: 0,
+      latestCacheReadTokens: 0,
       cacheReadTokens: 0,
       outputTokens: 0,
       turns: 0,
@@ -164,6 +168,10 @@ export class SubagentRegistry {
     });
     this.onChange?.();
     return info;
+  }
+
+  hasAgent(convId: string): boolean {
+    return this.agents.has(convId);
   }
 
   touchAgent(convId: string, model?: string): AgentInfo {
@@ -212,11 +220,25 @@ export class SubagentRegistry {
 
     if (hasTokenData) {
       info.turns += 1;
+      const turnInput =
+        typeof opts.inputTokens === 'number' && opts.inputTokens >= 0 ? opts.inputTokens : 0;
+      const turnCacheRead =
+        typeof opts.cacheReadTokens === 'number' && opts.cacheReadTokens >= 0
+          ? opts.cacheReadTokens
+          : 0;
+      const turnContext = turnInput + turnCacheRead;
+
       if (typeof opts.inputTokens === 'number' && opts.inputTokens >= 0) {
-        info.inputTokens = opts.inputTokens;
+        info.inputTokens = turnInput;
       }
       if (typeof opts.cacheReadTokens === 'number' && opts.cacheReadTokens >= 0) {
-        info.cacheReadTokens += opts.cacheReadTokens;
+        info.latestCacheReadTokens = turnCacheRead;
+        info.cacheReadTokens += turnCacheRead;
+      } else {
+        info.latestCacheReadTokens = 0;
+      }
+      if (turnContext > 0) {
+        info.contextTokens = turnContext;
       }
       if (typeof opts.outputTokens === 'number' && opts.outputTokens >= 0) {
         info.outputTokens += opts.outputTokens;
@@ -286,32 +308,44 @@ export class SubagentRegistry {
 
   getTokenMetrics(): TokenMetrics {
     let contextTokens = 0;
+    let latestCacheReadTokens = 0;
     let cacheReadTokens = 0;
     let outputTokens = 0;
     let totalTurns = 0;
 
     const main = this.mainConvId ? this.agents.get(this.mainConvId) : undefined;
-    if (main) {
-      contextTokens = main.inputTokens;
+    if (main && main.contextTokens > 0) {
+      contextTokens = main.contextTokens;
+      latestCacheReadTokens = main.latestCacheReadTokens;
     }
 
-    let latestInput = 0;
+    let latestContext = 0;
+    let latestCache = 0;
     let latestActivity = -1;
     for (const a of this.agents.values()) {
       cacheReadTokens += a.cacheReadTokens;
       outputTokens += a.outputTokens;
       totalTurns += a.turns;
-      if (a.lastActivityAt > latestActivity && a.inputTokens > 0) {
+      if (a.lastActivityAt > latestActivity && a.contextTokens > 0) {
         latestActivity = a.lastActivityAt;
-        latestInput = a.inputTokens;
+        latestContext = a.contextTokens;
+        latestCache = a.latestCacheReadTokens;
       }
     }
-    if (!main) {
-      contextTokens = latestInput;
+    if (contextTokens === 0 && latestContext > 0) {
+      contextTokens = latestContext;
+      latestCacheReadTokens = latestCache;
     }
+
+    const cacheHitPct =
+      contextTokens > 0
+        ? Math.min(100, Math.round((latestCacheReadTokens / contextTokens) * 100))
+        : 0;
 
     return {
       contextTokens,
+      latestCacheReadTokens,
+      cacheHitPct,
       cacheReadTokens,
       outputTokens,
       totalTurns,

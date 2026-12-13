@@ -33,6 +33,8 @@ const STANDBY_MAIN_AGENT: AgentInfo = {
   lastActivityAt: 0,
   startedAt: 0,
   inputTokens: 0,
+  contextTokens: 0,
+  latestCacheReadTokens: 0,
   cacheReadTokens: 0,
   outputTokens: 0,
   turns: 0,

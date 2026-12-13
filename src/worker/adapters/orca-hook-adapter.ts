@@ -17,6 +17,7 @@ const READ_TOOLS = new Set([
 
 const WRITE_TOOLS = new Set(['edit_file', 'edit', 'multi_edit']);
 const CREATE_TOOLS = new Set(['write_file', 'write', 'create_file']);
+const DELETE_TOOLS = new Set(['delete_file', 'remove_file', 'unlink']);
 
 export function unwrapArgString(val: unknown): string | undefined {
   if (typeof val !== 'string' || val.length === 0) return undefined;
@@ -67,6 +68,7 @@ export function mapToolCallToEvent(
   if (READ_TOOLS.has(lower)) action = 'reading';
   else if (WRITE_TOOLS.has(lower)) action = 'writing';
   else if (CREATE_TOOLS.has(lower)) action = 'creating';
+  else if (DELETE_TOOLS.has(lower)) action = 'deleting';
   if (!action) return null;
 
   return {

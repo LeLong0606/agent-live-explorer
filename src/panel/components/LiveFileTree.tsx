@@ -7,7 +7,7 @@ import type {
   TreeNode,
 } from '../../shared/types.ts';
 import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
-import { ChevronIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
+import { CheckIcon, ChevronIcon, CopyIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
 
 type Props = {
   tree: TreeNode[];
@@ -15,6 +15,7 @@ type Props = {
   gitChanges?: Record<string, GitFileChange>;
   selectedPath: string | null;
   workspaceRoot: string | null;
+  autoExpandActiveFolders?: boolean;
   onSelectFile: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
 };
@@ -31,19 +32,22 @@ const STATE_RANK: Record<FileActivityState, number> = {
   reading: 2,
   writing: 3,
   creating: 4,
+  deleting: 5,
 };
 
 const STATUS_LABELS: Record<Exclude<FileActivityState, 'idle'>, string> = {
-  reading: 'read',
-  writing: 'edit',
-  creating: 'new',
+  reading: 'Read',
+  writing: 'Edit',
+  creating: 'Create',
+  deleting: 'Del',
   recently_modified: 'M',
 };
 
 function getGuideClass(info?: { state: FileActivityState; isGuarded: boolean }): string {
   if (!info || info.state === 'idle') return '';
-  if (info.isGuarded) return 'ag-guide-guarded';
-  if (info.state === 'writing' || info.state === 'creating') return 'ag-guide-writing';
+  if (info.isGuarded || info.state === 'deleting') return 'ag-guide-guarded';
+  if (info.state === 'creating') return 'ag-guide-creating';
+  if (info.state === 'writing') return 'ag-guide-writing';
   if (info.state === 'reading') return 'ag-guide-reading';
   return 'ag-guide-saved';
 }
@@ -58,6 +62,7 @@ export function LiveFileTree({
   gitChanges = {},
   selectedPath,
   workspaceRoot,
+  autoExpandActiveFolders = true,
   onSelectFile,
   onInspectInAgents,
 }: Props) {
@@ -136,6 +141,7 @@ export function LiveFileTree({
   }, [statuses]);
 
   useEffect(() => {
+    if (!autoExpandActiveFolders) return;
     const activeDirs: string[] = [];
     for (const [relPath, entry] of Object.entries(statuses)) {
       if (entry.state === 'idle') continue;
@@ -156,9 +162,16 @@ export function LiveFileTree({
       }
       return changed ? next : prev;
     });
-  }, [statuses]);
+  }, [statuses, autoExpandActiveFolders]);
 
-  const changedPaths = useMemo(() => Object.keys(gitChanges).sort(), [gitChanges]);
+  const changedPaths = useMemo(
+    () =>
+      Object.values(gitChanges)
+        .filter((g) => g.status !== 'D')
+        .map((g) => g.relPath)
+        .sort(),
+    [gitChanges]
+  );
 
   const gitChangedDirs = useMemo(() => {
     const dirs = new Set<string>();
@@ -192,9 +205,13 @@ export function LiveFileTree({
     const out: FlatRow[] = [];
 
     const isChangedFile = (relPath: string): boolean => {
-      if (gitChanges[relPath]) return true;
+      const gitEntry = gitChanges[relPath];
+      if (gitEntry && gitEntry.status !== 'D') return true;
       const st = statuses[relPath];
-      return Boolean(st && st.state !== 'idle');
+      return Boolean(
+        st &&
+          (st.state === 'writing' || st.state === 'creating' || st.state === 'recently_modified')
+      );
     };
 
     const hasMatchingDescendant = (node: TreeNode): boolean => {
@@ -249,7 +266,8 @@ export function LiveFileTree({
       if (
         entry.state === 'reading' ||
         entry.state === 'writing' ||
-        entry.state === 'creating'
+        entry.state === 'creating' ||
+        entry.state === 'deleting'
       ) {
         if (entry.updatedAt >= latestAt) {
           latestAt = entry.updatedAt;
@@ -375,7 +393,7 @@ export function LiveFileTree({
             aria-label="Copy all changed file paths"
             title="Copy all changed paths (Shift+Click: Absolute)"
           >
-            {copiedAllChanged ? '✓' : '⧉'}
+            {copiedAllChanged ? <CheckIcon /> : <CopyIcon />}
           </button>
         )}
         <button
@@ -496,7 +514,7 @@ export function LiveFileTree({
                       !isExpanded &&
                       gitChangedDirs.has(node.relPath) && (
                         <span
-                          className="ag-dot recently_modified"
+                          className="ag-dot git-changed"
                           title="Contains Git changes"
                         />
                       )
@@ -511,7 +529,7 @@ export function LiveFileTree({
                       title="Copy Relative Path (Shift+Click: Absolute)"
                       aria-label={`Copy path for ${node.name}`}
                     >
-                      {copiedPath === node.relPath ? '✓' : '⧉'}
+                      {copiedPath === node.relPath ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                     </button>
                   </>
                 ) : (
@@ -546,7 +564,7 @@ export function LiveFileTree({
                             ✽
                           </span>
                         )}
-                        {isReading && <span aria-hidden="true">·</span>}
+                        {isReading && <span className="ag-read-pulse" aria-hidden="true" />}
                         <span>
                           {status?.isGuarded ? 'guarded' : STATUS_LABELS[activeState]}
                         </span>
@@ -576,7 +594,7 @@ export function LiveFileTree({
                       title="Copy Relative Path (Shift+Click: Absolute)"
                       aria-label={`Copy path for ${node.name}`}
                     >
-                      {copiedPath === node.relPath ? '✓' : '⧉'}
+                      {copiedPath === node.relPath ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                     </button>
                   </>
                 )}

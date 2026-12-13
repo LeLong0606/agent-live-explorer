@@ -87,4 +87,24 @@ describe('FileStateMachine', () => {
     vi.advanceTimersByTime(15000);
     expect(sm.getStatuses()['src/c.ts']).toBeUndefined();
   });
+
+  it('tracks deleting state on fs unlink without overriding lastModifiedFile and clears after decayMs', () => {
+    const sm = new FileStateMachine({ decayMs: 3000 });
+    sm.applyEvent({
+      kind: 'fs_change',
+      toolName: 'fs_watch',
+      filePath: 'F:/Mod_antigravity/src/old.ts',
+      relPath: 'src/old.ts',
+      action: 'deleting',
+      timestamp: Date.now(),
+      source: 'fs-watch',
+    });
+
+    expect(sm.getLastModifiedFile()).toBeNull();
+    expect(sm.getStatuses()['src/old.ts'].state).toBe('deleting');
+    expect(sm.getPinnedFiles()[0].relPath).toBe('src/old.ts');
+
+    vi.advanceTimersByTime(3000);
+    expect(sm.getStatuses()['src/old.ts']).toBeUndefined();
+  });
 });

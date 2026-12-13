@@ -77,12 +77,16 @@ describe('SubagentRegistry', () => {
     });
 
     const metrics = reg.getTokenMetrics();
-    expect(metrics.contextTokens).toBe(15500);
+    // contextTokens = latest inputTokens (15500) + latest cacheReadTokens (10000)
+    expect(metrics.contextTokens).toBe(25500);
+    expect(metrics.latestCacheReadTokens).toBe(10000);
+    expect(metrics.cacheHitPct).toBe(39);
     expect(metrics.cacheReadTokens).toBe(18000);
     expect(metrics.outputTokens).toBe(750);
     expect(metrics.totalTurns).toBe(2);
 
     const agent = reg.getAgents()[0];
+    expect(agent.contextTokens).toBe(25500);
     expect(agent.lastThinking).toBe('Inspecting file structure');
 
     reg.recordFileTouch(convId, 'src/a.ts', 'Modified', 'writing');

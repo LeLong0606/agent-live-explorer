@@ -76,7 +76,7 @@ export class CommandStore {
     return { ...entry };
   }
 
-  completeCommand(id: string, rawOutput: string): void {
+  completeCommand(id: string, rawOutput: string, explicitExitCode?: number): void {
     const entry = this.commands.get(id);
     if (!entry) return;
 
@@ -87,7 +87,12 @@ export class CommandStore {
     }
 
     const exitMatch = rawOutput.match(/Command exited with code\s+(-?\d+)/i);
-    const exitCode = exitMatch ? Number(exitMatch[1]) : 0;
+    const exitCode =
+      typeof explicitExitCode === 'number'
+        ? explicitExitCode
+        : exitMatch
+          ? Number(exitMatch[1])
+          : 0;
 
     entry.exitCode = exitCode;
     entry.status = exitCode === 0 ? 'done' : 'error';

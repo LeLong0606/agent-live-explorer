@@ -12,6 +12,8 @@ const MAIN_AGENT: AgentInfo = {
   lastActivityAt: Date.now(),
   startedAt: Date.now(),
   inputTokens: 0,
+  contextTokens: 0,
+  latestCacheReadTokens: 0,
   cacheReadTokens: 0,
   outputTokens: 0,
   turns: 0,

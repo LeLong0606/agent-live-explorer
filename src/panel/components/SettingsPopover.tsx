@@ -73,6 +73,17 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
         <div className="ag-settings-popover" role="dialog" aria-label="Antigravity Live Settings">
           <div className="ag-settings-section">
             <label className="ag-settings-row">
+              <span>Auto-Expand Active Folders</span>
+              <input
+                type="checkbox"
+                checked={settings.autoExpandActiveFolders}
+                onChange={(e) =>
+                  void onUpdateSettings({ autoExpandActiveFolders: e.target.checked })
+                }
+              />
+            </label>
+
+            <label className="ag-settings-row">
               <span>Desktop Notifications</span>
               <input
                 type="checkbox"
@@ -126,7 +137,7 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
           <div className="ag-settings-section">
             <div className="ag-settings-label">Context /compact Alert</div>
             <div className="ag-settings-pills">
-              {[120_000, 160_000, 180_000].map((tok) => (
+              {[120_000, 160_000, 250_000, 400_000].map((tok) => (
                 <button
                   key={tok}
                   type="button"

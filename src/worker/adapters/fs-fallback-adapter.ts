@@ -1,3 +1,4 @@
+import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import type { NormalizedToolEvent } from '../../shared/types.ts';
 import { toWorkspaceRelative } from '../path-utils.ts';
@@ -18,11 +19,13 @@ export type TreeChangeCallback = (kind: 'add' | 'unlink' | 'addDir' | 'unlinkDir
 
 export class FsFallbackAdapter {
   private watcher: FSWatcher | null = null;
+  private gitMetaWatcher: FSWatcher | null = null;
 
   constructor(
     private workspaceRoot: string | null,
     private readonly onEvent: (ev: NormalizedToolEvent) => void,
-    private readonly onTreeChange?: TreeChangeCallback
+    private readonly onTreeChange?: TreeChangeCallback,
+    private readonly onGitMetaChange?: () => void
   ) {}
 
   start(): void {
@@ -40,7 +43,10 @@ export class FsFallbackAdapter {
       },
     });
 
-    const emitChange = (filePath: string, action: 'creating' | 'recently_modified') => {
+    const emitChange = (
+      filePath: string,
+      action: 'creating' | 'deleting' | 'recently_modified'
+    ) => {
       const relPath = toWorkspaceRelative(filePath, root);
       if (!relPath) return;
       this.onEvent({
@@ -65,6 +71,7 @@ export class FsFallbackAdapter {
     this.watcher.on('unlink', (p) => {
       const rel = toWorkspaceRelative(p, root);
       if (rel) this.onTreeChange?.('unlink', rel);
+      emitChange(p, 'deleting');
     });
     this.watcher.on('addDir', (p) => {
       const rel = toWorkspaceRelative(p, root);
@@ -74,6 +81,26 @@ export class FsFallbackAdapter {
       const rel = toWorkspaceRelative(p, root);
       if (rel) this.onTreeChange?.('unlinkDir', rel);
     });
+
+    if (this.onGitMetaChange) {
+      const gitTargets = [
+        path.join(root, '.git', 'HEAD'),
+        path.join(root, '.git', 'index'),
+      ];
+      this.gitMetaWatcher = chokidar.watch(gitTargets, {
+        ignoreInitial: true,
+        persistent: true,
+        awaitWriteFinish: {
+          stabilityThreshold: 120,
+          pollInterval: 40,
+        },
+      });
+      this.gitMetaWatcher.on('change', () => this.onGitMetaChange?.());
+      this.gitMetaWatcher.on('add', () => this.onGitMetaChange?.());
+      this.gitMetaWatcher.on('error', () => {
+        // Non-git workspace — ignore silently
+      });
+    }
   }
 
   setWorkspaceRoot(nextRoot: string | null): void {
@@ -87,6 +114,10 @@ export class FsFallbackAdapter {
     if (this.watcher) {
       void this.watcher.close();
       this.watcher = null;
+    }
+    if (this.gitMetaWatcher) {
+      void this.gitMetaWatcher.close();
+      this.gitMetaWatcher = null;
     }
   }
 }

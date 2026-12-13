@@ -74,6 +74,8 @@ export class IpcBridge {
           commands: this.deps.getCommands(),
           tokenMetrics: this.deps.getTokenMetrics?.() ?? {
             contextTokens: 0,
+            latestCacheReadTokens: 0,
+            cacheHitPct: 0,
             cacheReadTokens: 0,
             outputTokens: 0,
             totalTurns: 0,
@@ -182,6 +184,8 @@ export class IpcBridge {
       commands: this.deps.getCommands(),
       tokenMetrics: this.deps.getTokenMetrics?.() ?? {
         contextTokens: 0,
+        latestCacheReadTokens: 0,
+        cacheHitPct: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
         totalTurns: 0,
@@ -211,6 +215,8 @@ export class IpcBridge {
       commands: this.deps.getCommands(),
       tokenMetrics: this.deps.getTokenMetrics?.() ?? {
         contextTokens: 0,
+        latestCacheReadTokens: 0,
+        cacheHitPct: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
         totalTurns: 0,

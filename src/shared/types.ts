@@ -3,12 +3,15 @@ export type FileActivityState =
   | 'reading'
   | 'writing'
   | 'creating'
+  | 'deleting'
   | 'recently_modified';
 
 export type SignalSource = 'orca-hook' | 'transcript' | 'fs-watch';
 
 export type TokenMetrics = {
   contextTokens: number;
+  latestCacheReadTokens: number;
+  cacheHitPct: number;
   cacheReadTokens: number;
   outputTokens: number;
   totalTurns: number;
@@ -36,6 +39,8 @@ export type AgentInfo = {
   lastActivityAt: number;
   startedAt: number;
   inputTokens: number;
+  contextTokens: number;
+  latestCacheReadTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
   turns: number;

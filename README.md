@@ -4,28 +4,31 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
 
 ## Tính năng chính
 
-1. **Tab `Files` — Review Cockpit & Fluid Motion (`v0.4.0`, phong cách Claude Code Minimalist):**
-   * **Zero-CLS Pinned Bar & Smart Smooth Auto-Scroll:** Thanh ghim file đang chạy khóa cố định chiều cao `32px` (1 hàng ngang không nhảy layout); tự động cuộn mượt (`smooth`, cooldown `350ms`) chỉ khi dòng nằm ngoài khung nhìn và tự nhường quyền cuộn `3s` khi bạn lăn chuột.
-   * **Micro-animation mượt mà:** Chevron xoay spring, chuyển trạng thái `240ms`, tab fade `140ms`, tôn trọng `prefers-reduced-motion`.
-   * **Review Cockpit (`Changed Only` + `+A -D` + `Copy Changed`):** Tự động đọc `git status --porcelain` + `git diff --numstat` (throttled `400ms`) để lọc nhanh `Changed (N)`, hiển thị `+added -removed` và trạng thái Git (`M` / `A` / `D` / `?`) ở mép phải, kèm nút `Copy Changed` (`Click`: Relative, `Shift+Click`: Absolute).
-   * **Đang ĐỌC (`read_file`, `grep_search`, `Select-String`):** Tên file shimmer mượt + ký hiệu `· read`.
-   * **Đang GHI / TẠO MỚI (`edit_file`, `write_file`):** Nền ấm mỏng **Claude Terracotta (`#d97757`)** + vạch trái `2px` + biểu tượng xoay `✽ edit` / `✽ new`.
-   * **Đường dẫn nhạy cảm (`Guarded Paths`):** Vạch trái đỏ + nhãn `guarded` khi đụng vào `.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`.
+1. **Tab `Files` — Review Cockpit, Claude Code CRUD & Active Files Dock (`v0.4.1`):**
+   * **Active Files Dock cố định ở đáy tab `Files` (Zero-CLS):** Liệt kê dọc các file đang hoạt động theo thời gian thực kèm badge **`C` / `R` / `U` / `D` / `M`**, đường dẫn cha rút gọn, tên Agent và hiệu ứng loading; hỗ trợ kéo giãn chiều cao mượt (`64px`–`50%`).
+   * **Hiệu ứng Claude Code Clean CRUD & Icon đơn sắc kiểu Orca:** Toàn bộ icon dùng nét mảnh đơn sắc (`1.4px`, `fill="none"`), đồng bộ hoàn chỉnh cho cả **Orca Light Theme** và **Dark Theme**:
+     * **`C` (Create):** Nền xanh lá dịu + vạch trái xanh lá + shimmer + `✽ Create`.
+     * **`R` (Read):** Nền xanh dương dịu + vạch trái xanh dương + thanh quét mảnh `1.5px` + `Read`.
+     * **`U` (Update/Edit):** Nền **Claude Terracotta** dịu + vạch trái Terracotta + shimmer + `✽ Edit`.
+     * **`D` (Delete):** Nền đỏ dịu + vạch trái đỏ + tên file gạch ngang + `Del`.
+   * **Smart Smooth Auto-Scroll & Micro-animation:** Chỉ cuộn mượt (`smooth`, cooldown `350ms`) khi dòng nằm ngoài khung nhìn, tự nhường quyền cuộn `3s` khi bạn lăn chuột; chevron xoay spring, tôn trọng `prefers-reduced-motion`.
+   * **Review Cockpit (`Changed Only` + `+A -D` + `Copy Changed`):** Tự động đọc `git status --porcelain` + `git diff --numstat` (và theo dõi `.git/HEAD`, `.git/index` để cập nhật ngay sau `git commit`) để lọc `Changed (N)`, hiển thị `+added -removed` + trạng thái Git (`M` / `A` / `?`), kèm nút `Copy Changed` (`Click`: Relative, `Shift+Click`: Absolute).
+   * **Đường dẫn nhạy cảm (`Guarded Paths`):** Vạch trái đỏ + nhãn `guarded` + thông báo/âm thanh khi đụng vào `.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`.
    * **Click mở file & Copy Path:** Click file để mở thẳng trong **Orca Editor**; hover hiện nút **Copy Path** (`Click`: Relative Path, `Shift+Click`: Absolute Path) và chuột phải để mở menu ngữ cảnh (`Copy Relative/Absolute Path`, `Open in Orca`, `View Diff in Agents`).
 2. **Tab `Agents` (Theo dõi `1..N` Subagent & Follow Code):**
    * Hiển thị **1 khung Follow Code riêng cho mỗi Agent** (`Main Agent`, `Subagent #1`, `Subagent #2`, ..., `Subagent #N`) kèm **tên Model**, đèn LED trạng thái (`Working` / `Idle`), tóm tắt `thinking`, và log lệnh PowerShell gần nhất.
    * **Lưới tự động co giãn:** `1` agent tự phóng full khung; `2` agents chia 2 cột; `3..N` agents xếp lưới `auto-fill` cuộn dọc mượt.
-   * **Auto-Follow xuôi xuống đáy:** Mỗi khung code tự gõ stream và cuộn thẳng xuống cuối file; hỗ trợ nút `Copy`, `Diff/Full`, `Open`, và `Revert` xác nhận 2 nhịp.
-   * **Lazy Shiki Syntax Highlighting (`v0.4.0`):** Nạp Shiki core và 15 bộ ngữ pháp theo yêu cầu (`dynamic import()`), giúp bundle khởi tạo ban đầu nhẹ và mở panel tức thì.
+   * **Auto-Follow xuôi xuống đáy & khóa file khi tạm dừng:** Mỗi khung code tự gõ stream và cuộn thẳng xuống cuối file; tắt `Follow` sẽ khóa cứng file đang xem; hỗ trợ `Copy`, `Diff/Full`, `Open`, và `Revert` xác nhận 2 nhịp.
+   * **Lazy Shiki Syntax Highlighting (`github-light-default` / `github-dark-default`):** Nạp Shiki core và 15 bộ ngữ pháp theo yêu cầu (`dynamic import()`), tự đồng bộ tức thì theo Light/Dark Theme của Orca qua `MutationObserver` + `orca.on('theme')`.
 3. **An toàn & Hiệu năng:**
-   * Lọc đường dẫn chuẩn hóa Windows (`isInsideWorkspace`) chống rò rỉ dữ liệu từ workspace khác.
+   * Lọc đường dẫn chuẩn hóa Windows (`isInsideWorkspace`) và cô lập telemetry theo từng workspace (`workspaceAffinity` + `hydrateForWorkspace`), chống trộn lẫn token/agent giữa các dự án.
    * Mặc định **che nội dung** các file `.env*` / secret ở tầng Worker cho tới khi bấm mở khóa.
-   * Tự động bỏ qua tính diff cho file nhị phân và file `> 500KB`.
+   * Tự động bỏ qua tính diff cho file nhị phân và file `> 500KB`, tối ưu đọc tail `transcript_full.jsonl` chỉ khi `tool_calls` bị cắt.
    * Tự giải phóng trạng thái sau tối đa `15s` nếu agent bị dừng đột ngột.
-4. **Tab `Timeline`, Quick Settings (`⚙`) & Context Alert (`v0.4.0`):**
-   * **Token & Context Ribbon + `/compact` Alert:** Thanh đo ngữ cảnh trực tiếp dưới topbar (`Ctx`, `Cache`, `Out`, `Turns`) tự đổi màu theo tỷ lệ ngữ cảnh (`< 60%` dịu → `60–80%` hổ phách → `>= ngưỡng cảnh báo` đỏ Terracotta + nhãn `/compact` và thông báo 1 lần).
-   * **Quick Settings Popover (`⚙`):** Chỉnh trực tiếp và lưu vào `orca.storage`: bật/tắt thông báo Windows, bật/tắt âm thanh Web Audio 2 nốt (kèm nút thử âm), ngưỡng tác vụ dài (`15s / 20s / 45s`), ngưỡng cảnh báo Context (`120k / 160k / 180k`), và danh sách `Guarded Paths`.
-   * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, token, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
+4. **Tab `Timeline`, Quick Settings (`⚙`) & Context Alert (`v0.4.1`):**
+   * **Token & Context Ribbon + `/compact` Alert:** Hiển thị chính xác **`Ctx = Input + Cache Read`** của lượt mới nhất, **`Cache Hit %`**, `Out` và `Turns`; thanh ngữ cảnh tự đổi màu (`normal` → `warn` tại `75%` ngưỡng → `high` + `/compact` tại `>= ngưỡng cảnh báo`).
+   * **Quick Settings Popover (`⚙`):** Chỉnh trực tiếp và lưu vào `orca.storage`: `Auto-Expand Active Folders`, thông báo Windows, âm thanh Web Audio 2 nốt (kèm nút thử âm), ngưỡng tác vụ dài (`15s / 20s / 45s`), ngưỡng cảnh báo Context (`120k / 160k / 250k / 400k`), và danh sách `Guarded Paths`.
+   * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, `Ctx`, `Out`, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
    * **Orca Status Bar Live & Smart Notifications:** Cập nhật trạng thái realtime ở thanh đáy Orca (`live-status`, `<= 64` ký tự) và bắn thông báo Windows + âm thanh nhẹ (nếu bật) khi agent chạm `Guarded Paths` (cooldown `10s`), vượt ngưỡng Context, hoặc hoàn thành tác vụ dài.
 
 ## Cài đặt & Chạy trên Windows

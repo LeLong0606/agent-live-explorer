@@ -37,6 +37,7 @@ export function AgentLiveCard({
   onClearOverride,
 }: Props) {
   const [autoFollow, setAutoFollow] = useState(true);
+  const [lockedPath, setLockedPath] = useState<string | null>(null);
   const [mode, setMode] = useState<'focused' | 'full'>('focused');
   const [diff, setDiff] = useState<DiffPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -44,22 +45,29 @@ export function AgentLiveCard({
   const [streamTriggerId, setStreamTriggerId] = useState(0);
   const lastFetchedStampRef = useRef<string | null>(null);
   const lastAnimatedStampRef = useRef<string | null>(null);
+  const requestSeqRef = useRef<number>(0);
 
-  const targetPath =
+  const livePath =
     overrideFile ?? agent.activeFile ?? (agent.isMain ? fallbackFile : null) ?? null;
+  const targetPath = autoFollow ? livePath : (lockedPath ?? livePath);
   const entry = targetPath ? statuses[targetPath] : undefined;
   const updatedAt = entry?.updatedAt ?? 0;
 
   const fetchDiff = useCallback(
     async (relPath: string, diffMode: 'focused' | 'full') => {
+      const seq = ++requestSeqRef.current;
       setLoading(true);
       try {
         const res = await loadDiff(relPath, diffMode);
-        setDiff(res);
+        if (seq === requestSeqRef.current) {
+          setDiff(res);
+        }
       } catch (err) {
         console.error('[antigravity-live-explorer] AgentLiveCard getFileDiff failed:', err);
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [loadDiff]
@@ -94,12 +102,15 @@ export function AgentLiveCard({
   }, [targetPath, updatedAt, mode, entry?.state, overrideFile, fetchDiff]);
 
   const handleToggleAutoFollow = () => {
-    setAutoFollow((prev) => {
-      const next = !prev;
-      if (next && onClearOverride) onClearOverride();
-      if (next && targetPath) void fetchDiff(targetPath, mode);
-      return next;
-    });
+    const next = !autoFollow;
+    setAutoFollow(next);
+    if (!next) {
+      setLockedPath(targetPath);
+    } else {
+      setLockedPath(null);
+      if (onClearOverride) onClearOverride();
+      if (livePath) void fetchDiff(livePath, mode);
+    }
   };
 
   const handleToggleMode = () => {
