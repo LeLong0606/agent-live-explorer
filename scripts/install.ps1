@@ -440,65 +440,87 @@ if ($existingPlugin) {
 }
 
 # Step 5: Install (or dev load) with transparent human consent on exit code 3
-$actionArgs = if ($ModeDev) { @('plugin', 'dev', 'load', $RepoRoot, '--json') } else { @('plugin', 'install', $RepoRoot, '--json') }
-$initialArgs = if (-not [string]::IsNullOrWhiteSpace($ExplicitApprove)) { $actionArgs + @('--approve', $ExplicitApprove) } else { $actionArgs }
-$modeLabel = if ($ModeDev) { 'Che do Dev (dev load)' } else { 'Che do Chuan (install)' }
-Write-Step "Buoc 4/5: Dang cai dat plugin [$modeLabel]..."
-
-$instRes = Invoke-OrcaRaw $orcaCli $initialArgs
-
-if ($instRes.ExitCode -eq 3) {
-  $errJson = Try-ParseJson $instRes.Output
-  $fingerprint = $null
-  if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.approvalFingerprint) {
-    $fingerprint = [string]$errJson.error.data.approvalFingerprint
-  } elseif ($instRes.Output -match '(ap1-[0-9a-f]+)') {
-    $fingerprint = $Matches[1]
+# Production install stages only minimal runtime files (orca-plugin.json + package.json + dist/)
+# so Orca's 2000-entry limit is never tripped by node_modules/ or .git/
+$stageDir = $null
+try {
+  $installTarget = $RepoRoot
+  if (-not $ModeDev) {
+    $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agent-live-explorer-stage-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'orca-plugin.json') -Destination $stageDir -Force
+    $pkgFile = Join-Path $RepoRoot 'package.json'
+    if (Test-Path -LiteralPath $pkgFile -PathType Leaf) {
+      Copy-Item -LiteralPath $pkgFile -Destination $stageDir -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'dist') -Destination $stageDir -Recurse -Force
+    $installTarget = $stageDir
   }
 
-  Write-Host ''
-  Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
-  Write-Host '  ORCA YEU CAU XAC NHAN CAP QUYEN CHO PLUGIN (TRUSTED-WORKER)' -ForegroundColor Yellow
-  Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
-  if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.grants) {
-    $grants = $errJson.error.data.grants
-    if ($grants.executionDescription) {
-      Write-Host "  * Thuc thi: $($grants.executionDescription)"
+  $actionArgs = if ($ModeDev) { @('plugin', 'dev', 'load', $installTarget, '--json') } else { @('plugin', 'install', $installTarget, '--json') }
+  $initialArgs = if (-not [string]::IsNullOrWhiteSpace($ExplicitApprove)) { $actionArgs + @('--approve', $ExplicitApprove) } else { $actionArgs }
+  $modeLabel = if ($ModeDev) { 'Che do Dev (dev load)' } else { 'Che do Chuan (install)' }
+  Write-Step "Buoc 4/5: Dang cai dat plugin [$modeLabel]..."
+
+  $instRes = Invoke-OrcaRaw $orcaCli $initialArgs
+
+  if ($instRes.ExitCode -eq 3) {
+    $errJson = Try-ParseJson $instRes.Output
+    $fingerprint = $null
+    if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.approvalFingerprint) {
+      $fingerprint = [string]$errJson.error.data.approvalFingerprint
+    } elseif ($instRes.Output -match '(ap1-[0-9a-f]+)') {
+      $fingerprint = $Matches[1]
     }
-    if ($grants.capabilities) {
-      foreach ($cap in $grants.capabilities) {
-        Write-Host "  * [$($cap.kind)] $($cap.description)"
+
+    Write-Host ''
+    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
+    Write-Host '  ORCA YEU CAU XAC NHAN CAP QUYEN CHO PLUGIN (TRUSTED-WORKER)' -ForegroundColor Yellow
+    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
+    if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.grants) {
+      $grants = $errJson.error.data.grants
+      if ($grants.executionDescription) {
+        Write-Host "  * Thuc thi: $($grants.executionDescription)"
       }
+      if ($grants.capabilities) {
+        foreach ($cap in $grants.capabilities) {
+          Write-Host "  * [$($cap.kind)] $($cap.description)"
+        }
+      }
+    } else {
+      Write-Host $instRes.Output
     }
-  } else {
+    if ($fingerprint) {
+      Write-Host "  * Fingerprint: $fingerprint" -ForegroundColor DarkYellow
+    }
+    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
+    Write-Host ''
+
+    if (-not $fingerprint) {
+      Write-Err 'Khong trich xuat duoc ma approval fingerprint tu Orca.'
+      exit 1
+    }
+
+    $confirm = Read-Host 'Ban co dong y cap cac quyen tren va cai dat plugin vao Orca? [Y/n]'
+    if ($confirm -match '^(?i)(n|no)$') {
+      Write-Warn 'Da huy cai dat theo yeu cau. Khong co thay doi nao duoc ghi.'
+      exit 0
+    }
+
+    Write-Step 'Dang xac nhan quyen & hoan tat cai dat...'
+    $approveArgs = $actionArgs + @('--approve', $fingerprint)
+    $instRes = Invoke-OrcaRaw $orcaCli $approveArgs
+  }
+
+  if ($instRes.ExitCode -ne 0) {
+    Write-Err "Cai dat plugin that bai (exit $($instRes.ExitCode)):"
     Write-Host $instRes.Output
+    exit $instRes.ExitCode
   }
-  if ($fingerprint) {
-    Write-Host "  * Fingerprint: $fingerprint" -ForegroundColor DarkYellow
+} finally {
+  if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
-  Write-Host ''
-
-  if (-not $fingerprint) {
-    Write-Err 'Khong trich xuat duoc ma approval fingerprint tu Orca.'
-    exit 1
-  }
-
-  $confirm = Read-Host 'Ban co dong y cap cac quyen tren va cai dat plugin vao Orca? [Y/n]'
-  if ($confirm -match '^(?i)(n|no)$') {
-    Write-Warn 'Da huy cai dat theo yeu cau. Khong co thay doi nao duoc ghi.'
-    exit 0
-  }
-
-  Write-Step 'Dang xac nhan quyen & hoan tat cai dat...'
-  $approveArgs = $actionArgs + @('--approve', $fingerprint)
-  $instRes = Invoke-OrcaRaw $orcaCli $approveArgs
-}
-
-if ($instRes.ExitCode -ne 0) {
-  Write-Err "Cai dat plugin that bai (exit $($instRes.ExitCode)):"
-  Write-Host $instRes.Output
-  exit $instRes.ExitCode
 }
 
 Write-Ok "Da cai dat thanh cong $PLUGIN_KEY vao Orca IDE!"

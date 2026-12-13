@@ -28,6 +28,8 @@ describe('One-Click Orca IDE Auto-Installer', () => {
     expect(text.startsWith('#!/usr/bin/env bash\n')).toBe(true);
     expect(text).toContain('local.agent-live-explorer');
     expect(text).toContain('local.antigravity-live-explorer');
+    expect(text).toContain('STAGE_DIR=');
+    expect(text).toContain('trap cleanup_stage EXIT');
     expect(text).toContain('--dev');
     expect(text).toContain('--uninstall');
     expect(text).toContain('--check-only');
@@ -75,6 +77,7 @@ describe('One-Click Orca IDE Auto-Installer', () => {
     const psContent = fs.readFileSync(PS1_PATH, 'utf8');
     expect(psContent).toContain('local.agent-live-explorer');
     expect(psContent).toContain('local.antigravity-live-explorer');
+    expect(psContent).toContain('agent-live-explorer-stage-');
 
     const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca installer test '));
     try {

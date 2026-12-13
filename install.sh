@@ -286,12 +286,27 @@ elif [[ "$MODE_DEV" -eq 0 && "$EXISTING_MODE" == "dev" ]]; then
   "$ORCA_BIN" plugin dev unload "$REPO_DIR" >/dev/null 2>&1 || true
 fi
 
+STAGE_DIR=""
+cleanup_stage() {
+  if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage EXIT
+
 if [[ "$MODE_DEV" -eq 1 ]]; then
   info "Buoc 4/5: Dang cai dat plugin [Che do Dev (dev load)]..."
   CMD_ARGS=("plugin" "dev" "load" "$REPO_DIR")
 else
+  # Stage minimal runtime files (orca-plugin.json + package.json + dist/) so node_modules/ never hits Orca's 2000-entry limit
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-live-explorer-stage.XXXXXX")"
+  cp "$REPO_DIR/orca-plugin.json" "$STAGE_DIR/"
+  if [[ -f "$REPO_DIR/package.json" ]]; then
+    cp "$REPO_DIR/package.json" "$STAGE_DIR/"
+  fi
+  cp -R "$REPO_DIR/dist" "$STAGE_DIR/dist"
   info "Buoc 4/5: Dang cai dat plugin [Che do Chuan (install)]..."
-  CMD_ARGS=("plugin" "install" "$REPO_DIR")
+  CMD_ARGS=("plugin" "install" "$STAGE_DIR")
 fi
 
 INITIAL_ARGS=("${CMD_ARGS[@]}")
