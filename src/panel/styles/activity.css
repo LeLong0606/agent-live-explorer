@@ -130,22 +130,51 @@ body,
   background: rgba(245, 158, 11, 0.7);
 }
 
-/* Pinned Active Bar */
+/* Pinned Active Bar (Zero-CLS fixed single line) */
 .ag-pinned-bar {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 6px 8px;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--ag-border);
   background: var(--ag-surface);
   flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.ag-pinned-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.ag-pinned-empty {
+  font-size: 11px;
+  color: var(--ag-muted);
+  opacity: 0.65;
+  white-space: nowrap;
+}
+
+@keyframes ag-chip-enter {
+  from {
+    opacity: 0;
+    transform: translateX(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
 }
 
 .ag-pinned-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 7px;
+  height: 22px;
+  padding: 0 7px;
   border-radius: 5px;
   border: 1px solid var(--ag-border);
   background: transparent;
@@ -153,6 +182,28 @@ body,
   font-size: 11px;
   cursor: pointer;
   max-width: 170px;
+  flex-shrink: 0;
+  animation: ag-chip-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.ag-pinned-chip:hover {
+  background: rgba(139, 148, 158, 0.12);
+}
+
+.ag-pinned-chip.tone-writing {
+  background: var(--ag-accent-soft);
+  border-color: rgba(217, 119, 87, 0.45);
+  color: var(--ag-text);
+}
+
+.ag-pinned-chip.tone-guarded {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.55);
+}
+
+.ag-pinned-chip.tone-reading {
+  border-color: rgba(139, 148, 158, 0.35);
 }
 
 .ag-pinned-chip span {
@@ -399,7 +450,7 @@ body,
   user-select: none;
   white-space: nowrap;
   border-radius: 5px;
-  transition: background 0.12s ease;
+  transition: background-color 220ms ease, box-shadow 220ms ease, color 180ms ease;
 }
 
 .ag-tree-row.is-dir {
@@ -473,7 +524,7 @@ body,
 
 .ag-chevron {
   color: var(--ag-muted);
-  transition: transform 0.15s ease;
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
   flex-shrink: 0;
 }
 
@@ -1862,4 +1913,229 @@ html.light .ag-tree-status.recently_modified {
   opacity: 0.85;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* v0.4.0 Fluid Motion, Review Cockpit, Context Alert & Settings Popover */
+@keyframes ag-tab-fade {
+  from {
+    opacity: 0.92;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ag-tab-panel {
+  animation: ag-tab-fade 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ag-agents-wrap,
+.ag-timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ag-git-stat-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--ag-font-mono);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.ag-git-add {
+  color: #4ade80;
+}
+
+.ag-git-del {
+  color: #f87171;
+}
+
+html.light .ag-git-add {
+  color: #15803d;
+}
+
+html.light .ag-git-del {
+  color: #b91c1c;
+}
+
+.ag-tree-status.git-M {
+  color: #eab308;
+  font-weight: 600;
+}
+
+.ag-tree-status.git-A,
+.ag-tree-status.git-\? {
+  color: #4ade80;
+  font-weight: 600;
+}
+
+.ag-tree-status.git-D {
+  color: #f87171;
+  font-weight: 600;
+}
+
+html.light .ag-tree-status.git-M {
+  color: #b45309;
+}
+
+html.light .ag-tree-status.git-A,
+html.light .ag-tree-status.git-\? {
+  color: #15803d;
+}
+
+.ag-icon-btn.copied {
+  color: #4ade80;
+}
+
+.ag-icon-btn.active {
+  background: rgba(139, 148, 158, 0.16);
+  color: var(--ag-text);
+}
+
+/* Context Window Alert Levels */
+.ag-ctx-fill.level-normal {
+  background: #3b82f6;
+}
+
+.ag-ctx-fill.level-warn {
+  background: #f59e0b;
+}
+
+.ag-ctx-fill.level-high {
+  background: var(--ag-accent);
+}
+
+.ag-metric-chip.ctx-high {
+  border-color: rgba(217, 119, 87, 0.6);
+  background: var(--ag-accent-soft);
+}
+
+.ag-compact-cue {
+  font-family: var(--ag-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ag-accent);
+  padding-left: 2px;
+}
+
+/* Quick Settings Popover */
+.ag-settings-menu {
+  position: relative;
+}
+
+.ag-settings-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  width: 260px;
+  padding: 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-surface);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: ag-tab-fade 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ag-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ag-settings-section + .ag-settings-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--ag-border);
+}
+
+.ag-settings-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ag-muted);
+}
+
+.ag-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ag-text);
+  cursor: pointer;
+}
+
+.ag-settings-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  flex: 1;
+  justify-content: space-between;
+}
+
+.ag-settings-pills {
+  display: flex;
+  gap: 4px;
+}
+
+.ag-guarded-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ag-guarded-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ag-border);
+  background: rgba(139, 148, 158, 0.1);
+  font-family: var(--ag-font-mono);
+  font-size: 10px;
+}
+
+.ag-guarded-chip button {
+  border: none;
+  background: transparent;
+  color: var(--ag-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.ag-guarded-chip button:hover {
+  color: #f87171;
+}
+
+.ag-guarded-add {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ag-tab-panel,
+  .ag-pinned-chip,
+  .ag-settings-popover {
+    animation: none !important;
+  }
 }

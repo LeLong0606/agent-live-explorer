@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker';
-import type { AgentInfo, TokenMetrics } from '../shared/types.ts';
+import type { AgentInfo, PluginSettings, TokenMetrics } from '../shared/types.ts';
 
 const STATUS_ITEM_ID = 'live-status';
 const MAX_STATUS_TEXT_LEN = 64;
@@ -89,14 +89,52 @@ export class SmartNotifier {
   private readonly lastGuardedAt = new Map<string, number>();
   private workingStartedAt: number | null = null;
   private lastStatusNotifyAt: number | null = null;
+  private enabled = true;
+  private minRunDurationMs: number;
+  private contextWarnTokens = 160_000;
+  private contextWarned = false;
 
   constructor(
     private readonly orca: OrcaWorkerApi,
     private readonly cooldownMs = 10_000,
-    private readonly minRunDurationMs = 20_000
-  ) {}
+    minRunDurationMs = 20_000
+  ) {
+    this.minRunDurationMs = minRunDurationMs;
+  }
+
+  updateSettings(settings: PluginSettings): void {
+    this.enabled = settings.notificationsEnabled;
+    this.minRunDurationMs = Math.max(1, settings.longRunThresholdSec) * 1000;
+    this.contextWarnTokens = Math.max(10_000, settings.contextWarnTokens);
+  }
+
+  resetWorkspace(): void {
+    this.contextWarned = false;
+    this.workingStartedAt = null;
+  }
+
+  async checkContextThreshold(contextTokens: number): Promise<boolean> {
+    if (contextTokens < this.contextWarnTokens * 0.7) {
+      this.contextWarned = false;
+      return false;
+    }
+    if (!this.enabled || this.contextWarned || contextTokens < this.contextWarnTokens) {
+      return false;
+    }
+    this.contextWarned = true;
+    try {
+      await this.orca.host.call('notifications.show', {
+        title: 'Context Window High',
+        body: `Reached ${formatCompactTokens(contextTokens)} tokens. Consider running /compact.`,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   async notifyGuardedPath(relPath: string, agentRole?: string, now = Date.now()): Promise<boolean> {
+    if (!this.enabled) return false;
     const prev = this.lastGuardedAt.get(relPath);
     if (prev !== undefined && now - prev < this.cooldownMs) return false;
     this.lastGuardedAt.set(relPath, now);
@@ -137,6 +175,7 @@ export class SmartNotifier {
       return false;
     }
 
+    if (!this.enabled) return false;
     if (this.lastStatusNotifyAt !== null && now - this.lastStatusNotifyAt < this.cooldownMs) {
       return false;
     }

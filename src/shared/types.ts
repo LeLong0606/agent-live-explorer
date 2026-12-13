@@ -133,14 +133,29 @@ export type DiffPayload = {
   error?: string;
 };
 
+export type GitFileChange = {
+  relPath: string;
+  status: 'M' | 'A' | 'D' | '?';
+  added: number;
+  removed: number;
+};
+
 export type PluginSettings = {
   guardedPaths: string[];
   autoExpandActiveFolders: boolean;
+  notificationsEnabled: boolean;
+  soundEnabled: boolean;
+  longRunThresholdSec: number;
+  contextWarnTokens: number;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   guardedPaths: ['.env*', 'migrations/**', 'package.json', '*.pem', '*.key'],
   autoExpandActiveFolders: true,
+  notificationsEnabled: true,
+  soundEnabled: false,
+  longRunThresholdSec: 20,
+  contextWarnTokens: 160_000,
 };
 
 export type WorkspaceSnapshot = {
@@ -149,6 +164,7 @@ export type WorkspaceSnapshot = {
   branch: string | null;
   tree: TreeNode[];
   statuses: Record<string, FileStatusEntry>;
+  gitChanges: Record<string, GitFileChange>;
   pinnedFiles: FileStatusEntry[];
   lastModifiedFile: string | null;
   agents: AgentInfo[];
@@ -160,6 +176,7 @@ export type WorkspaceSnapshot = {
 
 export type DeltaPanelEvent = {
   statuses: Record<string, FileStatusEntry>;
+  gitChanges?: Record<string, GitFileChange>;
   pinnedFiles: FileStatusEntry[];
   lastModifiedFile: string | null;
   agents: AgentInfo[];

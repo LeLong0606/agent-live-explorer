@@ -3,6 +3,7 @@ import type { AgentInfo, TokenMetrics } from '../../shared/types.ts';
 type Props = {
   metrics: TokenMetrics;
   agents: AgentInfo[];
+  contextWarnTokens?: number;
 };
 
 function formatCompact(n: number): string {
@@ -11,22 +12,38 @@ function formatCompact(n: number): string {
   return String(n);
 }
 
-export function TokenRibbon({ metrics, agents }: Props) {
+export function TokenRibbon({ metrics, agents, contextWarnTokens = 160_000 }: Props) {
   const working = agents.filter((a) => a.status === 'working');
   const leadAgent = working[0] ?? agents[0];
-  const ctxPct = Math.min(100, Math.round((metrics.contextTokens / 200_000) * 100));
+  const maxWindow = Math.max(200_000, contextWarnTokens);
+  const ctxPct = Math.min(100, Math.round((metrics.contextTokens / maxWindow) * 100));
+  const ctxLevel =
+    metrics.contextTokens >= contextWarnTokens
+      ? 'high'
+      : ctxPct >= 60
+        ? 'warn'
+        : 'normal';
 
   return (
     <div className="ag-token-ribbon" role="status" aria-label="Agent Telemetry">
       <div
-        className="ag-metric-chip"
-        title={`Latest Context Window: ${metrics.contextTokens.toLocaleString()} tokens`}
+        className={`ag-metric-chip ctx-${ctxLevel}`}
+        title={
+          ctxLevel === 'high'
+            ? `Context Window high (${metrics.contextTokens.toLocaleString()} tokens) — consider running /compact`
+            : `Latest Context Window: ${metrics.contextTokens.toLocaleString()} tokens`
+        }
       >
         <span className="ag-metric-label">Ctx</span>
         <span className="ag-metric-val">{formatCompact(metrics.contextTokens)}</span>
         <span className="ag-ctx-bar" aria-hidden="true">
-          <span className="ag-ctx-fill" style={{ width: `${ctxPct}%` }} />
+          <span className={`ag-ctx-fill level-${ctxLevel}`} style={{ width: `${ctxPct}%` }} />
         </span>
+        {ctxLevel === 'high' && (
+          <span className="ag-compact-cue" title="Context near limit — run /compact">
+            /compact
+          </span>
+        )}
       </div>
 
       <div

@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { FileActivityState, FileStatusEntry, TreeNode } from '../../shared/types.ts';
+import type {
+  FileActivityState,
+  FileStatusEntry,
+  GitFileChange,
+  TreeNode,
+} from '../../shared/types.ts';
 import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
 import { ChevronIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
 
 type Props = {
   tree: TreeNode[];
   statuses: Record<string, FileStatusEntry>;
+  gitChanges?: Record<string, GitFileChange>;
   selectedPath: string | null;
   workspaceRoot: string | null;
   onSelectFile: (relPath: string) => void;
@@ -49,6 +55,7 @@ function isMutedFileName(name: string): boolean {
 export function LiveFileTree({
   tree,
   statuses,
+  gitChanges = {},
   selectedPath,
   workspaceRoot,
   onSelectFile,
@@ -56,11 +63,16 @@ export function LiveFileTree({
 }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledRef = useRef<string | null>(null);
+  const lastScrollTimeRef = useRef<number>(0);
+  const userScrolledUntilRef = useRef<number>(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const [filterText, setFilterText] = useState('');
+  const [onlyChanged, setOnlyChanged] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState(0);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [copiedAllChanged, setCopiedAllChanged] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -70,6 +82,7 @@ export function LiveFileTree({
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (copyAllTimerRef.current) clearTimeout(copyAllTimerRef.current);
     };
   }, []);
 
@@ -145,14 +158,60 @@ export function LiveFileTree({
     });
   }, [statuses]);
 
+  const changedPaths = useMemo(() => Object.keys(gitChanges).sort(), [gitChanges]);
+
+  const gitChangedDirs = useMemo(() => {
+    const dirs = new Set<string>();
+    for (const relPath of changedPaths) {
+      const parts = relPath.split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        dirs.add(parts.slice(0, i).join('/'));
+      }
+    }
+    return dirs;
+  }, [changedPaths]);
+
+  const handleCopyAllChanged = async (absolute: boolean) => {
+    if (changedPaths.length === 0) return;
+    const text = changedPaths
+      .map((p) => (absolute ? formatAbsolutePath(workspaceRoot, p) : p))
+      .join('\n');
+    const ok = await copyToClipboard(text);
+    if (!ok) return;
+    setCopiedAllChanged(true);
+    if (copyAllTimerRef.current) clearTimeout(copyAllTimerRef.current);
+    copyAllTimerRef.current = setTimeout(() => {
+      setCopiedAllChanged(false);
+      copyAllTimerRef.current = null;
+    }, 1200);
+  };
+
   const query = filterText.trim().toLowerCase();
 
   const rows = useMemo(() => {
     const out: FlatRow[] = [];
 
+    const isChangedFile = (relPath: string): boolean => {
+      if (gitChanges[relPath]) return true;
+      const st = statuses[relPath];
+      return Boolean(st && st.state !== 'idle');
+    };
+
     const hasMatchingDescendant = (node: TreeNode): boolean => {
-      if (!query) return true;
-      if (node.name.toLowerCase().includes(query) || node.relPath.toLowerCase().includes(query)) {
+      if (node.kind === 'file') {
+        if (onlyChanged && !isChangedFile(node.relPath)) return false;
+        if (!query) return true;
+        return (
+          node.name.toLowerCase().includes(query) ||
+          node.relPath.toLowerCase().includes(query)
+        );
+      }
+      if (!onlyChanged && !query) return true;
+      if (
+        !onlyChanged &&
+        query &&
+        (node.name.toLowerCase().includes(query) || node.relPath.toLowerCase().includes(query))
+      ) {
         return true;
       }
       return node.children?.some(hasMatchingDescendant) ?? false;
@@ -160,8 +219,8 @@ export function LiveFileTree({
 
     const walk = (nodes: TreeNode[], ancestors: string[]) => {
       for (const node of nodes) {
-        if (query && !hasMatchingDescendant(node)) continue;
-        const isExpanded = query ? true : expandedDirs.has(node.relPath);
+        if ((query || onlyChanged) && !hasMatchingDescendant(node)) continue;
+        const isExpanded = query || onlyChanged ? true : expandedDirs.has(node.relPath);
         out.push({ node, isExpanded, ancestorPaths: ancestors });
         if (node.kind === 'dir' && isExpanded && node.children) {
           walk(node.children, [...ancestors, node.relPath]);
@@ -170,7 +229,7 @@ export function LiveFileTree({
     };
     walk(tree, []);
     return out;
-  }, [tree, expandedDirs, query]);
+  }, [tree, expandedDirs, query, onlyChanged, gitChanges, statuses]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -180,6 +239,10 @@ export function LiveFileTree({
   });
 
   useEffect(() => {
+    const now = Date.now();
+    if (now < userScrolledUntilRef.current) return;
+    if (now - lastScrollTimeRef.current < 350) return;
+
     let latestPath: string | null = null;
     let latestAt = 0;
     for (const [relPath, entry] of Object.entries(statuses)) {
@@ -199,11 +262,22 @@ export function LiveFileTree({
     if (stamp === lastAutoScrolledRef.current) return;
 
     const idx = rows.findIndex((r) => r.node.relPath === latestPath);
-    if (idx !== -1) {
-      lastAutoScrolledRef.current = stamp;
-      virtualizer.scrollToIndex(idx, { align: 'center' });
+    const el = parentRef.current;
+    if (idx === -1 || !el) return;
+
+    lastAutoScrolledRef.current = stamp;
+    const rowTop = idx * 26;
+    const rowBottom = rowTop + 26;
+    const viewTop = el.scrollTop + 28;
+    const viewBottom = el.scrollTop + el.clientHeight - 28;
+
+    // Only scroll smoothly when row is actually outside the visible viewport
+    if (rowTop < viewTop || rowBottom > viewBottom) {
+      lastScrollTimeRef.current = now;
+      const targetTop = Math.max(0, rowTop - Math.floor(el.clientHeight * 0.4));
+      el.scrollTo({ top: targetTop, behavior: 'smooth' });
     }
-  }, [statuses, rows, virtualizer]);
+  }, [statuses, rows]);
 
   const toggleDir = (relPath: string) => {
     setExpandedDirs((prev) => {
@@ -287,6 +361,25 @@ export function LiveFileTree({
         </div>
         <button
           type="button"
+          className={`ag-btn ${onlyChanged ? 'active' : ''}`}
+          onClick={() => setOnlyChanged((prev) => !prev)}
+          title="Filter to Git changed files only"
+        >
+          Changed{changedPaths.length > 0 ? ` (${changedPaths.length})` : ''}
+        </button>
+        {changedPaths.length > 0 && (
+          <button
+            type="button"
+            className={`ag-icon-btn ${copiedAllChanged ? 'copied' : ''}`}
+            onClick={(e) => void handleCopyAllChanged(e.shiftKey)}
+            aria-label="Copy all changed file paths"
+            title="Copy all changed paths (Shift+Click: Absolute)"
+          >
+            {copiedAllChanged ? '✓' : '⧉'}
+          </button>
+        )}
+        <button
+          type="button"
           className="ag-icon-btn"
           onClick={() => setExpandedDirs(new Set())}
           aria-label="Collapse all folders"
@@ -310,6 +403,12 @@ export function LiveFileTree({
         role="tree"
         aria-label="Workspace files"
         tabIndex={0}
+        onWheel={() => {
+          userScrolledUntilRef.current = Date.now() + 3000;
+        }}
+        onPointerDown={() => {
+          userScrolledUntilRef.current = Date.now() + 3000;
+        }}
         onKeyDown={handleTreeKeyDown}
       >
         <div
@@ -386,13 +485,21 @@ export function LiveFileTree({
                     {!isExpanded && node.children && node.children.length > 0 && (
                       <span className="ag-dir-count">{node.children.length}</span>
                     )}
-                    {ancestorInfo && (
+                    {ancestorInfo ? (
                       <span
                         className={`ag-dot ${
                           ancestorInfo.isGuarded ? 'guarded' : ancestorInfo.state
                         }`}
                         title={`Active child (${ancestorInfo.state})`}
                       />
+                    ) : (
+                      !isExpanded &&
+                      gitChangedDirs.has(node.relPath) && (
+                        <span
+                          className="ag-dot recently_modified"
+                          title="Contains Git changes"
+                        />
+                      )
                     )}
                     <button
                       type="button"
@@ -428,7 +535,7 @@ export function LiveFileTree({
                         }
                       />
                     )}
-                    {activeState !== 'idle' && (
+                    {activeState !== 'idle' ? (
                       <span
                         className={`ag-tree-status ${
                           status?.isGuarded ? 'guarded' : activeState
@@ -444,6 +551,20 @@ export function LiveFileTree({
                           {status?.isGuarded ? 'guarded' : STATUS_LABELS[activeState]}
                         </span>
                       </span>
+                    ) : (
+                      gitChanges[node.relPath] && (
+                        <span className="ag-git-stat-group">
+                          {gitChanges[node.relPath].added > 0 && (
+                            <span className="ag-git-add">+{gitChanges[node.relPath].added}</span>
+                          )}
+                          {gitChanges[node.relPath].removed > 0 && (
+                            <span className="ag-git-del">-{gitChanges[node.relPath].removed}</span>
+                          )}
+                          <span className={`ag-tree-status git-${gitChanges[node.relPath].status}`}>
+                            {gitChanges[node.relPath].status}
+                          </span>
+                        </span>
+                      )
                     )}
                     <button
                       type="button"

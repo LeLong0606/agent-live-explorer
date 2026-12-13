@@ -69,4 +69,19 @@ describe('StatusBarUpdater & SmartNotifier', () => {
 
     expect(callSpy).toHaveBeenCalledTimes(3);
   });
+
+  it('notifies once when context tokens cross contextWarnTokens and resets when lowered', async () => {
+    const callSpy = vi.fn().mockResolvedValue({ delivered: true });
+    const mockOrca = { host: { call: callSpy } } as unknown as OrcaWorkerApi;
+    const notifier = new SmartNotifier(mockOrca, 10_000, 20_000);
+
+    expect(await notifier.checkContextThreshold(100_000)).toBe(false);
+    expect(await notifier.checkContextThreshold(165_000)).toBe(true);
+    expect(await notifier.checkContextThreshold(175_000)).toBe(false);
+
+    // After /compact drops context below 70% of 160k, alert re-arms
+    expect(await notifier.checkContextThreshold(80_000)).toBe(false);
+    expect(await notifier.checkContextThreshold(162_000)).toBe(true);
+    expect(callSpy).toHaveBeenCalledTimes(2);
+  });
 });

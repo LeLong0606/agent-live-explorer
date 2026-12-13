@@ -1,20 +1,25 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  AgentInfo,
-  CommandWindowEntry,
-  DeltaPanelEvent,
-  FileStatusEntry,
-  TimelineEvent,
-  TokenMetrics,
-  TreeNode,
-  WorkspaceSnapshot,
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEFAULT_PLUGIN_SETTINGS,
+  type AgentInfo,
+  type CommandWindowEntry,
+  type DeltaPanelEvent,
+  type FileStatusEntry,
+  type GitFileChange,
+  type PluginSettings,
+  type TimelineEvent,
+  type TokenMetrics,
+  type TreeNode,
+  type WorkspaceSnapshot,
 } from '../shared/types.ts';
 import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
 import { PinnedActiveBar } from './components/PinnedActiveBar.tsx';
+import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
+import { playChime } from './utils/sound.ts';
 
 const EMPTY_METRICS: TokenMetrics = {
   contextTokens: 0,
@@ -31,11 +36,13 @@ export function App() {
   const [branch, setBranch] = useState<string | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [statuses, setStatuses] = useState<Record<string, FileStatusEntry>>({});
+  const [gitChanges, setGitChanges] = useState<Record<string, GitFileChange>>({});
   const [pinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [commands, setCommands] = useState<CommandWindowEntry[]>([]);
   const [tokenMetrics, setTokenMetrics] = useState<TokenMetrics>(EMPTY_METRICS);
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
@@ -43,20 +50,32 @@ export function App() {
     document.documentElement.classList.contains('light') ? 'light' : 'dark'
   );
 
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const workingSinceRef = useRef<number | null>(null);
+  const lastGuardedStampRef = useRef<string | null>(null);
+  const contextChimedRef = useRef<boolean>(false);
+
   const applySnapshot = useCallback((snap: WorkspaceSnapshot) => {
     setWorkspaceRoot(snap.workspaceRoot);
     setWorkspaceName(snap.workspaceName);
     setBranch(snap.branch);
     setTree(snap.tree);
     setStatuses(snap.statuses);
+    setGitChanges(snap.gitChanges ?? {});
     setPinnedFiles(snap.pinnedFiles);
     setAgents(snap.agents ?? []);
     setCommands(snap.commands ?? []);
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
+    if (snap.settings) {
+      setSettings({ ...DEFAULT_PLUGIN_SETTINGS, ...snap.settings });
+    }
     setLastModifiedFile(snap.lastModifiedFile);
     setSelectedPath(snap.lastModifiedFile);
     setInspectedFile(null);
+    workingSinceRef.current = null;
+    contextChimedRef.current = false;
   }, []);
 
   useEffect(() => {
@@ -64,6 +83,7 @@ export function App() {
 
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
       setStatuses(delta.statuses);
+      if (delta.gitChanges) setGitChanges(delta.gitChanges);
       setPinnedFiles(delta.pinnedFiles);
       if (delta.agents) setAgents(delta.agents);
       if (delta.commands) setCommands(delta.commands);
@@ -79,6 +99,42 @@ export function App() {
       }
       if (delta.lastModifiedFile) {
         setSelectedPath(delta.lastModifiedFile);
+      }
+
+      const curSettings = settingsRef.current;
+      if (curSettings.soundEnabled) {
+        // Sound cue on guarded file write
+        for (const [relPath, entry] of Object.entries(delta.statuses)) {
+          if (entry.isGuarded && (entry.state === 'writing' || entry.state === 'creating')) {
+            const stamp = `${relPath}:${entry.updatedAt}`;
+            if (stamp !== lastGuardedStampRef.current) {
+              lastGuardedStampRef.current = stamp;
+              playChime('warn');
+            }
+          }
+        }
+
+        // Sound cue on context threshold cross
+        const ctxTok = delta.tokenMetrics?.contextTokens ?? 0;
+        if (ctxTok < curSettings.contextWarnTokens * 0.7) {
+          contextChimedRef.current = false;
+        } else if (!contextChimedRef.current && ctxTok >= curSettings.contextWarnTokens) {
+          contextChimedRef.current = true;
+          playChime('warn');
+        }
+
+        // Sound cue when long-running agent transitions from working to idle
+        const anyWorking = (delta.agents ?? []).some((a) => a.status === 'working');
+        const now = Date.now();
+        if (anyWorking) {
+          if (workingSinceRef.current === null) workingSinceRef.current = now;
+        } else if (workingSinceRef.current !== null) {
+          const elapsedSec = (now - workingSinceRef.current) / 1000;
+          workingSinceRef.current = null;
+          if (elapsedSec >= curSettings.longRunThresholdSec) {
+            playChime('done');
+          }
+        }
       }
     });
 
@@ -109,6 +165,16 @@ export function App() {
     setSelectedPath(relPath);
     setInspectedFile(relPath);
     setActiveTab('agents');
+  };
+
+  const handleUpdateSettings = async (partial: Partial<PluginSettings>) => {
+    setSettings((prev) => ({ ...prev, ...partial }));
+    try {
+      const updated = await transport.updateSettings(partial);
+      setSettings({ ...DEFAULT_PLUGIN_SETTINGS, ...updated });
+    } catch {
+      // Keep optimistic update
+    }
   };
 
   const activeCount = Object.values(statuses).filter((s) => s.state !== 'idle').length;
@@ -158,6 +224,8 @@ export function App() {
             </button>
           </div>
 
+          <SettingsPopover settings={settings} onUpdateSettings={handleUpdateSettings} />
+
           <span
             className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'ag-state-reading' : ''}`}
             title="Active files in current workspace"
@@ -167,10 +235,14 @@ export function App() {
         </div>
       </div>
 
-      <TokenRibbon metrics={tokenMetrics} agents={agents} />
+      <TokenRibbon
+        metrics={tokenMetrics}
+        agents={agents}
+        contextWarnTokens={settings.contextWarnTokens}
+      />
 
       {activeTab === 'files' ? (
-        <div className="ag-files-tab">
+        <div className="ag-files-tab ag-tab-panel">
           <PinnedActiveBar
             pinnedFiles={pinnedFiles}
             selectedPath={selectedPath}
@@ -180,6 +252,7 @@ export function App() {
             key={workspaceRoot ?? 'none'}
             tree={tree}
             statuses={statuses}
+            gitChanges={gitChanges}
             selectedPath={selectedPath}
             workspaceRoot={workspaceRoot}
             onSelectFile={handleOpenFile}
@@ -187,24 +260,28 @@ export function App() {
           />
         </div>
       ) : activeTab === 'agents' ? (
-        <AgentsMonitor
-          key={workspaceRoot ?? 'none'}
-          agents={agents}
-          commands={commands}
-          statuses={statuses}
-          lastModifiedFile={lastModifiedFile}
-          inspectedFile={inspectedFile}
-          workspaceRoot={workspaceRoot}
-          colorScheme={colorScheme}
-          loadDiff={(p, m) => transport.getFileDiff(p, m)}
-          onRevealMasked={(p) => transport.revealMaskedFile(p)}
-          onOpenInEditor={(p) => transport.openInEditor(p)}
-          onRevertFile={(p) => transport.revertFile(p)}
-          onClearInspectedFile={() => setInspectedFile(null)}
-          onClearCommands={() => transport.clearCompletedCommands()}
-        />
+        <div className="ag-agents-wrap ag-tab-panel">
+          <AgentsMonitor
+            key={workspaceRoot ?? 'none'}
+            agents={agents}
+            commands={commands}
+            statuses={statuses}
+            lastModifiedFile={lastModifiedFile}
+            inspectedFile={inspectedFile}
+            workspaceRoot={workspaceRoot}
+            colorScheme={colorScheme}
+            loadDiff={(p, m) => transport.getFileDiff(p, m)}
+            onRevealMasked={(p) => transport.revealMaskedFile(p)}
+            onOpenInEditor={(p) => transport.openInEditor(p)}
+            onRevertFile={(p) => transport.revertFile(p)}
+            onClearInspectedFile={() => setInspectedFile(null)}
+            onClearCommands={() => transport.clearCompletedCommands()}
+          />
+        </div>
       ) : (
-        <AgentTimeline agents={agents} timeline={timeline} />
+        <div className="ag-timeline-wrap ag-tab-panel">
+          <AgentTimeline agents={agents} timeline={timeline} />
+        </div>
       )}
     </div>
   );

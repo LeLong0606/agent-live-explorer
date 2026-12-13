@@ -1,0 +1,181 @@
+import { useEffect, useRef, useState } from 'react';
+import type { PluginSettings } from '../../shared/types.ts';
+import { playChime } from '../utils/sound.ts';
+
+type Props = {
+  settings: PluginSettings;
+  onUpdateSettings: (partial: Partial<PluginSettings>) => Promise<void>;
+};
+
+export function SettingsPopover({ settings, onUpdateSettings }: Props) {
+  const [open, setOpen] = useState(false);
+  const [newPattern, setNewPattern] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const handleAddGuarded = () => {
+    const trimmed = newPattern.trim();
+    if (!trimmed) return;
+    if (settings.guardedPaths.includes(trimmed)) {
+      setNewPattern('');
+      return;
+    }
+    void onUpdateSettings({ guardedPaths: [...settings.guardedPaths, trimmed] });
+    setNewPattern('');
+  };
+
+  const handleRemoveGuarded = (pattern: string) => {
+    void onUpdateSettings({
+      guardedPaths: settings.guardedPaths.filter((p) => p !== pattern),
+    });
+  };
+
+  return (
+    <div className="ag-settings-menu" ref={rootRef}>
+      <button
+        type="button"
+        className={`ag-icon-btn ${open ? 'active' : ''}`}
+        aria-label="Plugin settings"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title="Settings (Guarded Paths, Alerts & Sound)"
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.3" />
+          <path
+            d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinecap="round"
+          />
+        </svg>
+      </button>
+
+      {open && (
+        <div className="ag-settings-popover" role="dialog" aria-label="Antigravity Live Settings">
+          <div className="ag-settings-section">
+            <label className="ag-settings-row">
+              <span>Desktop Notifications</span>
+              <input
+                type="checkbox"
+                checked={settings.notificationsEnabled}
+                onChange={(e) =>
+                  void onUpdateSettings({ notificationsEnabled: e.target.checked })
+                }
+              />
+            </label>
+
+            <div className="ag-settings-row">
+              <label className="ag-settings-check">
+                <span>Sound Cues</span>
+                <input
+                  type="checkbox"
+                  checked={settings.soundEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    void onUpdateSettings({ soundEnabled: checked });
+                    if (checked) playChime('done');
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="ag-btn"
+                onClick={() => playChime('done')}
+                title="Preview chime sound"
+              >
+                Test
+              </button>
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Long-Run Alert</div>
+            <div className="ag-settings-pills">
+              {[15, 20, 45].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={`ag-btn ${settings.longRunThresholdSec === sec ? 'active' : ''}`}
+                  onClick={() => void onUpdateSettings({ longRunThresholdSec: sec })}
+                >
+                  {sec}s
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Context /compact Alert</div>
+            <div className="ag-settings-pills">
+              {[120_000, 160_000, 180_000].map((tok) => (
+                <button
+                  key={tok}
+                  type="button"
+                  className={`ag-btn ${settings.contextWarnTokens === tok ? 'active' : ''}`}
+                  onClick={() => void onUpdateSettings({ contextWarnTokens: tok })}
+                >
+                  {Math.round(tok / 1000)}k
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Guarded Paths</div>
+            <div className="ag-guarded-chips">
+              {settings.guardedPaths.map((pat) => (
+                <span key={pat} className="ag-guarded-chip">
+                  <span>{pat}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${pat}`}
+                    onClick={() => handleRemoveGuarded(pat)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="ag-guarded-add">
+              <input
+                type="text"
+                className="ag-tree-filter"
+                placeholder="e.g. prisma/**, deploy/*"
+                value={newPattern}
+                onChange={(e) => setNewPattern(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddGuarded();
+                  }
+                }}
+              />
+              <button type="button" className="ag-btn" onClick={handleAddGuarded}>
+                Add
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

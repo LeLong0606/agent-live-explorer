@@ -4,6 +4,7 @@ import type {
   CommandWindowEntry,
   DeltaPanelEvent,
   DiffPayload,
+  GitFileChange,
   PluginSettings,
   TimelineEvent,
   TokenMetrics,
@@ -27,6 +28,7 @@ export type IpcBridgeDeps = {
   saveSettings: (next: Partial<PluginSettings>) => Promise<PluginSettings>;
   getAgents: () => AgentInfo[];
   getCommands: () => CommandWindowEntry[];
+  getGitChanges?: () => Record<string, GitFileChange>;
   getTokenMetrics?: () => TokenMetrics;
   getTimeline?: () => TimelineEvent[];
   clearCompletedCommands: () => void;
@@ -65,6 +67,7 @@ export class IpcBridge {
           branch: info.branch,
           tree: info.tree,
           statuses: stateMachine.getStatuses(),
+          gitChanges: this.deps.getGitChanges?.() ?? {},
           pinnedFiles: stateMachine.getPinnedFiles(),
           lastModifiedFile: stateMachine.getLastModifiedFile(),
           agents: this.deps.getAgents(),
@@ -172,6 +175,7 @@ export class IpcBridge {
     const { orca, stateMachine } = this.deps;
     const payload: DeltaPanelEvent = {
       statuses: stateMachine.getStatuses(),
+      gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
@@ -200,6 +204,7 @@ export class IpcBridge {
       branch: info.branch,
       tree: [],
       statuses: stateMachine.getStatuses(),
+      gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
       agents: this.deps.getAgents(),
