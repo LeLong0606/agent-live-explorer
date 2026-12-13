@@ -119,12 +119,14 @@ export function extractWorkspacePathsFromCommand(
     const cleaned = raw
       .replace(/^["']+|["']+$/g, '')
       .replace(/[;,)\]:]+$/g, '')
-      .replace(/\\{2,}/g, '\\');
-    if (!cleaned || (!cleaned.includes('/') && !cleaned.includes('\\') && !/\.[a-z0-9]{1,5}$/i.test(cleaned))) {
+      .replace(/\\+/g, '/');
+    if (!cleaned || (!cleaned.includes('/') && !/\.[a-z0-9]{1,5}$/i.test(cleaned))) {
       continue;
     }
 
-    const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(workspaceRoot, cleaned);
+    const isWinAbs = /^[A-Za-z]:\//.test(cleaned);
+    const abs =
+      isWinAbs || path.isAbsolute(cleaned) ? cleaned : path.resolve(workspaceRoot, cleaned);
     const rel = toWorkspaceRelative(abs, workspaceRoot);
     if (!rel) continue;
 

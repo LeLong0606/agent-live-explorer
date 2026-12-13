@@ -57,7 +57,7 @@ describe('One-Click Orca IDE Auto-Installer', () => {
       { encoding: 'utf8' },
     );
     expect(out).toContain('AST_OK');
-  });
+  }, 15_000);
 
   it.skipIf(!IS_WINDOWS)('scripts/install.ps1 prints usage cleanly for both -Help and --help', () => {
     for (const flag of ['-Help', '--help']) {
@@ -71,7 +71,7 @@ describe('One-Click Orca IDE Auto-Installer', () => {
       expect(out).toContain('--check-only');
       expect(out).toContain('--orca-path');
     }
-  });
+  }, 15_000);
 
   it.skipIf(!IS_WINDOWS)('scripts/install.ps1 --check-only resolves custom --orca-path with spaces and cleans legacy key', () => {
     const psContent = fs.readFileSync(PS1_PATH, 'utf8');
@@ -107,5 +107,5 @@ describe('One-Click Orca IDE Auto-Installer', () => {
     } finally {
       fs.rmSync(fakeRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

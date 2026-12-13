@@ -192,8 +192,9 @@ function isInsideWorkspace(targetPath, workspaceRoot) {
   if (!targetPath || !workspaceRoot) return false;
   const normTarget = normalizeWindowsPath(targetPath);
   const normRoot = normalizeWindowsPath(workspaceRoot);
-  const cmpTarget = process.platform === "win32" ? normTarget.toLowerCase() : normTarget;
-  const cmpRoot = process.platform === "win32" ? normRoot.toLowerCase() : normRoot;
+  const isWinPath = /^[A-Za-z]:\//.test(normRoot);
+  const cmpTarget = process.platform === "win32" || isWinPath ? normTarget.toLowerCase() : normTarget;
+  const cmpRoot = process.platform === "win32" || isWinPath ? normRoot.toLowerCase() : normRoot;
   if (cmpTarget === cmpRoot) return false;
   const prefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
   return cmpTarget.startsWith(prefix);
@@ -410,11 +411,12 @@ function extractWorkspacePathsFromCommand(commandLine, workspaceRoot, maxPaths =
     const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (!raw || raw.includes("*") || raw.includes("?")) continue;
     if (/^https?:\/\//i.test(raw)) continue;
-    const cleaned = raw.replace(/^["']+|["']+$/g, "").replace(/[;,)\]:]+$/g, "").replace(/\\{2,}/g, "\\");
-    if (!cleaned || !cleaned.includes("/") && !cleaned.includes("\\") && !/\.[a-z0-9]{1,5}$/i.test(cleaned)) {
+    const cleaned = raw.replace(/^["']+|["']+$/g, "").replace(/[;,)\]:]+$/g, "").replace(/\\+/g, "/");
+    if (!cleaned || !cleaned.includes("/") && !/\.[a-z0-9]{1,5}$/i.test(cleaned)) {
       continue;
     }
-    const abs = path2.isAbsolute(cleaned) ? cleaned : path2.resolve(workspaceRoot, cleaned);
+    const isWinAbs = /^[A-Za-z]:\//.test(cleaned);
+    const abs = isWinAbs || path2.isAbsolute(cleaned) ? cleaned : path2.resolve(workspaceRoot, cleaned);
     const rel = toWorkspaceRelative(abs, workspaceRoot);
     if (!rel) continue;
     try {
@@ -1276,7 +1278,8 @@ var CodexTailer = class {
       const actions = parseApplyPatchActions(patchText);
       const baseCwd = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
       for (const item of actions) {
-        const absPath = path4.isAbsolute(item.filePath) ? item.filePath : path4.resolve(baseCwd, item.filePath);
+        const isWinBase = /^[A-Za-z]:[\\/]/.test(baseCwd);
+        const absPath = isWinBase ? path4.win32.isAbsolute(item.filePath) ? item.filePath : path4.win32.resolve(baseCwd, item.filePath) : path4.isAbsolute(item.filePath) ? item.filePath : path4.resolve(baseCwd, item.filePath);
         const relPath = toWorkspaceRelative(absPath, root);
         if (!relPath) continue;
         cursor.workspaceAffinity = "match";

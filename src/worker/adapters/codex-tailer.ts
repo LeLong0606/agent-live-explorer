@@ -537,9 +537,15 @@ export class CodexTailer {
       const baseCwd = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
 
       for (const item of actions) {
-        const absPath = path.isAbsolute(item.filePath)
-          ? item.filePath
-          : path.resolve(baseCwd, item.filePath);
+        const isWinBase = /^[A-Za-z]:[\\/]/.test(baseCwd);
+        const absPath =
+          isWinBase
+            ? path.win32.isAbsolute(item.filePath)
+              ? item.filePath
+              : path.win32.resolve(baseCwd, item.filePath)
+            : path.isAbsolute(item.filePath)
+              ? item.filePath
+              : path.resolve(baseCwd, item.filePath);
         const relPath = toWorkspaceRelative(absPath, root);
         if (!relPath) continue;
 

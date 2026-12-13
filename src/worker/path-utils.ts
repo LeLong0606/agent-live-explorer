@@ -22,8 +22,9 @@ export function isInsideWorkspace(targetPath: string, workspaceRoot: string): bo
   const normTarget = normalizeWindowsPath(targetPath);
   const normRoot = normalizeWindowsPath(workspaceRoot);
 
-  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
-  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const isWinPath = /^[A-Za-z]:\//.test(normRoot);
+  const cmpTarget = process.platform === 'win32' || isWinPath ? normTarget.toLowerCase() : normTarget;
+  const cmpRoot = process.platform === 'win32' || isWinPath ? normRoot.toLowerCase() : normRoot;
 
   if (cmpTarget === cmpRoot) return false;
   const prefix = cmpRoot.endsWith('/') ? cmpRoot : `${cmpRoot}/`;
