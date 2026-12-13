@@ -31,7 +31,33 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
    * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, `Ctx`, `Out`, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
    * **Orca Status Bar Live & Smart Notifications:** Cập nhật trạng thái realtime ở thanh đáy Orca (`live-status`, `<= 64` ký tự) và bắn thông báo Windows + âm thanh nhẹ (nếu bật) khi agent chạm `Guarded Paths` (cooldown `10s`), vượt ngưỡng Context, hoặc hoàn thành tác vụ dài.
 
-## Cài đặt & Chạy trên Windows
+## Cài đặt tự động 1-Click (Khuyên dùng — không cần Node.js)
+
+Tải mã nguồn về (Download ZIP trên GitHub hoặc `git clone`), giải nén rồi chạy đúng **1 file** theo hệ điều hành của bạn. Trình cài đặt sẽ **tự quét tìm Orca IDE** (`PATH`, thư mục cài chuẩn, Registry), tự bật Orca nếu chưa mở, dùng sẵn bản build `dist/` (không cần cài Node.js/npm), hiển thị rõ danh sách quyền `trusted-worker` để bạn xác nhận `[Y/n]`, cài thẳng vào Orca và mở sẵn panel **Antigravity Live**:
+
+* **Windows:** Click đúp vào **[`install.bat`](./install.bat)** (hoặc chạy `install.bat` trong PowerShell/CMD).
+* **macOS / Linux:** Mở Terminal trong thư mục vừa tải và chạy:
+  ```bash
+  chmod +x install.sh && ./install.sh
+  ```
+
+### Các tùy chọn dòng lệnh của trình cài đặt
+
+| Cờ (Windows / macOS / Linux) | Tác dụng |
+|---|---|
+| *(mặc định, không cờ)* | Cài đặt chuẩn vào Orca (`orca plugin install`) — **xóa thư mục tải về plugin vẫn chạy bình thường**. |
+| `--dev` | Nạp chế độ phát triển (`orca plugin dev load`) — liên kết trực tiếp thư mục source để tự reload khi sửa code. |
+| `--uninstall` | Gỡ sạch plugin khỏi Orca (tự nhận diện bản chuẩn hay `--dev`). |
+| `--check-only` | Chỉ quét tìm Orca IDE và kiểm tra môi trường (`dist/`, Orca Runtime), không ghi thay đổi. |
+| `--orca-path <path>` | Chỉ định thủ công đường dẫn cài đặt Orca nếu bạn cài vào ổ đĩa tùy chỉnh (vd. `D:\Apps\Orca`). |
+| `--help` | Hiển thị hướng dẫn các cờ hỗ trợ. |
+
+> **Mẹo cài nhanh 1 dòng (nếu đã có `orca` trong `PATH` và quyền truy cập repo):**
+> ```powershell
+> orca plugin install LeLong0606/antigravity-live-explorer
+> ```
+
+## Cài đặt thủ công cho lập trình viên (Dev)
 
 ```powershell
 # 1. Cài dependencies và build
