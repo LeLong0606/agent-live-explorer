@@ -1,4 +1,4 @@
-# Antigravity Live Explorer - Automated Windows Installer for Orca IDE
+# Agent Live Explorer - Automated Windows Installer for Orca IDE
 # Compatible with Windows PowerShell 5.1+ (no PowerShell 7 or Node.js required when dist/ exists)
 
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,8 @@ try {
   # Ignore if stdout is redirected
 }
 
-$PLUGIN_KEY = 'local.antigravity-live-explorer'
+$PLUGIN_KEY = 'local.agent-live-explorer'
+$LEGACY_PLUGIN_KEY = 'local.antigravity-live-explorer'
 $PANEL_ID = 'live-explorer'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
@@ -60,7 +61,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 
 function Show-Usage {
   Write-Host ''
-  Write-Host 'Antigravity Live Explorer - Orca IDE Auto-Installer (Windows)' -ForegroundColor Cyan
+  Write-Host 'Agent Live Explorer - Orca IDE Auto-Installer (Windows)' -ForegroundColor Cyan
   Write-Host '==============================================================' -ForegroundColor DarkGray
   Write-Host ''
   Write-Host 'Cach dung:'
@@ -328,7 +329,7 @@ function Ensure-DistReady([string]$Root) {
 
 Write-Host ''
 Write-Host '==============================================================' -ForegroundColor DarkCyan
-Write-Host '  Antigravity Live Explorer - Orca IDE Auto-Installer' -ForegroundColor Cyan
+Write-Host '  Agent Live Explorer - Orca IDE Auto-Installer' -ForegroundColor Cyan
 Write-Host '==============================================================' -ForegroundColor DarkCyan
 Write-Host "Thu muc plugin: $RepoRoot" -ForegroundColor DarkGray
 Write-Host ''
@@ -414,6 +415,18 @@ if ($sysRes.ExitCode -ne 0) {
   Write-Warn "Khong bat duoc plugin system tu dong (exit $($sysRes.ExitCode)), tiep tuc thu cai..."
 }
 
+# Auto-clean legacy plugin (local.antigravity-live-explorer) to avoid duplicate panels in Orca
+$legacyPlugin = $installedPlugins | Where-Object { $_.pluginKey -eq $LEGACY_PLUGIN_KEY } | Select-Object -First 1
+if ($legacyPlugin) {
+  Write-Warn "Phat hien phien ban cu ($LEGACY_PLUGIN_KEY) -> dang tu dong go bo de tranh trung lap..."
+  if ($legacyPlugin.isDev) {
+    $legacyTarget = if ($legacyPlugin.source -and $legacyPlugin.source.path) { [string]$legacyPlugin.source.path } else { $RepoRoot }
+    $null = Invoke-OrcaRaw $orcaCli @('plugin', 'dev', 'unload', $legacyTarget)
+  } else {
+    $null = Invoke-OrcaRaw $orcaCli @('plugin', 'uninstall', $LEGACY_PLUGIN_KEY)
+  }
+}
+
 # Resolve mode conflict if already installed in opposite mode (dev vs production)
 if ($existingPlugin) {
   if ($ModeDev -and -not $existingPlugin.isDev) {
@@ -491,12 +504,12 @@ if ($instRes.ExitCode -ne 0) {
 Write-Ok "Da cai dat thanh cong $PLUGIN_KEY vao Orca IDE!"
 
 # Step 6: Open plugin panel in Orca right sidebar
-Write-Step 'Buoc 5/5: Dang mo panel Antigravity Live trong Orca...'
+Write-Step 'Buoc 5/5: Dang mo panel Agent Live trong Orca...'
 $openRes = Invoke-OrcaRaw $orcaCli @('plugin', 'open', $PLUGIN_KEY, '--panel', $PANEL_ID)
 if ($openRes.ExitCode -eq 0) {
-  Write-Ok 'Panel "Antigravity Live" da duoc mo san o thanh ben phai Orca.'
+  Write-Ok 'Panel "Agent Live" da duoc mo san o thanh ben phai Orca.'
 } else {
-  Write-Warn 'Plugin da cai xong. Hay mo 1 workspace trong Orca va chon tab "Antigravity Live" o sidebar ben phai.'
+  Write-Warn 'Plugin da cai xong. Hay mo 1 workspace trong Orca va chon tab "Agent Live" o sidebar ben phai.'
 }
 
 Write-Host ''

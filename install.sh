@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Antigravity Live Explorer - Automated macOS / Linux Installer for Orca IDE
+# Agent Live Explorer - Automated macOS / Linux Installer for Orca IDE
 # Pure POSIX/Bash (no jq, python, or Node.js required when dist/ exists)
 
 set -euo pipefail
 
-PLUGIN_KEY="local.antigravity-live-explorer"
+PLUGIN_KEY="local.agent-live-explorer"
+LEGACY_PLUGIN_KEY="local.antigravity-live-explorer"
 PANEL_ID="live-explorer"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -17,7 +18,7 @@ EXPLICIT_APPROVE=""
 show_usage() {
   cat <<'EOF'
 
-Antigravity Live Explorer - Orca IDE Auto-Installer (macOS / Linux)
+Agent Live Explorer - Orca IDE Auto-Installer (macOS / Linux)
 ===================================================================
 
 Cach dung:
@@ -172,19 +173,20 @@ ensure_orca_running() {
   exit 1
 }
 
-detect_existing_mode() {
-  # Prints: "dev", "installed", or "none" (works for both pretty-printed and single-line JSON)
+detect_plugin_mode() {
+  # Prints: "dev", "installed", or "none" for a given pluginKey
   local orca_bin="$1"
+  local target_key="$2"
   local out
   out="$("$orca_bin" plugin list --json 2>/dev/null | tr '\n' ' ' || true)"
-  if ! printf '%s' "$out" | grep -q "\"pluginKey\"[[:space:]]*:[[:space:]]*\"$PLUGIN_KEY\""; then
+  if ! printf '%s' "$out" | grep -q "\"pluginKey\"[[:space:]]*:[[:space:]]*\"$target_key\""; then
     echo "none"
     return 0
   fi
   local tail_part
   tail_part="${out#*\"pluginKey\"}"
   while [[ -n "$tail_part" ]]; do
-    if printf '%s' "$tail_part" | grep -qE "^[[:space:]]*:[[:space:]]*\"$PLUGIN_KEY\""; then
+    if printf '%s' "$tail_part" | grep -qE "^[[:space:]]*:[[:space:]]*\"$target_key\""; then
       local chunk="${tail_part%%\"pluginKey\"*}"
       if printf '%s' "$chunk" | grep -q '"isDev"[[:space:]]*:[[:space:]]*true'; then
         echo "dev"
@@ -201,9 +203,13 @@ detect_existing_mode() {
   echo "installed"
 }
 
+detect_existing_mode() {
+  detect_plugin_mode "$1" "$PLUGIN_KEY"
+}
+
 echo ""
 echo "=============================================================="
-echo "  Antigravity Live Explorer - Orca IDE Auto-Installer"
+echo "  Agent Live Explorer - Orca IDE Auto-Installer"
 echo "=============================================================="
 echo "Thu muc plugin: $REPO_DIR"
 echo ""
@@ -263,6 +269,15 @@ info "Buoc 3/5: Kiem tra hop le manifest & bat he thong plugin Orca..."
 ok "Manifest orca-plugin.json hop le."
 "$ORCA_BIN" plugin system on >/dev/null 2>&1 || warn "Khong bat duoc plugin system tu dong, tiep tuc thu cai..."
 
+LEGACY_MODE="$(detect_plugin_mode "$ORCA_BIN" "$LEGACY_PLUGIN_KEY")"
+if [[ "$LEGACY_MODE" == "dev" ]]; then
+  warn "Phat hien phien ban cu ($LEGACY_PLUGIN_KEY) che do --dev -> dang tu dong go bo..."
+  "$ORCA_BIN" plugin dev unload "$REPO_DIR" >/dev/null 2>&1 || true
+elif [[ "$LEGACY_MODE" == "installed" ]]; then
+  warn "Phat hien phien ban cu ($LEGACY_PLUGIN_KEY) -> dang tu dong go bo..."
+  "$ORCA_BIN" plugin uninstall "$LEGACY_PLUGIN_KEY" >/dev/null 2>&1 || true
+fi
+
 if [[ "$MODE_DEV" -eq 1 && "$EXISTING_MODE" == "installed" ]]; then
   warn "Phat hien ban cai chuan -> go ban cu truoc khi chuyen sang --dev..."
   "$ORCA_BIN" plugin uninstall "$PLUGIN_KEY" >/dev/null 2>&1 || true
@@ -320,11 +335,11 @@ fi
 
 ok "Da cai dat thanh cong $PLUGIN_KEY vao Orca IDE!"
 
-info "Buoc 5/5: Dang mo panel Antigravity Live trong Orca..."
+info "Buoc 5/5: Dang mo panel Agent Live trong Orca..."
 if "$ORCA_BIN" plugin open "$PLUGIN_KEY" --panel "$PANEL_ID" >/dev/null 2>&1; then
-  ok 'Panel "Antigravity Live" da duoc mo san o thanh ben phai Orca.'
+  ok 'Panel "Agent Live" da duoc mo san o thanh ben phai Orca.'
 else
-  warn 'Plugin da cai xong. Hay mo 1 workspace trong Orca va chon tab "Antigravity Live" o sidebar ben phai.'
+  warn 'Plugin da cai xong. Hay mo 1 workspace trong Orca va chon tab "Agent Live" o sidebar ben phai.'
 fi
 
 echo ""

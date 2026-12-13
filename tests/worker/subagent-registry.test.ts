@@ -120,4 +120,63 @@ describe('SubagentRegistry', () => {
     }
     expect(reg.getTimeline().length).toBe(50);
   });
+
+  it('tracks independent Main Agents per provider and respects explicit contextTokens & string stepKey', () => {
+    const reg = new SubagentRegistry();
+
+    reg.recordTurnMetrics('ag-session-1', {
+      provider: 'antigravity',
+      stepIndex: 1,
+      model: 'gemini-4-neon-medium',
+      inputTokens: 10_000,
+      cacheReadTokens: 90_000,
+      outputTokens: 300,
+    });
+    expect(reg.getTokenMetrics().activeProvider).toBe('antigravity');
+    expect(reg.getTokenMetrics().contextTokens).toBe(100_000);
+
+    // Claude Code Main Agent starts working in same workspace with string message.id dedup
+    reg.recordTurnMetrics('claude-session-1', {
+      provider: 'claude-code',
+      stepKey: 'msg_01ABC',
+      model: 'claude-sonnet-4-6',
+      inputTokens: 12_000,
+      cacheReadTokens: 48_000,
+      contextTokens: 60_000,
+      outputTokens: 200,
+    });
+    // Duplicate streaming chunk with same stepKey must be ignored
+    reg.recordTurnMetrics('claude-session-1', {
+      provider: 'claude-code',
+      stepKey: 'msg_01ABC',
+      model: 'claude-sonnet-4-6',
+      inputTokens: 12_000,
+      cacheReadTokens: 48_000,
+      contextTokens: 60_000,
+      outputTokens: 200,
+    });
+
+    const claudeAgent = reg.getAgents().find((a) => a.id === 'claude-session-1');
+    expect(claudeAgent?.isMain).toBe(true);
+    expect(claudeAgent?.role).toBe('Claude Code');
+    expect(claudeAgent?.turns).toBe(1);
+
+    // Codex Main Agent uses OpenAI formula where cached_input_tokens is a subset of input_tokens
+    reg.recordTurnMetrics('codex-session-1', {
+      provider: 'codex',
+      stepKey: 'turn-1',
+      model: 'gpt-5-codex',
+      inputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      contextTokens: 100_000,
+      outputTokens: 450,
+    });
+    const codexAgent = reg.getAgents().find((a) => a.id === 'codex-session-1');
+    expect(codexAgent?.isMain).toBe(true);
+    expect(codexAgent?.role).toBe('Codex CLI');
+    expect(codexAgent?.contextTokens).toBe(100_000);
+    expect(reg.getTokenMetrics().activeProvider).toBe('codex');
+    expect(reg.getTokenMetrics().activeModel).toBe('gpt-5-codex');
+    expect(reg.getTokenMetrics().cacheHitPct).toBe(80);
+  });
 });

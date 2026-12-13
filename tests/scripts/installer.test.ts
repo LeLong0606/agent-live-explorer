@@ -26,6 +26,8 @@ describe('One-Click Orca IDE Auto-Installer', () => {
 
     const text = raw.toString('utf8');
     expect(text.startsWith('#!/usr/bin/env bash\n')).toBe(true);
+    expect(text).toContain('local.agent-live-explorer');
+    expect(text).toContain('local.antigravity-live-explorer');
     expect(text).toContain('--dev');
     expect(text).toContain('--uninstall');
     expect(text).toContain('--check-only');
@@ -69,8 +71,12 @@ describe('One-Click Orca IDE Auto-Installer', () => {
     }
   });
 
-  it.skipIf(!IS_WINDOWS)('scripts/install.ps1 --check-only resolves custom --orca-path and verifies dist/ without mutating state', () => {
-    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-installer-test-'));
+  it.skipIf(!IS_WINDOWS)('scripts/install.ps1 --check-only resolves custom --orca-path with spaces and cleans legacy key', () => {
+    const psContent = fs.readFileSync(PS1_PATH, 'utf8');
+    expect(psContent).toContain('local.agent-live-explorer');
+    expect(psContent).toContain('local.antigravity-live-explorer');
+
+    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca installer test '));
     try {
       const fakeBinDir = path.join(fakeRoot, 'resources', 'bin');
       fs.mkdirSync(fakeBinDir, { recursive: true });

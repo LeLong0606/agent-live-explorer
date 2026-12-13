@@ -54,7 +54,7 @@ export class StatusBarUpdater {
     const ctxEval = evaluateContextUsage(metrics.contextTokens, activeModel, this.settings);
     const ctxLabel = `${formatContextTokens(metrics.contextTokens)}/${formatContextLimit(ctxEval.maxTokens)}`;
 
-    let rawText = 'Antigravity Idle';
+    let rawText = 'Agent Idle';
     let tone: 'neutral' | 'accent' = 'neutral';
 
     if (workingCount > 0) {
@@ -215,7 +215,7 @@ export class SmartNotifier {
 
     const elapsedSec = startedAt !== null ? Math.round((now - startedAt) / 1000) : 0;
     const label = agentName ? `${agentName} ` : 'Agent ';
-    const title = state === 'blocked' ? 'Antigravity Blocked' : 'Antigravity Finished';
+    const title = state === 'blocked' ? 'Agent Blocked' : 'Agent Finished';
     const body =
       state === 'blocked'
         ? `${label}needs input or approval.`

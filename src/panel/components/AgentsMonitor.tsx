@@ -142,7 +142,7 @@ export function AgentsMonitor({
         <div className="ag-empty-card" style={{ margin: 'auto' }}>
           <strong>Chưa có Agent nào hoạt động trong workspace này</strong>
           <span style={{ fontSize: 11 }}>
-            Khi Main Agent hoặc Subagent 1..N đọc/sửa file, mỗi agent sẽ hiển thị thành 1 khung Follow Code riêng tại đây (kèm tên Model).
+            Khi Antigravity, Claude Code, Codex hoặc Subagent 1..N đọc/sửa file, mỗi agent sẽ hiển thị thành 1 khung Follow Code riêng tại đây (kèm tên Model).
           </span>
         </div>
       ) : (

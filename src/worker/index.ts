@@ -6,11 +6,14 @@ import {
 } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
+  type AgentProvider,
   type GitFileChange,
   type NormalizedToolEvent,
   type PluginSettings,
   type TreeNode,
 } from '../shared/types.ts';
+import { ClaudeCodeTailer } from './adapters/claude-code-tailer.ts';
+import { CodexTailer } from './adapters/codex-tailer.ts';
 import { FsFallbackAdapter } from './adapters/fs-fallback-adapter.ts';
 import { OrcaHookAdapter } from './adapters/orca-hook-adapter.ts';
 import { TranscriptTailer } from './adapters/transcript-tailer.ts';
@@ -25,7 +28,7 @@ import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 import { SubagentRegistry } from './subagent-registry.ts';
 import { buildWorkspaceTree } from './workspace-tree.ts';
 
-const SETTINGS_STORAGE_KEY = 'antigravity-live-explorer.settings';
+const SETTINGS_STORAGE_KEY = 'agent-live-explorer.settings';
 
 let cleanupFn: (() => void) | null = null;
 
@@ -83,6 +86,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if ('customContextMaxTokens' in obj) {
         settings.customContextMaxTokens = sanitizeCustomContextMax(obj.customContextMaxTokens);
       }
+      if (obj.enabledProviders && typeof obj.enabledProviders === 'object' && !Array.isArray(obj.enabledProviders)) {
+        const ep = obj.enabledProviders as Record<string, unknown>;
+        settings.enabledProviders = {
+          antigravity: typeof ep.antigravity === 'boolean' ? ep.antigravity : true,
+          claudeCode: typeof ep.claudeCode === 'boolean' ? ep.claudeCode : true,
+          codex: typeof ep.codex === 'boolean' ? ep.codex : true,
+        };
+      }
     }
   } catch {
     // Use default settings
@@ -137,7 +148,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }, 400);
   };
 
+  const recentHookEvents = new Map<string, { source: NormalizedToolEvent['source']; at: number }>();
+
   const handleEvent = (ev: NormalizedToolEvent) => {
+    // Prevent rapid double-flicker when OrcaHookAdapter (0ms) and JSONL tailer report the same file action
+    const dedupKey = `${ev.relPath}|${ev.action}`;
+    const prev = recentHookEvents.get(dedupKey);
+    const now = Date.now();
+    if (prev && prev.source !== ev.source && now - prev.at < 400) {
+      return;
+    }
+    recentHookEvents.set(dedupKey, { source: ev.source, at: now });
+    if (recentHookEvents.size > 120) {
+      recentHookEvents.clear();
+    }
+
     if (workspaceRoot && (ev.kind === 'tool_start' || ev.action === 'reading')) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
     }
@@ -171,14 +196,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   );
 
-  const hookAdapter = new OrcaHookAdapter(orca, () => workspaceRoot, handleEvent);
+  const isProviderEnabled = (provider?: AgentProvider): boolean => {
+    if (provider === 'antigravity') return settings.enabledProviders.antigravity;
+    if (provider === 'claude-code') return settings.enabledProviders.claudeCode;
+    if (provider === 'codex') return settings.enabledProviders.codex;
+    return true;
+  };
+
+  const hookAdapter = new OrcaHookAdapter(
+    orca,
+    () => workspaceRoot,
+    handleEvent,
+    isProviderEnabled
+  );
   const tailer = new TranscriptTailer({
+    isEnabled: () => settings.enabledProviders.antigravity,
     getWorkspaceRoot: () => workspaceRoot,
     subagentRegistry,
     commandStore,
     onEvent: handleEvent,
     onError: (err) => {
-      orca.log(`[antigravity-live-explorer] TranscriptTailer error: ${String(err)}`);
+      orca.log(`[agent-live-explorer] Antigravity tailer error: ${String(err)}`);
+    },
+  });
+  const claudeTailer = new ClaudeCodeTailer({
+    isEnabled: () => settings.enabledProviders.claudeCode,
+    getWorkspaceRoot: () => workspaceRoot,
+    subagentRegistry,
+    commandStore,
+    onEvent: handleEvent,
+    onError: (err) => {
+      orca.log(`[agent-live-explorer] Claude Code tailer error: ${String(err)}`);
+    },
+  });
+  const codexTailer = new CodexTailer({
+    isEnabled: () => settings.enabledProviders.codex,
+    getWorkspaceRoot: () => workspaceRoot,
+    subagentRegistry,
+    commandStore,
+    onEvent: handleEvent,
+    onError: (err) => {
+      orca.log(`[agent-live-explorer] Codex tailer error: ${String(err)}`);
     },
   });
 
@@ -189,7 +247,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
     getSettings: () => settings,
     saveSettings: async (partial) => {
-      const next: PluginSettings = { ...settings, ...partial };
+      const next: PluginSettings = {
+        ...settings,
+        ...partial,
+        enabledProviders: {
+          ...settings.enabledProviders,
+          ...(partial.enabledProviders ?? {}),
+        },
+      };
       if ('customContextMaxTokens' in partial) {
         next.customContextMaxTokens = sanitizeCustomContextMax(partial.customContextMaxTokens);
       }
@@ -225,7 +290,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   ipcBridge.registerHandlers();
   hookAdapter.start();
-  await tailer.start();
+  await Promise.all([tailer.start(), claudeTailer.start(), codexTailer.start()]);
 
   const resolveActiveWorkspace = async (targetWorkspaceId?: string) => {
     try {
@@ -261,7 +326,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         diffEngine.clearRevealed();
         tree = await buildWorkspaceTree(workspaceRoot);
         gitChanges = await readGitChanges(workspaceRoot);
-        await tailer.hydrateForWorkspace(workspaceRoot);
+        await Promise.all([
+          tailer.hydrateForWorkspace(workspaceRoot),
+          claudeTailer.hydrateForWorkspace(workspaceRoot),
+          codexTailer.hydrateForWorkspace(workspaceRoot),
+        ]);
         fsAdapter.setWorkspaceRoot(workspaceRoot);
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();
@@ -270,7 +339,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         branch = nextBranch;
       }
     } catch (err) {
-      orca.log(`[antigravity-live-explorer] Workspace resolve failed: ${String(err)}`);
+      orca.log(`[agent-live-explorer] Workspace resolve failed: ${String(err)}`);
     }
   };
 
@@ -291,6 +360,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     statusBarUpdater.dispose();
     hookAdapter.dispose();
     tailer.stop();
+    claudeTailer.stop();
+    codexTailer.stop();
     fsAdapter.stop();
     if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
     if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
@@ -300,7 +371,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     ipcBridge?.dispose();
   };
 
-  orca.log('[antigravity-live-explorer] Worker ready.');
+  orca.log('[agent-live-explorer] Worker ready.');
 }
 
 export function deactivate(): void {

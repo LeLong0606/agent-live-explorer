@@ -1,0 +1,672 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { JsonValue } from 'orca/worker';
+import type { FileActivityState, NormalizedToolEvent } from '../../shared/types.ts';
+import type { CommandStore } from '../command-store.ts';
+import { toWorkspaceRelative } from '../path-utils.ts';
+import type { SubagentRegistry } from '../subagent-registry.ts';
+import {
+  ACTIVE_TRANSCRIPT_WINDOW_MS,
+  isPathInsideWorkspace,
+  isSharedSystemPath,
+  readRangeWithRetry,
+  TAIL_HYDRATE_BYTES,
+  type WorkspaceAffinity,
+} from './jsonl-utils.ts';
+import {
+  extractWorkspacePathsFromCommand,
+  mapToolCallToEvent,
+  unwrapArgString,
+} from './orca-hook-adapter.ts';
+
+type CodexTokenUsage = {
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+  reasoning_output_tokens?: number;
+};
+
+type CodexLine = {
+  timestamp?: string;
+  type?: string;
+  payload?: {
+    type?: string;
+    id?: string;
+    cwd?: string;
+    model?: string;
+    name?: string;
+    call_id?: string;
+    arguments?: string | Record<string, unknown>;
+    input?: string | Record<string, unknown>;
+    output?: string;
+    text?: string;
+    info?: {
+      last_token_usage?: CodexTokenUsage;
+      total_token_usage?: CodexTokenUsage;
+    };
+  };
+};
+
+type CodexCursor = {
+  offset: number;
+  partialLine: string;
+  convId: string;
+  model?: string;
+  cwd?: string;
+  workspaceAffinity: WorkspaceAffinity;
+  seenCallIds: Set<string>;
+  commandByCallId: Map<string, string>;
+};
+
+export type ApplyPatchFileAction = {
+  filePath: string;
+  action: Exclude<FileActivityState, 'idle' | 'reading' | 'recently_modified'>;
+};
+
+/**
+ * Pure parser for Codex CLI `apply_patch` payloads:
+ *   *** Add File: path/to/new.ts
+ *   *** Update File: path/to/existing.ts
+ *   *** Delete File: path/to/old.ts
+ *   *** Move to: path/to/renamed.ts
+ */
+export function parseApplyPatchActions(patchText: string): ApplyPatchFileAction[] {
+  if (!patchText) return [];
+  const results: ApplyPatchFileAction[] = [];
+  const lines = patchText.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const addMatch = line.match(/^\*\*\*\s+Add File:\s*(.+)$/i);
+    if (addMatch?.[1]) {
+      results.push({ filePath: addMatch[1].trim(), action: 'creating' });
+      continue;
+    }
+    const updateMatch = line.match(/^\*\*\*\s+Update File:\s*(.+)$/i);
+    if (updateMatch?.[1]) {
+      results.push({ filePath: updateMatch[1].trim(), action: 'writing' });
+      continue;
+    }
+    const deleteMatch = line.match(/^\*\*\*\s+Delete File:\s*(.+)$/i);
+    if (deleteMatch?.[1]) {
+      results.push({ filePath: deleteMatch[1].trim(), action: 'deleting' });
+      continue;
+    }
+    const moveMatch = line.match(/^\*\*\*\s+Move to:\s*(.+)$/i);
+    if (moveMatch?.[1]) {
+      results.push({ filePath: moveMatch[1].trim(), action: 'creating' });
+    }
+  }
+
+  return results;
+}
+
+function getRecentDateFolders(nowMs: number): string[] {
+  const keys = new Set<string>();
+  for (const deltaDays of [0, -1]) {
+    const d = new Date(nowMs + deltaDays * 86_400_000);
+    const utcFolder = path.join(
+      String(d.getUTCFullYear()),
+      String(d.getUTCMonth() + 1).padStart(2, '0'),
+      String(d.getUTCDate()).padStart(2, '0')
+    );
+    const localFolder = path.join(
+      String(d.getFullYear()),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0')
+    );
+    keys.add(utcFolder);
+    keys.add(localFolder);
+  }
+  return Array.from(keys);
+}
+
+function parseCallArguments(raw: string | Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Fall through to raw input wrapper
+      }
+    }
+    return { raw };
+  }
+  return {};
+}
+
+function extractCommandString(args: Record<string, unknown>): string {
+  const direct =
+    unwrapArgString(args.command) ??
+    unwrapArgString(args.cmd) ??
+    unwrapArgString(args.script);
+  if (direct) return direct;
+  if (Array.isArray(args.command)) {
+    return args.command.map((v) => String(v)).join(' ');
+  }
+  if (Array.isArray(args.cmd)) {
+    return args.cmd.map((v) => String(v)).join(' ');
+  }
+  return '';
+}
+
+function extractExitCodeFromOutput(output: string): number | undefined {
+  const m = output.match(/Exit code:\s*(-?\d+)/i) ?? output.match(/exit_code["']?\s*[:=]\s*(-?\d+)/i);
+  if (m?.[1]) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+export type CodexTailerOptions = {
+  sessionsDir?: string;
+  pollIntervalMs?: number;
+  rescanIntervalMs?: number;
+  isEnabled?: () => boolean;
+  getWorkspaceRoot: () => string | null;
+  subagentRegistry?: SubagentRegistry;
+  commandStore?: CommandStore;
+  onEvent: (ev: NormalizedToolEvent) => void;
+  onError?: (err: unknown) => void;
+};
+
+export class CodexTailer {
+  private readonly sessionsDir: string;
+  private readonly pollIntervalMs: number;
+  private readonly rescanIntervalMs: number;
+  private readonly isEnabled: () => boolean;
+  private readonly getWorkspaceRoot: () => string | null;
+  private readonly subagentRegistry?: SubagentRegistry;
+  private readonly commandStore?: CommandStore;
+  private readonly onEvent: (ev: NormalizedToolEvent) => void;
+  private readonly onError?: (err: unknown) => void;
+
+  private readonly cursors = new Map<string, CodexCursor>();
+  private readonly matchedConvIds = new Set<string>();
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private rescanTimer: ReturnType<typeof setInterval> | null = null;
+  private reading = false;
+  private stopped = false;
+
+  constructor(options: CodexTailerOptions) {
+    this.sessionsDir = options.sessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+    this.pollIntervalMs = options.pollIntervalMs ?? 200;
+    this.rescanIntervalMs = options.rescanIntervalMs ?? 2500;
+    this.isEnabled = options.isEnabled ?? (() => true);
+    this.getWorkspaceRoot = options.getWorkspaceRoot;
+    this.subagentRegistry = options.subagentRegistry;
+    this.commandStore = options.commandStore;
+    this.onEvent = options.onEvent;
+    this.onError = options.onError;
+  }
+
+  async start(): Promise<void> {
+    this.stopped = false;
+    await this.discoverActiveTranscripts(true);
+    this.pollTimer = setInterval(() => {
+      void this.poll();
+    }, this.pollIntervalMs);
+    this.rescanTimer = setInterval(() => {
+      void this.discoverActiveTranscripts(false);
+    }, this.rescanIntervalMs);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.rescanTimer) clearInterval(this.rescanTimer);
+    this.pollTimer = null;
+    this.rescanTimer = null;
+  }
+
+  async discoverActiveTranscripts(seekToEnd: boolean): Promise<void> {
+    if (this.stopped || !this.isEnabled()) return;
+    try {
+      await fs.access(this.sessionsDir);
+    } catch {
+      // ~/.codex/sessions does not exist on machines without Codex CLI
+      return;
+    }
+
+    const now = Date.now();
+    const cutoff = now - ACTIVE_TRANSCRIPT_WINDOW_MS;
+    const activeSet = new Set<string>();
+    const dateFolders = getRecentDateFolders(now);
+
+    for (const relDay of dateFolders) {
+      const dayDir = path.join(this.sessionsDir, relDay);
+      let entries;
+      try {
+        entries = await fs.readdir(dayDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        const filePath = path.join(dayDir, entry.name);
+        try {
+          const stat = await fs.stat(filePath);
+          if (stat.mtimeMs < cutoff) continue;
+          activeSet.add(filePath);
+          if (!this.cursors.has(filePath)) {
+            const baseId = path.basename(filePath, '.jsonl');
+            const convId = `codex:${baseId}`;
+            const preMatched = this.matchedConvIds.has(convId);
+            this.cursors.set(filePath, {
+              offset: seekToEnd ? stat.size : 0,
+              partialLine: '',
+              convId,
+              workspaceAffinity: preMatched ? 'match' : 'unknown',
+              seenCallIds: new Set<string>(),
+              commandByCallId: new Map<string, string>(),
+            });
+          }
+        } catch {
+          // Ignore transient stat errors
+        }
+      }
+    }
+
+    for (const existing of Array.from(this.cursors.keys())) {
+      if (!activeSet.has(existing)) {
+        this.cursors.delete(existing);
+      }
+    }
+  }
+
+  async hydrateForWorkspace(workspaceRoot: string | null): Promise<void> {
+    this.matchedConvIds.clear();
+    for (const cursor of this.cursors.values()) {
+      cursor.workspaceAffinity = 'unknown';
+      cursor.commandByCallId.clear();
+    }
+    if (!workspaceRoot || !this.isEnabled()) return;
+
+    await this.discoverActiveTranscripts(true);
+
+    for (const [filePath, cursor] of this.cursors.entries()) {
+      try {
+        const stat = await fs.stat(filePath);
+        if (stat.size === 0) continue;
+
+        // Read head (first 4KB) for session_meta.cwd and tail (64KB) for latest model/tokens
+        const headBuf = await readRangeWithRetry(filePath, 0, Math.min(stat.size, 4096));
+        const headLines = headBuf.toString('utf8').split('\n');
+        let affinity: WorkspaceAffinity = 'unknown';
+
+        for (const raw of headLines) {
+          const t = raw.trim();
+          if (!t) continue;
+          try {
+            const p = JSON.parse(t) as CodexLine;
+            if (p.type === 'session_meta' && p.payload?.cwd) {
+              cursor.cwd = p.payload.cwd;
+              affinity = isPathInsideWorkspace(p.payload.cwd, workspaceRoot)
+                ? 'match'
+                : isSharedSystemPath(p.payload.cwd)
+                  ? 'unknown'
+                  : 'other';
+              break;
+            }
+          } catch {
+            // Incomplete head boundary line
+          }
+        }
+
+        const readLen = Math.min(stat.size, TAIL_HYDRATE_BYTES);
+        const startOffset = stat.size - readLen;
+        const tailBuf = await readRangeWithRetry(filePath, startOffset, readLen);
+        const tailLines = tailBuf.toString('utf8').split('\n');
+        if (startOffset > 0 && tailLines.length > 0) tailLines.shift();
+
+        let latestTokenLine: CodexLine | null = null;
+        for (const raw of tailLines) {
+          const t = raw.trim();
+          if (!t) continue;
+          let p: CodexLine;
+          try {
+            p = JSON.parse(t) as CodexLine;
+          } catch {
+            continue;
+          }
+          if (p.type === 'turn_context') {
+            if (p.payload?.model) cursor.model = p.payload.model;
+            if (p.payload?.cwd) {
+              cursor.cwd = p.payload.cwd;
+              if (isPathInsideWorkspace(p.payload.cwd, workspaceRoot)) affinity = 'match';
+              else if (affinity === 'unknown' && !isSharedSystemPath(p.payload.cwd)) {
+                affinity = 'other';
+              }
+            }
+          }
+          if (p.type === 'event_msg' && p.payload?.type === 'token_count' && p.payload.info?.last_token_usage) {
+            latestTokenLine = p;
+          }
+        }
+
+        cursor.workspaceAffinity = affinity;
+        if (affinity === 'match') {
+          this.matchedConvIds.add(cursor.convId);
+          if (latestTokenLine) {
+            this.recordCodexUsage(cursor, latestTokenLine);
+          }
+        }
+      } catch {
+        // Ignore hydration errors
+      }
+    }
+  }
+
+  async poll(): Promise<void> {
+    if (this.stopped || !this.isEnabled() || this.reading || this.cursors.size === 0) return;
+    this.reading = true;
+    try {
+      for (const [filePath, cursor] of this.cursors.entries()) {
+        await this.pollSingleFile(filePath, cursor);
+      }
+    } finally {
+      this.reading = false;
+    }
+  }
+
+  private async pollSingleFile(filePath: string, cursor: CodexCursor): Promise<void> {
+    try {
+      const stat = await fs.stat(filePath);
+      if (stat.size < cursor.offset) {
+        cursor.offset = 0;
+        cursor.partialLine = '';
+      }
+      if (stat.size === cursor.offset) return;
+
+      const buf = await readRangeWithRetry(filePath, cursor.offset, stat.size - cursor.offset);
+      cursor.offset += buf.length;
+
+      const chunk = cursor.partialLine + buf.toString('utf8');
+      const lines = chunk.split('\n');
+      cursor.partialLine = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        this.processLine(cursor, trimmed);
+      }
+    } catch (err) {
+      this.onError?.(err);
+    }
+  }
+
+  private hasAnyMatchedCursor(): boolean {
+    if (this.matchedConvIds.size > 0) return true;
+    for (const c of this.cursors.values()) {
+      if (c.workspaceAffinity === 'match') return true;
+    }
+    return false;
+  }
+
+  private recordCodexUsage(cursor: CodexCursor, parsed: CodexLine): void {
+    const usage = parsed.payload?.info?.last_token_usage;
+    if (!usage) return;
+
+    const inputTotal =
+      typeof usage.input_tokens === 'number' && usage.input_tokens >= 0 ? usage.input_tokens : 0;
+    const cached =
+      typeof usage.cached_input_tokens === 'number' && usage.cached_input_tokens >= 0
+        ? Math.min(usage.cached_input_tokens, inputTotal)
+        : 0;
+    const output =
+      typeof usage.output_tokens === 'number' && usage.output_tokens >= 0
+        ? usage.output_tokens
+        : undefined;
+
+    // OpenAI / Codex API: cached_input_tokens is a SUBSET of input_tokens (do NOT add them together)
+    this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+      provider: 'codex',
+      stepKey: parsed.timestamp ? `tok:${parsed.timestamp}` : undefined,
+      model: cursor.model,
+      inputTokens: Math.max(0, inputTotal - cached),
+      cacheReadTokens: cached,
+      contextTokens: inputTotal,
+      outputTokens: output,
+    });
+  }
+
+  private processLine(cursor: CodexCursor, rawJson: string): void {
+    let parsed: CodexLine;
+    try {
+      parsed = JSON.parse(rawJson) as CodexLine;
+    } catch {
+      return;
+    }
+
+    const root = this.getWorkspaceRoot();
+    if (parsed.type === 'session_meta') {
+      if (parsed.payload?.cwd) {
+        cursor.cwd = parsed.payload.cwd;
+        if (root) {
+          if (isPathInsideWorkspace(parsed.payload.cwd, root)) {
+            cursor.workspaceAffinity = 'match';
+            this.matchedConvIds.add(cursor.convId);
+          } else if (!isSharedSystemPath(parsed.payload.cwd)) {
+            cursor.workspaceAffinity = 'other';
+          }
+        }
+      }
+      return;
+    }
+
+    if (parsed.type === 'turn_context') {
+      if (parsed.payload?.model) cursor.model = parsed.payload.model;
+      if (parsed.payload?.cwd) {
+        cursor.cwd = parsed.payload.cwd;
+        if (root) {
+          if (isPathInsideWorkspace(parsed.payload.cwd, root)) {
+            cursor.workspaceAffinity = 'match';
+            this.matchedConvIds.add(cursor.convId);
+          } else if (cursor.workspaceAffinity === 'unknown' && !isSharedSystemPath(parsed.payload.cwd)) {
+            cursor.workspaceAffinity = 'other';
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.matchedConvIds.has(cursor.convId) || this.subagentRegistry?.hasAgent(cursor.convId)) {
+      cursor.workspaceAffinity = 'match';
+    }
+    if (cursor.workspaceAffinity === 'other') return;
+    if (cursor.workspaceAffinity === 'unknown' && this.hasAnyMatchedCursor()) return;
+
+    if (parsed.type === 'event_msg' && parsed.payload) {
+      if (parsed.payload.type === 'token_count') {
+        this.recordCodexUsage(cursor, parsed);
+      } else if (parsed.payload.type === 'agent_reasoning' && typeof parsed.payload.text === 'string') {
+        this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+          provider: 'codex',
+          model: cursor.model,
+          thinking: parsed.payload.text,
+        });
+      }
+      return;
+    }
+
+    if (parsed.type !== 'response_item' || !parsed.payload) return;
+    const payload = parsed.payload;
+
+    if (
+      (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') &&
+      payload.call_id
+    ) {
+      const cmdId = cursor.commandByCallId.get(payload.call_id);
+      if (cmdId) {
+        cursor.commandByCallId.delete(payload.call_id);
+        const output = typeof payload.output === 'string' ? payload.output : '';
+        this.commandStore?.completeCommand(cmdId, output, extractExitCodeFromOutput(output));
+      }
+      return;
+    }
+
+    if (payload.type !== 'function_call' && payload.type !== 'custom_tool_call') return;
+    if (!payload.name) return;
+
+    if (payload.call_id) {
+      if (cursor.seenCallIds.has(payload.call_id)) return;
+      cursor.seenCallIds.add(payload.call_id);
+    }
+
+    const agent = this.subagentRegistry?.touchAgent(cursor.convId, cursor.model, 'codex');
+    const lowerName = payload.name.toLowerCase();
+    const rawArgs = payload.arguments ?? payload.input;
+    const args = parseCallArguments(rawArgs);
+
+    if (lowerName === 'apply_patch') {
+      if (!root) return;
+      const patchText =
+        typeof rawArgs === 'string'
+          ? (unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? rawArgs)
+          : (unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? '');
+      const actions = parseApplyPatchActions(patchText);
+      const baseCwd = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
+
+      for (const item of actions) {
+        const absPath = path.isAbsolute(item.filePath)
+          ? item.filePath
+          : path.resolve(baseCwd, item.filePath);
+        const relPath = toWorkspaceRelative(absPath, root);
+        if (!relPath) continue;
+
+        cursor.workspaceAffinity = 'match';
+        this.matchedConvIds.add(cursor.convId);
+
+        const verb =
+          item.action === 'creating'
+            ? 'Created'
+            : item.action === 'deleting'
+              ? 'Deleted'
+              : 'Modified';
+        this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, verb, item.action, 'codex');
+        this.onEvent({
+          kind: 'tool_end',
+          toolName: 'apply_patch',
+          filePath: absPath,
+          relPath,
+          action: item.action,
+          timestamp: Date.now(),
+          source: 'transcript',
+          ...(agent
+            ? {
+                agentId: agent.id,
+                agentRole: agent.role,
+                ...(agent.model ? { agentModel: agent.model } : {}),
+                agentColor: agent.color,
+              }
+            : {}),
+          provider: 'codex',
+        });
+      }
+      return;
+    }
+
+    if (
+      (lowerName === 'shell' ||
+        lowerName === 'shell_command' ||
+        lowerName === 'exec_command' ||
+        lowerName === 'container.exec') &&
+      this.commandStore &&
+      agent
+    ) {
+      const commandLine = extractCommandString(args);
+      const toolSummary = commandLine ? commandLine.slice(0, 48) : 'Codex shell command';
+      const entry = this.commandStore.startCommand({
+        agent,
+        commandLine,
+        toolSummary,
+      });
+      if (payload.call_id) {
+        cursor.commandByCallId.set(payload.call_id, entry.id);
+      }
+      this.subagentRegistry?.recordTimelineEvent({
+        timestamp: Date.now(),
+        agentId: agent.id,
+        agentRole: agent.role,
+        agentColor: agent.color,
+        provider: 'codex',
+        kind: 'tool',
+        title: `Shell: ${toolSummary}`,
+        ...(commandLine ? { detail: commandLine } : {}),
+      });
+
+      if (root && commandLine) {
+        const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
+        for (const relPath of readPaths) {
+          this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, 'Read', 'reading', 'codex');
+          this.onEvent({
+            kind: 'tool_end',
+            toolName: payload.name,
+            filePath: path.resolve(root, relPath),
+            relPath,
+            action: 'reading',
+            timestamp: Date.now(),
+            source: 'transcript',
+            agentId: agent.id,
+            agentRole: agent.role,
+            ...(agent.model ? { agentModel: agent.model } : {}),
+            agentColor: agent.color,
+            provider: 'codex',
+          });
+        }
+      }
+      return;
+    }
+
+    if (!root) return;
+    const ev = mapToolCallToEvent(
+      'tool_end',
+      payload.name,
+      args as unknown as JsonValue,
+      root,
+      'transcript'
+    );
+    if (ev) {
+      ev.provider = 'codex';
+      if (agent) {
+        ev.agentId = agent.id;
+        ev.agentRole = agent.role;
+        if (agent.model) ev.agentModel = agent.model;
+        ev.agentColor = agent.color;
+        const verb =
+          ev.action === 'reading'
+            ? 'Read'
+            : ev.action === 'creating'
+              ? 'Created'
+              : ev.action === 'deleting'
+                ? 'Deleted'
+                : 'Modified';
+        this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb, ev.action, 'codex');
+      }
+      this.onEvent(ev);
+    }
+  }
+
+  setActiveFileForTest(filePath: string, initialOffset = 0): void {
+    this.cursors.clear();
+    this.matchedConvIds.clear();
+    const baseId = path.basename(filePath, '.jsonl');
+    this.cursors.set(filePath, {
+      offset: initialOffset,
+      partialLine: '',
+      convId: `codex:${baseId}`,
+      workspaceAffinity: 'unknown',
+      seenCallIds: new Set<string>(),
+      commandByCallId: new Map<string, string>(),
+    });
+  }
+}

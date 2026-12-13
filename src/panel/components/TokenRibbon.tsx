@@ -3,7 +3,12 @@ import {
   formatContextLimit,
   formatContextTokens,
 } from '../../shared/model-context.ts';
-import type { AgentInfo, PluginSettings, TokenMetrics } from '../../shared/types.ts';
+import {
+  formatProviderLabel,
+  type AgentInfo,
+  type PluginSettings,
+  type TokenMetrics,
+} from '../../shared/types.ts';
 
 type Props = {
   metrics: TokenMetrics;
@@ -19,6 +24,7 @@ export function TokenRibbon({ metrics, agents, settings }: Props) {
   const ctxEval = evaluateContextUsage(metrics.contextTokens, activeModel, settings);
 
   const modelLabel = activeModel ?? ctxEval.spec.family;
+  const providerLabel = formatProviderLabel(metrics.activeProvider);
   const modeLabel = ctxEval.mode === 'auto' ? 'Auto' : 'Manual';
   const sourceNote =
     ctxEval.spec.source === 'override'
@@ -28,7 +34,7 @@ export function TokenRibbon({ metrics, agents, settings }: Props) {
         : '';
 
   const ctxTooltip = [
-    `Model: ${modelLabel}${sourceNote}`,
+    `${providerLabel ? `Provider: ${providerLabel} · ` : ''}Model: ${modelLabel}${sourceNote}`,
     `Context: ${metrics.contextTokens.toLocaleString()} / ${ctxEval.maxTokens.toLocaleString()} (${ctxEval.usedPct}%)`,
     `Alert (${modeLabel}): Warn ${formatContextTokens(ctxEval.warnTokens)} · /compact ${formatContextTokens(ctxEval.compactTokens)}`,
     ctxEval.level === 'high' ? 'Near compact limit — consider running /compact.' : '',

@@ -1,19 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker';
-import type { NormalizedToolEvent } from '../../shared/types.ts';
+import type { AgentProvider, NormalizedToolEvent } from '../../shared/types.ts';
 import { toWorkspaceRelative } from '../path-utils.ts';
 
 const READ_TOOLS = new Set([
   'read_file',
   'read',
+  'read_many_files',
   'view_file',
   'grep_search',
+  'grep_files',
   'find_by_name',
   'list_dir',
   'glob',
   'grep',
 ]);
+
+export function detectProviderFromAgentName(agentName?: string): AgentProvider | undefined {
+  if (!agentName) return undefined;
+  const lower = agentName.toLowerCase();
+  if (lower.includes('claude')) return 'claude-code';
+  if (lower.includes('codex') || lower.includes('openai')) return 'codex';
+  if (lower.includes('antigravity') || lower.includes('gemini')) return 'antigravity';
+  return undefined;
+}
 
 const WRITE_TOOLS = new Set(['edit_file', 'edit', 'multi_edit']);
 const CREATE_TOOLS = new Set(['write_file', 'write', 'create_file']);
@@ -54,6 +65,8 @@ export function mapToolCallToEvent(
     'path',
     'file_path',
     'filePath',
+    'notebook_path',
+    'NotebookPath',
     'SearchPath',
     'Directory',
     'target_file',
@@ -135,16 +148,21 @@ export class OrcaHookAdapter {
   constructor(
     private readonly orca: OrcaWorkerApi,
     private readonly getWorkspaceRoot: () => string | null,
-    private readonly onEvent: (ev: NormalizedToolEvent) => void
+    private readonly onEvent: (ev: NormalizedToolEvent) => void,
+    private readonly isProviderEnabled: (provider?: AgentProvider) => boolean = () => true
   ) {}
 
   start(): void {
     try {
       const d1 = this.orca.hooks.on('agent.tool.before', (event, next) => {
         const root = this.getWorkspaceRoot();
-        if (root) {
+        const provider = detectProviderFromAgentName(event.agent);
+        if (root && this.isProviderEnabled(provider)) {
           const mapped = mapToolCallToEvent('tool_start', event.tool, event.input, root, 'orca-hook');
-          if (mapped) this.onEvent(mapped);
+          if (mapped) {
+            if (provider) mapped.provider = provider;
+            this.onEvent(mapped);
+          }
         }
         return next(event);
       });
@@ -152,14 +170,18 @@ export class OrcaHookAdapter {
 
       const d2 = this.orca.hooks.on('agent.tool.after', (event) => {
         const root = this.getWorkspaceRoot();
-        if (root) {
+        const provider = detectProviderFromAgentName(event.agent);
+        if (root && this.isProviderEnabled(provider)) {
           const mapped = mapToolCallToEvent('tool_end', event.tool, event.input, root, 'orca-hook');
-          if (mapped) this.onEvent(mapped);
+          if (mapped) {
+            if (provider) mapped.provider = provider;
+            this.onEvent(mapped);
+          }
         }
       });
       this.disposables.push(d2);
     } catch (err) {
-      this.orca.log(`[antigravity-live-explorer] OrcaHookAdapter unavailable: ${String(err)}`);
+      this.orca.log(`[agent-live-explorer] OrcaHookAdapter unavailable: ${String(err)}`);
     }
   }
 

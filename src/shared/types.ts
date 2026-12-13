@@ -8,9 +8,25 @@ export type FileActivityState =
 
 export type SignalSource = 'orca-hook' | 'transcript' | 'fs-watch';
 
+export type AgentProvider = 'antigravity' | 'claude-code' | 'codex';
+
+export type EnabledProviders = {
+  antigravity: boolean;
+  claudeCode: boolean;
+  codex: boolean;
+};
+
+export function formatProviderLabel(provider?: AgentProvider): string {
+  if (provider === 'claude-code') return 'Claude';
+  if (provider === 'codex') return 'Codex';
+  if (provider === 'antigravity') return 'Antigravity';
+  return '';
+}
+
 export type TokenMetrics = {
   contextTokens: number;
   activeModel?: string;
+  activeProvider?: AgentProvider;
   latestCacheReadTokens: number;
   cacheHitPct: number;
   cacheReadTokens: number;
@@ -24,6 +40,7 @@ export type TimelineEvent = {
   agentId: string;
   agentRole: string;
   agentColor: string;
+  provider?: AgentProvider;
   kind: 'tool' | 'thinking' | 'status' | 'file';
   title: string;
   detail?: string;
@@ -33,6 +50,7 @@ export type AgentInfo = {
   id: string;
   role: string;
   typeName: string;
+  provider?: AgentProvider;
   model?: string;
   color: string;
   isMain: boolean;
@@ -78,6 +96,7 @@ export type NormalizedToolEvent = {
   agentRole?: string;
   agentModel?: string;
   agentColor?: string;
+  provider?: AgentProvider;
   previewTarget?: string;
   previewReplacement?: string;
   previewContent?: string;
@@ -96,6 +115,7 @@ export type FileStatusEntry = {
   agentRole?: string;
   agentModel?: string;
   agentColor?: string;
+  provider?: AgentProvider;
   added?: number;
   removed?: number;
 };
@@ -157,6 +177,7 @@ export type PluginSettings = {
   contextWarnMode: ContextWarnMode;
   contextWarnTokens: number;
   customContextMaxTokens: number | null;
+  enabledProviders: EnabledProviders;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -168,6 +189,11 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   contextWarnMode: 'auto',
   contextWarnTokens: 450_000,
   customContextMaxTokens: null,
+  enabledProviders: {
+    antigravity: true,
+    claudeCode: true,
+    codex: true,
+  },
 };
 
 export type WorkspaceSnapshot = {

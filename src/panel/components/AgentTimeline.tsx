@@ -4,7 +4,12 @@ import {
   formatContextLimit,
   formatContextTokens,
 } from '../../shared/model-context.ts';
-import type { AgentInfo, PluginSettings, TimelineEvent } from '../../shared/types.ts';
+import {
+  formatProviderLabel,
+  type AgentInfo,
+  type PluginSettings,
+  type TimelineEvent,
+} from '../../shared/types.ts';
 
 type Props = {
   agents: AgentInfo[];
@@ -46,6 +51,9 @@ export function AgentTimeline({ agents, timeline, settings }: Props) {
                 <div className="ag-agent-card-head">
                   <span className="ag-agent-dot" style={{ backgroundColor: ag.color }} />
                   <strong className="ag-agent-card-role">{ag.role}</strong>
+                  {ag.provider && (
+                    <span className="ag-provider-pill">{formatProviderLabel(ag.provider)}</span>
+                  )}
                   {ag.model && <span className="ag-model-pill">{ag.model}</span>}
                   <span className={`ag-status-pill ${ag.status}`}>
                     {ag.status === 'working' ? 'Working' : 'Idle'}

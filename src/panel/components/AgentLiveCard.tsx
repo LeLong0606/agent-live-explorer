@@ -4,12 +4,13 @@ import {
   formatContextLimit,
   formatContextTokens,
 } from '../../shared/model-context.ts';
-import type {
-  AgentInfo,
-  CommandWindowEntry,
-  DiffPayload,
-  FileStatusEntry,
-  PluginSettings,
+import {
+  formatProviderLabel,
+  type AgentInfo,
+  type CommandWindowEntry,
+  type DiffPayload,
+  type FileStatusEntry,
+  type PluginSettings,
 } from '../../shared/types.ts';
 import { LiveCodeFrame } from './LiveCodeFrame.tsx';
 
@@ -71,7 +72,7 @@ export function AgentLiveCard({
           setDiff(res);
         }
       } catch (err) {
-        console.error('[antigravity-live-explorer] AgentLiveCard getFileDiff failed:', err);
+        console.error('[agent-live-explorer] AgentLiveCard getFileDiff failed:', err);
       } finally {
         if (seq === requestSeqRef.current) {
           setLoading(false);
@@ -160,6 +161,9 @@ export function AgentLiveCard({
             }
           />
           <strong className="ag-agent-live-role">{agent.role}</strong>
+          {agent.provider && (
+            <span className="ag-provider-pill">{formatProviderLabel(agent.provider)}</span>
+          )}
           {agent.model && <span className="ag-model-pill">{agent.model}</span>}
           <span className={`ag-status-pill ${agent.status}`}>
             {isWorking ? 'Working' : 'Idle'}

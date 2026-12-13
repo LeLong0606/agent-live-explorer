@@ -1,11 +1,23 @@
 import type {
   AgentInfo,
+  AgentProvider,
   FileActivityState,
   TimelineEvent,
   TokenMetrics,
 } from '../shared/types.ts';
 
-const MAIN_COLOR = '#f59e0b';
+const PROVIDER_MAIN_COLORS: Record<AgentProvider, string> = {
+  antigravity: '#f59e0b',
+  'claude-code': '#d97757',
+  codex: '#10b981',
+};
+
+const PROVIDER_MAIN_ROLES: Record<AgentProvider, string> = {
+  antigravity: 'Main Agent',
+  'claude-code': 'Claude Code',
+  codex: 'Codex CLI',
+};
+
 const SUBAGENT_PALETTE = [
   '#a855f7', // Purple
   '#06b6d4', // Cyan
@@ -19,6 +31,7 @@ const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 type PendingInvoke = {
   parentConvId: string;
+  provider: AgentProvider;
   role: string;
   typeName: string;
   model?: string;
@@ -34,7 +47,7 @@ export class SubagentRegistry {
   private readonly seenSteps = new Set<string>();
   private readonly touchedFilesByAgent = new Map<string, Set<string>>();
   private readonly timeline: TimelineEvent[] = [];
-  private mainConvId: string | null = null;
+  private readonly mainConvIdByProvider = new Map<AgentProvider, string>();
   private subagentCounter = 0;
   private timelineCounter = 0;
 
@@ -43,23 +56,35 @@ export class SubagentRegistry {
     private readonly onChange?: () => void
   ) {}
 
-  ensureAgent(convId: string, isMainHint = false): AgentInfo {
+  ensureAgent(
+    convId: string,
+    isMainHint = false,
+    provider: AgentProvider = 'antigravity'
+  ): AgentInfo {
     const existing = this.agents.get(convId);
-    if (existing) return existing;
+    if (existing) {
+      if (!existing.provider) existing.provider = provider;
+      return existing;
+    }
 
     const now = Date.now();
-    // Check if there is a very recent pending invoke that hasn't been bound yet
+    // Check if there is a very recent pending invoke for the same provider
     const recentPendingIdx = !isMainHint
-      ? this.pendingInvokes.findIndex((p) => p.parentConvId !== convId && now - p.createdAt <= 3000)
+      ? this.pendingInvokes.findIndex(
+          (p) =>
+            p.provider === provider &&
+            p.parentConvId !== convId &&
+            now - p.createdAt <= 3000
+        )
       : -1;
 
     let isMain = isMainHint;
-    if (!this.mainConvId && recentPendingIdx === -1) {
+    if (!this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
       isMain = true;
-      this.mainConvId = convId;
+      this.mainConvIdByProvider.set(provider, convId);
     }
 
-    let role = isMain ? 'Main Agent' : `Subagent #${++this.subagentCounter}`;
+    let role = isMain ? PROVIDER_MAIN_ROLES[provider] : `Subagent #${++this.subagentCounter}`;
     let typeName = isMain ? 'main' : 'subagent';
     let model: string | undefined;
 
@@ -72,13 +97,14 @@ export class SubagentRegistry {
     }
 
     const color = isMain
-      ? MAIN_COLOR
+      ? PROVIDER_MAIN_COLORS[provider]
       : SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length];
 
     const info: AgentInfo = {
       id: convId,
       role,
       typeName,
+      provider,
       ...(model ? { model } : {}),
       color,
       isMain,
@@ -101,12 +127,13 @@ export class SubagentRegistry {
     parentConvId: string,
     role: string,
     typeName: string,
-    model?: string
+    model?: string,
+    provider: AgentProvider = 'antigravity'
   ): void {
-    // Ensure parent is registered (likely Main if none yet)
-    this.ensureAgent(parentConvId, this.mainConvId === null);
+    this.ensureAgent(parentConvId, !this.mainConvIdByProvider.has(provider), provider);
     this.pendingInvokes.push({
       parentConvId,
+      provider,
       role: role || 'Subagent',
       typeName: typeName || 'subagent',
       ...(model ? { model } : {}),
@@ -129,6 +156,7 @@ export class SubagentRegistry {
     if (existing) {
       existing.role = pending.role || existing.role;
       existing.typeName = pending.typeName || existing.typeName;
+      existing.provider = pending.provider;
       if (pending.model && !existing.model) existing.model = pending.model;
       existing.isMain = false;
       this.onChange?.();
@@ -141,6 +169,7 @@ export class SubagentRegistry {
       id: targetConvId,
       role: pending.role || `Subagent #${this.subagentCounter}`,
       typeName: pending.typeName || 'subagent',
+      provider: pending.provider,
       ...(pending.model ? { model: pending.model } : {}),
       color: SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length],
       isMain: false,
@@ -162,6 +191,7 @@ export class SubagentRegistry {
       agentId: info.id,
       agentRole: info.role,
       agentColor: info.color,
+      provider: pending.provider,
       kind: 'status',
       title: `Spawned ${info.role}`,
       ...(info.model ? { detail: info.model } : {}),
@@ -174,8 +204,12 @@ export class SubagentRegistry {
     return this.agents.has(convId);
   }
 
-  touchAgent(convId: string, model?: string): AgentInfo {
-    const info = this.ensureAgent(convId);
+  touchAgent(
+    convId: string,
+    model?: string,
+    provider: AgentProvider = 'antigravity'
+  ): AgentInfo {
+    const info = this.ensureAgent(convId, false, provider);
     info.status = 'working';
     info.lastActivityAt = Date.now();
     if (model) {
@@ -188,15 +222,19 @@ export class SubagentRegistry {
   recordTurnMetrics(
     convId: string,
     opts: {
+      provider?: AgentProvider;
       stepIndex?: number;
+      stepKey?: string;
       model?: string;
       inputTokens?: number;
       cacheReadTokens?: number;
+      contextTokens?: number;
       outputTokens?: number;
       thinking?: string;
     }
   ): AgentInfo {
-    const info = this.touchAgent(convId, opts.model);
+    const provider = opts.provider ?? this.agents.get(convId)?.provider ?? 'antigravity';
+    const info = this.touchAgent(convId, opts.model, provider);
 
     if (typeof opts.thinking === 'string') {
       const cleaned = opts.thinking.replace(/\s+/g, ' ').trim();
@@ -205,17 +243,24 @@ export class SubagentRegistry {
       }
     }
 
-    if (typeof opts.stepIndex === 'number') {
-      const stepKey = `${convId}:${opts.stepIndex}`;
-      if (this.seenSteps.has(stepKey)) {
+    const dedupKey =
+      typeof opts.stepKey === 'string' && opts.stepKey.length > 0
+        ? `${convId}:k:${opts.stepKey}`
+        : typeof opts.stepIndex === 'number'
+          ? `${convId}:${opts.stepIndex}`
+          : null;
+
+    if (dedupKey) {
+      if (this.seenSteps.has(dedupKey)) {
         return info;
       }
-      this.seenSteps.add(stepKey);
+      this.seenSteps.add(dedupKey);
     }
 
     const hasTokenData =
       typeof opts.inputTokens === 'number' ||
       typeof opts.cacheReadTokens === 'number' ||
+      typeof opts.contextTokens === 'number' ||
       typeof opts.outputTokens === 'number';
 
     if (hasTokenData) {
@@ -226,7 +271,11 @@ export class SubagentRegistry {
         typeof opts.cacheReadTokens === 'number' && opts.cacheReadTokens >= 0
           ? opts.cacheReadTokens
           : 0;
-      const turnContext = turnInput + turnCacheRead;
+      // Allow providers (Claude/Codex) to pass exact API context total without double-counting cached tokens
+      const turnContext =
+        typeof opts.contextTokens === 'number' && opts.contextTokens >= 0
+          ? opts.contextTokens
+          : turnInput + turnCacheRead;
 
       if (typeof opts.inputTokens === 'number' && opts.inputTokens >= 0) {
         info.inputTokens = turnInput;
@@ -251,6 +300,7 @@ export class SubagentRegistry {
         agentId: info.id,
         agentRole: info.role,
         agentColor: info.color,
+        provider: info.provider,
         kind: 'thinking',
         title: info.lastThinking,
       });
@@ -264,9 +314,11 @@ export class SubagentRegistry {
     convId: string,
     relPath: string,
     verb = 'Modified',
-    action?: FileActivityState
+    action?: FileActivityState,
+    provider?: AgentProvider
   ): void {
-    const info = this.ensureAgent(convId);
+    const resolvedProvider = provider ?? this.agents.get(convId)?.provider ?? 'antigravity';
+    const info = this.ensureAgent(convId, false, resolvedProvider);
     let set = this.touchedFilesByAgent.get(convId);
     if (!set) {
       set = new Set<string>();
@@ -283,6 +335,7 @@ export class SubagentRegistry {
       agentId: info.id,
       agentRole: info.role,
       agentColor: info.color,
+      provider: info.provider,
       kind: 'file',
       title: `${verb} ${relPath}`,
     });
@@ -296,6 +349,7 @@ export class SubagentRegistry {
       agentId: ev.agentId,
       agentRole: ev.agentRole,
       agentColor: ev.agentColor,
+      ...(ev.provider ? { provider: ev.provider } : {}),
       kind: ev.kind,
       title: ev.title,
       ...(ev.detail ? { detail: ev.detail } : {}),
@@ -307,42 +361,47 @@ export class SubagentRegistry {
   }
 
   getTokenMetrics(): TokenMetrics {
-    let contextTokens = 0;
-    let activeModel: string | undefined;
-    let latestCacheReadTokens = 0;
     let cacheReadTokens = 0;
     let outputTokens = 0;
     let totalTurns = 0;
 
-    const main = this.mainConvId ? this.agents.get(this.mainConvId) : undefined;
-    if (main && main.contextTokens > 0) {
-      contextTokens = main.contextTokens;
-      activeModel = main.model;
-      latestCacheReadTokens = main.latestCacheReadTokens;
-    }
+    let bestWorkingMain: AgentInfo | undefined;
+    let bestIdleMain: AgentInfo | undefined;
+    let bestAnyWithCtx: AgentInfo | undefined;
+    let bestAnyMain: AgentInfo | undefined;
 
-    let latestContext = 0;
-    let latestCache = 0;
-    let latestModel: string | undefined;
-    let latestActivity = -1;
     for (const a of this.agents.values()) {
       cacheReadTokens += a.cacheReadTokens;
       outputTokens += a.outputTokens;
       totalTurns += a.turns;
-      if (a.lastActivityAt > latestActivity && a.contextTokens > 0) {
-        latestActivity = a.lastActivityAt;
-        latestContext = a.contextTokens;
-        latestCache = a.latestCacheReadTokens;
-        latestModel = a.model;
+
+      if (a.isMain) {
+        if (!bestAnyMain || a.lastActivityAt >= bestAnyMain.lastActivityAt) {
+          bestAnyMain = a;
+        }
+        if (a.contextTokens > 0) {
+          if (a.status === 'working') {
+            if (!bestWorkingMain || a.lastActivityAt >= bestWorkingMain.lastActivityAt) {
+              bestWorkingMain = a;
+            }
+          } else if (!bestIdleMain || a.lastActivityAt >= bestIdleMain.lastActivityAt) {
+            bestIdleMain = a;
+          }
+        }
+      }
+
+      if (a.contextTokens > 0) {
+        if (!bestAnyWithCtx || a.lastActivityAt >= bestAnyWithCtx.lastActivityAt) {
+          bestAnyWithCtx = a;
+        }
       }
     }
-    if (contextTokens === 0 && latestContext > 0) {
-      contextTokens = latestContext;
-      activeModel = latestModel;
-      latestCacheReadTokens = latestCache;
-    } else if (!activeModel && main?.model) {
-      activeModel = main.model;
-    }
+
+    const focusAgent = bestWorkingMain ?? bestIdleMain ?? bestAnyWithCtx ?? bestAnyMain;
+    const contextTokens = focusAgent?.contextTokens ?? 0;
+    const latestCacheReadTokens = focusAgent?.latestCacheReadTokens ?? 0;
+    const activeModel = focusAgent?.model;
+    const activeProvider = focusAgent?.provider;
 
     const cacheHitPct =
       contextTokens > 0
@@ -352,6 +411,7 @@ export class SubagentRegistry {
     return {
       contextTokens,
       ...(activeModel ? { activeModel } : {}),
+      ...(activeProvider ? { activeProvider } : {}),
       latestCacheReadTokens,
       cacheHitPct,
       cacheReadTokens,
@@ -395,7 +455,7 @@ export class SubagentRegistry {
     this.seenSteps.clear();
     this.touchedFilesByAgent.clear();
     this.timeline.length = 0;
-    this.mainConvId = null;
+    this.mainConvIdByProvider.clear();
     this.subagentCounter = 0;
     this.timelineCounter = 0;
   }

@@ -92,6 +92,7 @@ export class FileStateMachine {
     if (ev.agentRole !== undefined) entry.agentRole = ev.agentRole;
     if (ev.agentModel !== undefined) entry.agentModel = ev.agentModel;
     if (ev.agentColor !== undefined) entry.agentColor = ev.agentColor;
+    if (ev.provider !== undefined) entry.provider = ev.provider;
 
     if (ev.kind === 'tool_start') {
       this.clearTimers(relPath);

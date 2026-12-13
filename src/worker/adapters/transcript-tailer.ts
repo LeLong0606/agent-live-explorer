@@ -7,6 +7,14 @@ import type { CommandStore } from '../command-store.ts';
 import { normalizeWindowsPath, toWorkspaceRelative } from '../path-utils.ts';
 import type { SubagentRegistry } from '../subagent-registry.ts';
 import {
+  ACTIVE_TRANSCRIPT_WINDOW_MS,
+  isSharedSystemPath,
+  readRangeWithRetry,
+  readTextWithRetry,
+  TAIL_HYDRATE_BYTES,
+  type WorkspaceAffinity,
+} from './jsonl-utils.ts';
+import {
   extractWorkspacePathsFromCommand,
   mapToolCallToEvent,
   unwrapArgString,
@@ -37,19 +45,6 @@ type PendingToolEntry =
   | { kind: 'invoke_subagent' }
   | { kind: 'other' };
 
-type WorkspaceAffinity = 'unknown' | 'match' | 'other';
-
-type TailCursor = {
-  offset: number;
-  partialLine: string;
-  convId: string;
-  pendingTools: PendingToolEntry[];
-  workspaceAffinity: WorkspaceAffinity;
-};
-
-const RETRYABLE_CODES = new Set(['EBUSY', 'EACCES']);
-const ACTIVE_TRANSCRIPT_WINDOW_MS = 10 * 60 * 1000;
-const TAIL_HYDRATE_BYTES = 64 * 1024;
 const FULL_STEP_TAIL_BYTES = 256 * 1024;
 const PATH_ARG_KEYS = [
   'Path',
@@ -66,17 +61,6 @@ function extractConversationId(transcriptPath: string): string {
   const match = normalized.match(/\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/i);
   if (match?.[1]) return match[1];
   return path.basename(path.dirname(transcriptPath));
-}
-
-function isSharedSystemPath(rawPath: string): boolean {
-  const norm = normalizeWindowsPath(rawPath).toLowerCase();
-  const tmpNorm = normalizeWindowsPath(os.tmpdir()).toLowerCase();
-  return (
-    norm.includes('/.gemini/') ||
-    norm.includes('/.agents/') ||
-    norm.includes('/appdata/') ||
-    (tmpNorm.length > 0 && norm.startsWith(tmpNorm))
-  );
 }
 
 function evaluateToolCallsAffinity(
@@ -121,61 +105,19 @@ function evaluateToolCallsAffinity(
   return sawExternalPath ? 'other' : 'unknown';
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function readRangeWithRetry(
-  filePath: string,
-  offset: number,
-  length: number,
-  retries = 2
-): Promise<Buffer> {
-  let attempt = 0;
-  while (true) {
-    let handle: fs.FileHandle | null = null;
-    try {
-      handle = await fs.open(filePath, 'r');
-      const buf = Buffer.allocUnsafe(length);
-      const { bytesRead } = await handle.read(buf, 0, length, offset);
-      return buf.subarray(0, bytesRead);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (attempt < retries && code && RETRYABLE_CODES.has(code)) {
-        attempt += 1;
-        await sleep(50);
-        continue;
-      }
-      throw err;
-    } finally {
-      if (handle) {
-        await handle.close().catch(() => {});
-      }
-    }
-  }
-}
-
-async function readTextWithRetry(filePath: string, retries = 2): Promise<string> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fs.readFile(filePath, 'utf8');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (attempt < retries && code && RETRYABLE_CODES.has(code)) {
-        attempt += 1;
-        await sleep(50);
-        continue;
-      }
-      throw err;
-    }
-  }
-}
+type TailCursor = {
+  offset: number;
+  partialLine: string;
+  convId: string;
+  pendingTools: PendingToolEntry[];
+  workspaceAffinity: WorkspaceAffinity;
+};
 
 export type TranscriptTailerOptions = {
   brainDir?: string;
   pollIntervalMs?: number;
   rescanIntervalMs?: number;
+  isEnabled?: () => boolean;
   getWorkspaceRoot: () => string | null;
   subagentRegistry?: SubagentRegistry;
   commandStore?: CommandStore;
@@ -187,6 +129,7 @@ export class TranscriptTailer {
   private readonly brainDir: string;
   private readonly pollIntervalMs: number;
   private readonly rescanIntervalMs: number;
+  private readonly isEnabled: () => boolean;
   private readonly getWorkspaceRoot: () => string | null;
   private readonly subagentRegistry?: SubagentRegistry;
   private readonly commandStore?: CommandStore;
@@ -205,6 +148,7 @@ export class TranscriptTailer {
       options.brainDir ?? path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
     this.pollIntervalMs = options.pollIntervalMs ?? 150;
     this.rescanIntervalMs = options.rescanIntervalMs ?? 2000;
+    this.isEnabled = options.isEnabled ?? (() => true);
     this.getWorkspaceRoot = options.getWorkspaceRoot;
     this.subagentRegistry = options.subagentRegistry;
     this.commandStore = options.commandStore;
@@ -232,7 +176,7 @@ export class TranscriptTailer {
   }
 
   async discoverActiveTranscripts(seekToEnd: boolean): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || !this.isEnabled()) return;
     try {
       const entries = await fs.readdir(this.brainDir, { withFileTypes: true });
       const cutoff = Date.now() - ACTIVE_TRANSCRIPT_WINDOW_MS;
@@ -287,7 +231,7 @@ export class TranscriptTailer {
       cursor.workspaceAffinity = 'unknown';
       cursor.pendingTools.length = 0;
     }
-    if (!workspaceRoot) return;
+    if (!workspaceRoot || !this.isEnabled()) return;
 
     await this.discoverActiveTranscripts(true);
 
@@ -341,6 +285,7 @@ export class TranscriptTailer {
           this.matchedConvIds.add(cursor.convId);
           if (latestPlanner) {
             this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+              provider: 'antigravity',
               stepIndex: latestPlanner.step_index,
               model: latestPlanner.model,
               inputTokens: latestPlanner.input_tokens,
@@ -368,7 +313,7 @@ export class TranscriptTailer {
    * Exposed for deterministic testing and interval polling.
    */
   async poll(): Promise<void> {
-    if (this.stopped || this.reading || this.cursors.size === 0) return;
+    if (this.stopped || !this.isEnabled() || this.reading || this.cursors.size === 0) return;
     this.reading = true;
     try {
       for (const [transcriptPath, cursor] of this.cursors.entries()) {
@@ -511,6 +456,7 @@ export class TranscriptTailer {
 
     let agent = hasTelemetry
       ? this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
+          provider: 'antigravity',
           stepIndex: parsed.step_index,
           model: parsed.model,
           inputTokens: parsed.input_tokens,
@@ -523,7 +469,7 @@ export class TranscriptTailer {
     if (!Array.isArray(parsed.tool_calls) || parsed.tool_calls.length === 0) return;
 
     if (!agent) {
-      agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model);
+      agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.model, 'antigravity');
     }
     const kind: 'tool_start' | 'tool_end' =
       parsed.status === 'RUNNING' || parsed.status === 'PENDING' ? 'tool_start' : 'tool_end';
@@ -539,7 +485,13 @@ export class TranscriptTailer {
         const role = unwrapArgString(args.Role) ?? 'Subagent';
         const typeName = unwrapArgString(args.TypeName) ?? 'subagent';
         const modelArg = unwrapArgString(args.Model);
-        this.subagentRegistry?.registerPendingInvoke(cursor.convId, role, typeName, modelArg);
+        this.subagentRegistry?.registerPendingInvoke(
+          cursor.convId,
+          role,
+          typeName,
+          modelArg,
+          'antigravity'
+        );
         cursor.pendingTools.push({ kind: 'invoke_subagent' });
         continue;
       }
@@ -579,6 +531,7 @@ export class TranscriptTailer {
               agentRole: agent.role,
               ...(agent.model ? { agentModel: agent.model } : {}),
               agentColor: agent.color,
+              provider: 'antigravity',
             });
           }
         }
@@ -590,6 +543,7 @@ export class TranscriptTailer {
       if (!root) continue;
       const ev = mapToolCallToEvent(kind, tc.name, tc.args, root, 'transcript');
       if (ev) {
+        ev.provider = 'antigravity';
         if (agent) {
           ev.agentId = agent.id;
           ev.agentRole = agent.role;
@@ -603,7 +557,13 @@ export class TranscriptTailer {
                 : ev.action === 'deleting'
                   ? 'Deleted'
                   : 'Modified';
-          this.subagentRegistry?.recordFileTouch(cursor.convId, ev.relPath, verb, ev.action);
+          this.subagentRegistry?.recordFileTouch(
+            cursor.convId,
+            ev.relPath,
+            verb,
+            ev.action,
+            'antigravity'
+          );
         }
         this.onEvent(ev);
       }

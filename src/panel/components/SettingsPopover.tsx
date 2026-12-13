@@ -70,7 +70,7 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
       </button>
 
       {open && (
-        <div className="ag-settings-popover" role="dialog" aria-label="Antigravity Live Settings">
+        <div className="ag-settings-popover" role="dialog" aria-label="Agent Live Settings">
           <div className="ag-settings-section">
             <label className="ag-settings-row">
               <span>Auto-Expand Active Folders</span>
@@ -115,6 +115,39 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
               >
                 Test
               </button>
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">CLI Sources</div>
+            <div className="ag-settings-pills">
+              {(
+                [
+                  { key: 'antigravity', label: 'Antigravity' },
+                  { key: 'claudeCode', label: 'Claude Code' },
+                  { key: 'codex', label: 'Codex' },
+                ] as const
+              ).map((item) => {
+                const enabled = settings.enabledProviders[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`ag-btn ${enabled ? 'active' : ''}`}
+                    onClick={() =>
+                      void onUpdateSettings({
+                        enabledProviders: {
+                          ...settings.enabledProviders,
+                          [item.key]: !enabled,
+                        },
+                      })
+                    }
+                    title={`${enabled ? 'Disable' : 'Enable'} ${item.label} telemetry`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 

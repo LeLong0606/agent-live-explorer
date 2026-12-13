@@ -77,7 +77,14 @@ export function App() {
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
     if (snap.settings) {
-      setSettings({ ...DEFAULT_PLUGIN_SETTINGS, ...snap.settings });
+      setSettings({
+        ...DEFAULT_PLUGIN_SETTINGS,
+        ...snap.settings,
+        enabledProviders: {
+          ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
+          ...(snap.settings.enabledProviders ?? {}),
+        },
+      });
     }
     setLastModifiedFile(snap.lastModifiedFile);
     setSelectedPath(snap.lastModifiedFile);
@@ -194,10 +201,24 @@ export function App() {
   };
 
   const handleUpdateSettings = async (partial: Partial<PluginSettings>) => {
-    setSettings((prev) => ({ ...prev, ...partial }));
+    setSettings((prev) => ({
+      ...prev,
+      ...partial,
+      enabledProviders: {
+        ...prev.enabledProviders,
+        ...(partial.enabledProviders ?? {}),
+      },
+    }));
     try {
       const updated = await transport.updateSettings(partial);
-      setSettings({ ...DEFAULT_PLUGIN_SETTINGS, ...updated });
+      setSettings({
+        ...DEFAULT_PLUGIN_SETTINGS,
+        ...updated,
+        enabledProviders: {
+          ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
+          ...(updated.enabledProviders ?? {}),
+        },
+      });
     } catch {
       // Keep optimistic update
     }
@@ -210,7 +231,7 @@ export function App() {
     <div className="ag-app">
       <div className="ag-topbar">
         <div className="ag-workspace-badge">
-          <span className="ag-workspace-name">{workspaceName ?? 'Antigravity Live Explorer'}</span>
+          <span className="ag-workspace-name">{workspaceName ?? 'Agent Live Explorer'}</span>
           {branch && <span className="ag-branch-pill ag-branch-name">{branch}</span>}
         </div>
         <div className="ag-topbar-actions">
