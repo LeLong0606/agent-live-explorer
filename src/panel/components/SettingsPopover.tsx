@@ -199,7 +199,7 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
               ))}
             </div>
             <div className="ag-settings-hint">
-              Auto: Gemini 250k/450k (trước auto-compact ~500k) · Claude 120k/160k
+              Auto: Gemini 250k/450k (before ~500k auto-compact) · Claude 120k/160k
             </div>
           </div>
 

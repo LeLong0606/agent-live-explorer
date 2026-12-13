@@ -10,27 +10,32 @@ import {
 
 describe('path-utils', () => {
   it('normalizes drive letter and slashes', () => {
-    expect(normalizeWindowsPath('f:\\Mod_antigravity\\src\\app.ts')).toBe(
-      'F:/Mod_antigravity/src/app.ts'
+    expect(normalizeWindowsPath('d:\\Workspaces\\sample-app\\src\\app.ts')).toBe(
+      'D:/Workspaces/sample-app/src/app.ts'
     );
   });
 
   it('allows files strictly inside workspace (case-insensitive on Windows)', () => {
-    expect(isInsideWorkspace('f:\\mod_antigravity\\src\\index.ts', 'F:/Mod_antigravity')).toBe(
-      true
-    );
-    expect(toWorkspaceRelative('f:\\mod_antigravity\\src\\index.ts', 'F:/Mod_antigravity')).toBe(
-      'src/index.ts'
-    );
+    expect(
+      isInsideWorkspace('d:\\workspaces\\sample-app\\src\\index.ts', 'D:/Workspaces/sample-app')
+    ).toBe(true);
+    expect(
+      toWorkspaceRelative('d:\\workspaces\\sample-app\\src\\index.ts', 'D:/Workspaces/sample-app')
+    ).toBe('src/index.ts');
   });
 
   it('blocks traversal, sibling prefix collisions, and cross-drive paths', () => {
-    expect(isInsideWorkspace('F:\\Mod_antigravity\\..\\OtherRepo\\a.ts', 'F:/Mod_antigravity')).toBe(
-      false
-    );
-    expect(isInsideWorkspace('F:\\Mod_antigravity_2\\src\\a.ts', 'F:/Mod_antigravity')).toBe(false);
-    expect(isInsideWorkspace('C:\\Users\\LONG\\.env', 'F:/Mod_antigravity')).toBe(false);
-    expect(isInsideWorkspace('F:\\Mod_antigravity', 'F:/Mod_antigravity')).toBe(false);
+    expect(
+      isInsideWorkspace(
+        'D:\\Workspaces\\sample-app\\..\\OtherRepo\\a.ts',
+        'D:/Workspaces/sample-app'
+      )
+    ).toBe(false);
+    expect(
+      isInsideWorkspace('D:\\Workspaces\\sample-app_2\\src\\a.ts', 'D:/Workspaces/sample-app')
+    ).toBe(false);
+    expect(isInsideWorkspace('C:\\Users\\dev\\.env', 'D:/Workspaces/sample-app')).toBe(false);
+    expect(isInsideWorkspace('D:\\Workspaces\\sample-app', 'D:/Workspaces/sample-app')).toBe(false);
   });
 
   it('matches guarded and secret glob patterns', () => {

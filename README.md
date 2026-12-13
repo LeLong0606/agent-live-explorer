@@ -1,91 +1,124 @@
-# Agent Live Explorer (Orca Plugin — Antigravity · Claude Code · Codex CLI)
+# Agent Live Explorer
 
-Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `trusted-worker`) giúp theo dõi trực quan theo thời gian thực khi **Antigravity**, **Claude Code**, hoặc **OpenAI Codex CLI** đọc, tạo mới, chỉnh sửa hoặc xóa file trong workspace — hỗ trợ chạy song song nhiều CLI và `1..N` Subagents.
+[![CI](https://github.com/LeLong0606/agent-live-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/LeLong0606/agent-live-explorer/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LeLong0606/agent-live-explorer)](https://github.com/LeLong0606/agent-live-explorer/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Orca Plugin](https://img.shields.io/badge/Orca%20Plugin-Manifest%20v2-111827)](./orca-plugin.json)
 
-## Ma trận hỗ trợ đa-CLI (`v0.5.0`)
+A real-time file explorer, live code/diff stream, and multi-agent monitor for **Orca IDE** supporting **Antigravity CLI**, **Claude Code**, and **OpenAI Codex CLI** — including concurrent `1..N` subagents.
 
-| Tính năng | Antigravity CLI | Claude Code | OpenAI Codex CLI |
-|---|---|---|---|
-| **Nguồn đọc dữ liệu cục bộ** | `~/.gemini/antigravity-cli/brain/` + Orca Hooks | `~/.claude/projects/` + Orca Hooks | `~/.codex/sessions/YYYY/MM/DD/` + Orca Hooks |
-| **Cây thư mục CRUD (`C/R/U/D`) & Active Files Dock** | Đầy đủ | Đầy đủ (`Read/Edit/Write/...`) | Đầy đủ (`apply_patch` Add/Update/Delete) |
-| **Live Diff & Follow Code (`1..N` Agents)** | Đầy đủ | Đầy đủ | Đầy đủ |
-| **Công thức Context Window chuẩn hãng** | `Input + Cache Read` (`1M`/`2M`) | `Input + Cache Read + Cache Create` (`200k`/`1M`) | `Input` (`cached` là tập con, `200k`/`400k`) |
-| **Thinking Ticker & Terminal Logs** | Đầy đủ | Đầy đủ (`thinking` + `Bash`) | Đầy đủ (`agent_reasoning` + `shell_command`) |
-| **Hoạt động khi không cài CLI khác** | Im lặng `0` lỗi | Im lặng `0` lỗi | Im lặng `0` lỗi |
+> **100% Local & Offline:** Zero telemetry, zero outbound network calls, automatic `.env*`/secret masking, and transparent `[Y/n]` permission approval. See [SECURITY.md](./SECURITY.md).
 
-## Tính năng chính
+---
 
-1. **Tab `Files` — Review Cockpit, Claude Code Clean CRUD & Active Files Dock:**
-   * **Active Files Dock cố định ở đáy tab `Files` (Zero-CLS):** Liệt kê dọc các file đang hoạt động theo thời gian thực kèm badge **`C` / `R` / `U` / `D` / `M`**, đường dẫn cha rút gọn, tên Agent và hiệu ứng loading; hỗ trợ kéo giãn chiều cao mượt (`64px`–`50%`).
-   * **Hiệu ứng Claude Code Clean CRUD & Icon đơn sắc kiểu Orca:** Toàn bộ icon dùng nét mảnh đơn sắc (`1.4px`, `fill="none"`), đồng bộ hoàn chỉnh cho cả **Orca Light Theme** và **Dark Theme**:
-     * **`C` (Create):** Nền xanh lá dịu + vạch trái xanh lá + shimmer + `✽ Create`.
-     * **`R` (Read):** Nền xanh dương dịu + vạch trái xanh dương + thanh quét mảnh `1.5px` + `Read`.
-     * **`U` (Update/Edit):** Nền **Claude Terracotta** dịu + vạch trái Terracotta + shimmer + `✽ Edit`.
-     * **`D` (Delete):** Nền đỏ dịu + vạch trái đỏ + tên file gạch ngang + `Del`.
-   * **Review Cockpit (`Changed Only` + `+A -D` + `Copy Changed`):** Tự động đọc `git status --porcelain` + `git diff --numstat` (và theo dõi `.git/HEAD`, `.git/index`) để lọc `Changed (N)`, hiển thị `+added -removed` + trạng thái Git (`M` / `A` / `?`), kèm nút `Copy Changed` (`Click`: Relative, `Shift+Click`: Absolute).
-   * **Đường dẫn nhạy cảm (`Guarded Paths`):** Vạch trái đỏ + nhãn `guarded` + thông báo/âm thanh khi đụng vào `.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`.
-2. **Tab `Agents` (Theo dõi đồng thời Antigravity / Claude Code / Codex & `1..N` Subagents):**
-   * Hiển thị **1 khung Follow Code riêng cho mỗi Agent** kèm badge nhà cung cấp đơn sắc (`Antigravity` / `Claude` / `Codex`), **tên Model**, tỷ lệ `Ctx/Max` riêng, đèn LED trạng thái, tóm tắt `thinking`, và log lệnh terminal gần nhất.
-   * **Lazy Shiki Syntax Highlighting (`github-light-default` / `github-dark-default`):** Tự đồng bộ tức thì theo Light/Dark Theme của Orca qua `MutationObserver` + `orca.on('theme')`.
-3. **Tab `Timeline`, Quick Settings (`⚙`) & Model-Aware Context Alert:**
-   * **Token & Context Ribbon theo đúng giới hạn Model:** Tự động nhận diện giới hạn Context Window theo họ model (`Gemini 2.0/2.5/3/4` = `1M`, `Gemini 1.5 Pro` = `2M`, `Claude` = `200k`/`1M`, `GPT-5/Codex` = `400k`), hiển thị gọn `Ctx 302k/1M` kèm **2 vạch mốc vàng/đỏ** và tooltip đầy đủ provider, model, `%`, ngưỡng `/compact`.
-   * **Quick Settings Popover (`⚙`):** Bật/tắt từng nguồn **`CLI Sources`** (`Antigravity` / `Claude Code` / `Codex`), chọn chế độ cảnh báo `/compact` (`Auto` hoặc `200k / 350k / 450k / 750k`), ghi đè trần model (`Auto / 200k / 1M / 2M`), thông báo Windows, âm thanh 2 nốt và `Guarded Paths`.
-4. **An toàn & Cô lập Workspace:**
-   * Lọc đường dẫn chuẩn hóa Windows (hỗ trợ đầy đủ đường dẫn có dấu cách như `F:\Agent Live Explorer`) và cô lập telemetry theo từng workspace cho cả 3 nhà cung cấp.
-   * Mặc định **che nội dung** các file `.env*` / secret ở tầng Worker cho tới khi bấm mở khóa.
+## Multi-CLI Compatibility Matrix
 
-## Cài đặt tự động 1-Click (Khuyên dùng — không cần Node.js)
+| Capability | Antigravity CLI | Claude Code | OpenAI Codex CLI |
+| --- | --- | --- | --- |
+| **Local Signal Sources** | `~/.gemini/antigravity-cli/brain/` + Orca Hooks | `~/.claude/projects/` + Orca Hooks | `~/.codex/sessions/YYYY/MM/DD/` + Orca Hooks |
+| **Live CRUD File Tree (`C/R/U/D`) & Active Files Dock** | Full | Full (`Read`/`Edit`/`Write`/...) | Full (`apply_patch` Add/Update/Delete) |
+| **Live Diff & Follow Code (`1..N` Agents)** | Full | Full | Full |
+| **Model-Aware Context Window Formula** | `Input + Cache Read` (`1M`/`2M`) | `Input + Cache Read + Cache Create` (`200k`/`1M`) | `Input` (`cached` is subset, `200k`/`400k`) |
+| **Reasoning / Thinking & Terminal Logs** | Full | Full (`thinking` + `Bash`) | Full (`agent_reasoning` + `shell_command`) |
+| **Zero-Error When Uninstalled** | Silent (`0` errors) | Silent (`0` errors) | Silent (`0` errors) |
 
-Tải mã nguồn về (Download ZIP trên GitHub hoặc `git clone`), giải nén rồi chạy đúng **1 file** theo hệ điều hành của bạn. Trình cài đặt sẽ **tự quét tìm Orca IDE**, tự động gỡ phiên bản tên cũ `local.antigravity-live-explorer` (nếu có) để tránh trùng 2 tab, tự bật Orca nếu chưa mở, dùng sẵn bản build `dist/` (không cần Node.js/npm), hiển thị rõ danh sách quyền `trusted-worker` để bạn xác nhận `[Y/n]`, cài thẳng vào Orca và mở sẵn panel **Agent Live**:
+---
 
-* **Windows:** Click đúp vào **[`install.bat`](./install.bat)** (hoặc chạy `install.bat` trong PowerShell/CMD).
-* **macOS / Linux:** Mở Terminal trong thư mục vừa tải và chạy:
+## Key Features
+
+1. **`Files` Tab — Review Cockpit, Clean CRUD & Active Files Dock**
+   * **Fixed Bottom Active Files Dock (Zero-CLS):** Vertically lists active files in real time with **`C` / `R` / `U` / `D` / `M`** badges, truncated parent paths, active agent attribution, and resizable height (`64px`–`50%`).
+   * **Monochrome Orca-Native UI (Light & Dark Theme Parity):** Thin monochrome outline SVG icons (`1.4px`, `fill="none"`) and clean semantic CRUD highlights:
+     * **`C` (Create):** Soft green tint + shimmer + `Create`.
+     * **`R` (Read):** Soft blue tint + subtle `1.5px` scan line + `Read`.
+     * **`U` (Update/Edit):** Soft terracotta tint + shimmer + `Edit`.
+     * **`D` (Delete):** Soft red tint + strikethrough filename + `Del`.
+   * **Review Cockpit (`Changed Only` + `+A -D` + `Copy Changed`):** Tracks `git status --porcelain` and `git diff --numstat` (watching `.git/HEAD` and `.git/index`), lets you filter modified files, copy relative/absolute paths (`Click` / `Shift+Click`), open directly in Orca Editor, or inspect diffs.
+   * **Guarded Paths Protection:** Highlights sensitive files (`.env*`, `migrations/**`, `package.json`, `*.pem`, `*.key`) with red indicators and optional alerts.
+
+2. **`Agents` Tab — Concurrent Multi-CLI & `1..N` Subagent Monitor**
+   * Displays a dedicated **Follow Code** card per active agent with monochrome provider badges (`Antigravity` / `Claude` / `Codex`), model name, per-agent `Ctx/Max` telemetry, live status LED, reasoning summary, and latest terminal output.
+   * **Lazy Shiki Syntax Highlighting:** Loads `github-light-default` / `github-dark-default` and 15 language grammars on demand, synced automatically with Orca's active theme.
+   * **Auto-Follow & Safe 2-Step Git Revert:** Streams edits to the bottom, locks the current file when Follow is paused, and supports 2-step confirmed `git checkout` revert.
+
+3. **`Timeline`, Quick Settings (`⚙`) & Model-Aware Context Ribbon**
+   * **Model-Aware Context Window & Smart `/compact` Alert:** Automatically detects context ceilings by model family (`Gemini 2.0/2.5/3/4` = `1M`, `Gemini 1.5 Pro` = `2M`, `Claude` = `200k`/`1M`, `GPT-5/Codex` = `400k`), rendering compact `Ctx 302k/1M` with yellow/red milestone tick marks and detailed hover tooltips.
+   * **Quick Settings Popover (`⚙`):** Toggle individual **`CLI Sources`** (`Antigravity` / `Claude Code` / `Codex`), switch `/compact` alerts (`Auto` or `200k / 350k / 450k / 750k`), override model max context (`Auto / 200k / 1M / 2M`), configure notifications, 2-note Web Audio chimes, and guarded paths.
+
+---
+
+## Installation
+
+### Option 1: 1-Click Auto-Installer (Recommended — No Node.js Required)
+
+Download the latest clean release archive (`agent-live-explorer-vX.Y.Z.zip` or `.tar.gz`) from [GitHub Releases](https://github.com/LeLong0606/agent-live-explorer/releases), extract it, and run **one file**:
+
+* **Windows:** Double-click **`install.bat`** (or run `install.bat` in PowerShell / CMD).
+* **macOS / Linux:**
   ```bash
   chmod +x install.sh && ./install.sh
   ```
 
-### Các tùy chọn dòng lệnh của trình cài đặt
+The installer automatically locates Orca IDE (`PATH`, standard installation directories, or Windows Registry), removes any legacy `local.antigravity-live-explorer` install, stages a minimal 27-entry runtime bundle (staying well under Orca's 2,000-entry limit), prints Orca's exact permission grants for your `[Y/n]` confirmation, installs the plugin, and opens the **Agent Live** panel.
 
-| Cờ (Windows / macOS / Linux) | Tác dụng |
-|---|---|
-| *(mặc định, không cờ)* | Cài đặt chuẩn vào Orca (`orca plugin install`) — **xóa thư mục tải về plugin vẫn chạy bình thường**. |
-| `--dev` | Nạp chế độ phát triển (`orca plugin dev load`) — liên kết trực tiếp thư mục source để tự reload khi sửa code. |
-| `--uninstall` | Gỡ sạch plugin khỏi Orca (tự nhận diện bản chuẩn hay `--dev`). |
-| `--check-only` | Chỉ quét tìm Orca IDE và kiểm tra môi trường (`dist/`, Orca Runtime), không ghi thay đổi. |
-| `--orca-path <path>` | Chỉ định thủ công đường dẫn cài đặt Orca nếu bạn cài vào ổ đĩa tùy chỉnh (vd. `D:\Apps\Orca`). |
-| `--help` | Hiển thị hướng dẫn các cờ hỗ trợ. |
+#### Installer CLI Flags
 
-> **Mẹo cài nhanh 1 dòng (nếu đã có `orca` trong `PATH` và quyền truy cập repo):**
-> ```powershell
-> orca plugin install LeLong0606/agent-live-explorer
-> ```
+| Flag (Windows / macOS / Linux) | Description |
+| --- | --- |
+| *(default, no flags)* | Standard install (`orca plugin install`) — safe to delete the extracted folder afterward. |
+| `--dev` | Developer mode (`orca plugin dev load`) — links directly to the source directory with live reload. |
+| `--uninstall` | Cleanly removes the plugin from Orca (auto-detects standard vs `--dev`). |
+| `--check-only` | Scans for Orca IDE and checks environment readiness without modifying anything. |
+| `--orca-path <path>` | Explicitly points to a custom Orca installation directory or CLI binary. |
+| `--help` | Prints usage instructions. |
 
-## Cài đặt thủ công cho lập trình viên (Dev)
+### Option 2: 1-Line Orca CLI Install
 
-```powershell
-# 1. Cài dependencies và build
+If `orca` is already in your `PATH`:
+
+```bash
+orca plugin install LeLong0606/agent-live-explorer
+```
+
+### Option 3: Manual Developer Setup
+
+```bash
+git clone https://github.com/LeLong0606/agent-live-explorer.git
+cd agent-live-explorer
 npm install
 npm run build
 
-# 2. Kiểm tra tính hợp lệ của manifest
-orca plugin validate "F:\Agent Live Explorer"
-
-# 3. Nạp plugin vào Orca Desktop ở chế độ phát triển
-orca plugin dev load "F:\Agent Live Explorer"
+# Validate manifest and load in dev mode
+orca plugin validate .
+orca plugin dev load .
 orca plugin open local.agent-live-explorer --panel live-explorer
 ```
 
-*(Lưu ý: khi nạp lần đầu, Orca sẽ in ra fingerprint và yêu cầu xác nhận `--approve <fingerprint>` cho quyền `trusted-worker`.)*
+*(On first load, Orca prints an approval fingerprint and asks you to re-run with `--approve <fingerprint>` for `trusted-worker` permissions.)*
 
-## Kiểm thử & Phát triển
+---
 
-```powershell
-npm run typecheck   # Kiểm tra kiểu TypeScript (strict)
-npm run test        # Chạy bộ unit test Vitest (Antigravity + Claude Code + Codex + Installer)
-npm run build       # Build dist/panel.html và dist/worker.js
+## Development & Testing
+
+```bash
+npm run typecheck   # Strict TypeScript check (works with or without .orca/types/)
+npm run test        # Run Vitest unit, multi-provider, installer, and hygiene suites
+npm run build       # Build dist/panel.html and dist/worker.js
+npm run package     # Create clean release archive + SHA256SUMS.txt
 ```
 
-## Khắc phục sự cố trên Windows
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for architecture details and guidelines on adding new CLI provider adapters.
 
-* **Không thấy file sáng khi Agent chạy:** Đảm bảo workspace đang mở trong Orca trùng với thư mục làm việc của CLI bạn đang dùng (`~/.gemini/antigravity-cli/brain`, `~/.claude/projects`, hoặc `~/.codex/sessions`), và nguồn tương ứng đang bật trong `⚙ -> CLI Sources`.
-* **Không thấy tab panel:** Chạy `orca plugin list` để kiểm tra `local.agent-live-explorer` đã được `enable` và `approve` chưa.
+---
+
+## Troubleshooting
+
+* **Files do not highlight when an agent runs:** Ensure the workspace open in Orca matches your CLI's working directory and that the relevant provider is enabled under `⚙ -> CLI Sources`.
+* **Panel tab does not appear:** Run `orca plugin list` to confirm `local.agent-live-explorer` is `running` and approved.
+* **Custom Orca install directory:** Run `install.bat --orca-path "C:\Path\To\Orca"` (Windows) or `./install.sh --orca-path /path/to/orca` (macOS/Linux).
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

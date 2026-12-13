@@ -218,10 +218,10 @@ export function AgentLiveCard({
           />
         ) : (
           <div className="ag-empty-card">
-            <strong>{agent.role} đang sẵn sàng</strong>
+            <strong>{agent.role} is ready</strong>
             <span style={{ fontSize: 11 }}>
               {agent.model ? `Model: ${agent.model} · ` : ''}
-              Chưa có thao tác file nào trong lượt này.
+              No file activity in this turn yet.
             </span>
           </div>
         )}

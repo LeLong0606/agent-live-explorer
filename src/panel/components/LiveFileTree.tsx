@@ -337,7 +337,7 @@ export function LiveFileTree({
   if (tree.length === 0) {
     return (
       <div className="ag-empty-card">
-        <span>Chưa có workspace nào đang mở hoặc thư mục trống.</span>
+        <span>No workspace open or directory is empty.</span>
       </div>
     );
   }

@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **Agent Live Explorer** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.6.0] - 2026-12-13
+
+### Added
+- **International Open-Source Standard:** 100% English UI copy, CLI installer messages, and documentation (`README.md`, `LICENSE` MIT, `SECURITY.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, GitHub Issue Forms).
+- **Standalone TypeScript & Cross-OS CI:** Ambient fallback typings under `types/orca*/` so `npm run typecheck`, `npm run test`, and `npm run build` succeed without requiring local `.orca/types/`.
+- **GitHub Actions CI & Release Workflows:** Automated test matrix across `ubuntu-latest`, `macos-latest`, and `windows-latest` + `shellcheck install.sh`, plus automated clean release packaging (`scripts/package-release.mjs` producing `.zip`, `.tar.gz`, and `SHA256SUMS.txt`).
+- **Automated Hygiene Gate (`tests/hygiene/oss-hygiene.test.ts`):** Prevents non-English regressions or accidental personal machine paths from entering the repository.
+
+### Fixed
+- **Installer 2,000-Entry Limit:** Production installs (`install.bat` / `./install.sh`) now stage only the minimal runtime bundle (`orca-plugin.json`, `package.json`, `dist/` — ~27 entries) in a temporary folder so `node_modules/` never trips Orca's 2,000-entry install cap.
+
+## [0.5.0] - 2026-12-13
+
+### Added
+- **Rebrand to `Agent Live Explorer` (`local.agent-live-explorer`):** Expanded from single-agent to unified multi-CLI monitoring for **Antigravity CLI**, **Claude Code**, and **OpenAI Codex CLI**.
+- **Claude Code Adapter (`~/.claude/projects/`):** Workspace matching via `cwd`/`file_path`, accurate Anthropic context accounting (`input + cache_read + cache_creation`), streaming deduplication (`message.id`, `tool_use.id`), `Bash` command tracking, `thinking`, and subagents.
+- **OpenAI Codex Adapter (`~/.codex/sessions/`):** Workspace matching via `session_meta.cwd`, accurate OpenAI context accounting (`Ctx = input_tokens`), `apply_patch` (`Add` / `Update` / `Delete` / `Move`) parsing, shell logs, and `agent_reasoning`.
+- **Multi-Provider Panel UI:** Monochrome provider badges (`Antigravity` / `Claude` / `Codex`) and per-provider `CLI Sources` toggles in Quick Settings.
+- **Installer Auto-Migration:** Automatically removes legacy `local.antigravity-live-explorer` installations to prevent duplicate panels.
+
+## [0.4.3] - 2026-12-13
+
+### Added
+- **Model-Aware Context Window (`src/shared/model-context.ts`):** Automatic family detection for Gemini (`1M` / `2M`), Claude (`200k` / `1M`), and OpenAI (`128k`–`400k`), with Auto `/compact` thresholds (`250k`/`450k` for Gemini before ~500k auto-compact; `120k`/`160k` for Claude), milestone ticks on the context bar, and per-agent `Ctx/Max` display.
+
+## [0.4.2] - 2026-12-13
+
+### Added
+- **One-Click Auto-Installer (`install.bat`, `scripts/install.ps1`, `install.sh`):** Zero-Node installation using prebuilt `dist/`, multi-layer Orca CLI auto-discovery, auto-launch & runtime polling, and interactive `[Y/n]` permission approval gate.
+
+## [0.4.1] - 2026-12-13
+
+### Added
+- **Orca Light & Dark Theme Parity:** Monochrome outline SVG icon system (`1.4px`, `fill="none"`), fixed bottom resizable **Active Files Dock**, and Claude Code Clean CRUD (`C/R/U/D`) visual states.
+- **Accurate Context & Cache Telemetry:** Fixed `Ctx = input + cache_read`, `Cache Hit %`, and cross-workspace telemetry isolation (`workspaceAffinity`).
+
+## [0.4.0] - 2026-12-13
+
+### Added
+- **Review Cockpit (`Changed Only` + `+A -D` + `Copy Changed`):** Git diff stat integration, Quick Settings popover, Orca Status Bar live indicator, desktop notifications, Web Audio chimes, and smooth reduced-motion animations.
+
+## [0.3.0] - 2026-12-13
+
+### Added
+- **Agent-Centric Multi-Agent Monitor:** Dedicated Follow Code cards for `1..N` concurrent agents with model attribution, auto-follow scroll, lazy Shiki syntax highlighting, and 2-step Git revert.

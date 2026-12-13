@@ -15,7 +15,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'tool_start',
       toolName: 'read_file',
-      filePath: 'F:/Mod_antigravity/src/a.ts',
+      filePath: 'D:/Workspaces/sample-app/src/a.ts',
       relPath: 'src/a.ts',
       action: 'reading',
       timestamp: Date.now(),
@@ -28,7 +28,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'tool_start',
       toolName: 'edit_file',
-      filePath: 'F:/Mod_antigravity/src/b.ts',
+      filePath: 'D:/Workspaces/sample-app/src/b.ts',
       relPath: 'src/b.ts',
       action: 'writing',
       timestamp: Date.now(),
@@ -45,7 +45,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'tool_start',
       toolName: 'edit_file',
-      filePath: 'F:/Mod_antigravity/src/b.ts',
+      filePath: 'D:/Workspaces/sample-app/src/b.ts',
       relPath: 'src/b.ts',
       action: 'writing',
       timestamp: t0,
@@ -54,7 +54,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'tool_end',
       toolName: 'edit_file',
-      filePath: 'F:/Mod_antigravity/src/b.ts',
+      filePath: 'D:/Workspaces/sample-app/src/b.ts',
       relPath: 'src/b.ts',
       action: 'writing',
       timestamp: t0 + 50,
@@ -76,7 +76,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'tool_start',
       toolName: 'write_file',
-      filePath: 'F:/Mod_antigravity/src/c.ts',
+      filePath: 'D:/Workspaces/sample-app/src/c.ts',
       relPath: 'src/c.ts',
       action: 'creating',
       timestamp: Date.now(),
@@ -93,7 +93,7 @@ describe('FileStateMachine', () => {
     sm.applyEvent({
       kind: 'fs_change',
       toolName: 'fs_watch',
-      filePath: 'F:/Mod_antigravity/src/old.ts',
+      filePath: 'D:/Workspaces/sample-app/src/old.ts',
       relPath: 'src/old.ts',
       action: 'deleting',
       timestamp: Date.now(),

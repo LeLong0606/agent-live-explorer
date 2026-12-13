@@ -61,12 +61,12 @@ describe('CodexTailer', () => {
         JSON.stringify({
           timestamp: '2026-12-13T09:00:01Z',
           type: 'session_meta',
-          payload: { id: 'abc123', cwd: 'F:\\Agent Live Explorer' },
+          payload: { id: 'abc123', cwd: 'D:\\Workspaces\\Agent Live Explorer' },
         }),
         JSON.stringify({
           timestamp: '2026-12-13T09:00:02Z',
           type: 'turn_context',
-          payload: { cwd: 'F:\\Agent Live Explorer', model: 'gpt-5-codex' },
+          payload: { cwd: 'D:\\Workspaces\\Agent Live Explorer', model: 'gpt-5-codex' },
         }),
         JSON.stringify({
           timestamp: '2026-12-13T09:00:03Z',
@@ -105,7 +105,7 @@ describe('CodexTailer', () => {
     const reg = new SubagentRegistry();
     const tailer = new CodexTailer({
       sessionsDir,
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       subagentRegistry: reg,
       onEvent: (ev) => events.push(ev),
     });
@@ -140,7 +140,7 @@ describe('CodexTailer', () => {
       [
         JSON.stringify({
           type: 'session_meta',
-          payload: { cwd: 'F:\\Agent Live Explorer' },
+          payload: { cwd: 'D:\\Workspaces\\Agent Live Explorer' },
         }),
         JSON.stringify({
           type: 'response_item',
@@ -185,7 +185,7 @@ describe('CodexTailer', () => {
     const cmdStore = new CommandStore();
     const tailer = new CodexTailer({
       sessionsDir: dir,
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       subagentRegistry: reg,
       commandStore: cmdStore,
       onEvent: () => {},
@@ -209,13 +209,13 @@ describe('CodexTailer', () => {
     const errors: unknown[] = [];
     const tailer = new CodexTailer({
       sessionsDir: path.join(os.tmpdir(), 'definitely-missing-codex-dir-999999'),
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       onEvent: () => {},
       onError: (err) => errors.push(err),
     });
 
     await tailer.discoverActiveTranscripts(true);
-    await tailer.hydrateForWorkspace('F:\\Agent Live Explorer');
+    await tailer.hydrateForWorkspace('D:\\Workspaces\\Agent Live Explorer');
     await tailer.poll();
     expect(errors).toHaveLength(0);
   });

@@ -206,9 +206,9 @@ export function LiveCodeFrame({
   if (!diff) {
     return (
       <div className="ag-empty-card">
-        <span>Chưa có file nào được sửa.</span>
+        <span>No modified files yet.</span>
         <span style={{ fontSize: 11 }}>
-          Khung Live Code sẽ tự nhảy và gõ từng dòng khi Antigravity tạo mới hoặc chỉnh sửa file.
+          The Live Code frame automatically follows and streams lines whenever an agent creates or edits a file.
         </span>
       </div>
     );
@@ -350,31 +350,31 @@ export function LiveCodeFrame({
       >
         {diff.isMasked ? (
           <div className="ag-empty-card">
-            <strong>File nhạy cảm đã được che bảo vệ ({diff.relPath})</strong>
-            <span>Nội dung không được gửi qua IPC để tránh lộ secret/token.</span>
+            <strong>Sensitive file masked ({diff.relPath})</strong>
+            <span>File contents are withheld over IPC to prevent leaking secrets or tokens.</span>
             <button
               type="button"
               className="ag-btn active"
               onClick={() => onRevealMasked(diff.relPath)}
             >
-              Mở khóa xem nội dung
+              Reveal contents
             </button>
           </div>
         ) : diff.isBinary ? (
           <div className="ag-empty-card">
-            <strong>File nhị phân (Binary)</strong>
-            <span>Kích thước: {diff.sizeBytes ?? 0} bytes — bỏ qua hiển thị diff.</span>
+            <strong>Binary file</strong>
+            <span>Size: {diff.sizeBytes ?? 0} bytes — diff preview skipped.</span>
           </div>
         ) : diff.isTooLarge ? (
           <div className="ag-empty-card">
-            <strong>File quá lớn (&gt; 500KB)</strong>
+            <strong>File too large (&gt; 500 KB)</strong>
             <span>
-              Kích thước: {Math.round((diff.sizeBytes ?? 0) / 1024)} KB — bỏ qua tính diff để giữ mượt UI.
+              Size: {Math.round((diff.sizeBytes ?? 0) / 1024)} KB — diff skipped to keep the UI responsive.
             </span>
           </div>
         ) : diff.error ? (
           <div className="ag-empty-card">
-            <span>Không thể đọc file: {diff.error}</span>
+            <span>Unable to read file: {diff.error}</span>
           </div>
         ) : mode === 'full' && diff.fullContent !== undefined ? (
           diff.fullContent.split(/\r?\n/).map((line, idx) => (
@@ -386,7 +386,7 @@ export function LiveCodeFrame({
           ))
         ) : diff.hunks.length === 0 ? (
           <div className="ag-empty-card">
-            <span>Không có thay đổi nào so với bản baseline / HEAD.</span>
+            <span>No changes compared to baseline / HEAD.</span>
           </div>
         ) : (
           diff.hunks.map((hunk, hIdx) => (

@@ -54,7 +54,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
       break
     }
     default {
-      Write-Host "[WARN] Bo qua tham so khong xac dinh: $tok" -ForegroundColor Yellow
+      Write-Host "[WARN] Ignoring unrecognized argument: $tok" -ForegroundColor Yellow
     }
   }
 }
@@ -64,14 +64,14 @@ function Show-Usage {
   Write-Host 'Agent Live Explorer - Orca IDE Auto-Installer (Windows)' -ForegroundColor Cyan
   Write-Host '==============================================================' -ForegroundColor DarkGray
   Write-Host ''
-  Write-Host 'Cach dung:'
-  Write-Host '  install.bat                     Cai dat chuan vao Orca (khuyen dung - xoa thu muc tai ve van chay)'
-  Write-Host '  install.bat --dev               Cai che do Dev (lien ket truc tiep thu muc source)'
-  Write-Host '  install.bat --uninstall         Go cai dat plugin khoi Orca'
-  Write-Host '  install.bat --check-only        Chi quet tim Orca va kiem tra moi truong (khong cai dat)'
-  Write-Host '  install.bat --orca-path <path>  Chi dinh thu cong duong dan Orca.exe / orca.exe / thu muc Orca'
-  Write-Host '  install.bat --no-pause          Khong dung cho phim khi ket thuc'
-  Write-Host '  install.bat --help              Hien huong dan nay'
+  Write-Host 'Usage:'
+  Write-Host '  install.bat                     Install into Orca (recommended - safe to delete extracted folder)'
+  Write-Host '  install.bat --dev               Load in developer mode (links directly to this source folder)'
+  Write-Host '  install.bat --uninstall         Uninstall the plugin from Orca'
+  Write-Host '  install.bat --check-only        Scan for Orca and verify environment without making changes'
+  Write-Host '  install.bat --orca-path <path>  Specify custom path to Orca.exe, orca.exe, or Orca folder'
+  Write-Host '  install.bat --no-pause          Exit immediately without waiting for keypress'
+  Write-Host '  install.bat --help              Show this help message'
   Write-Host ''
 }
 
@@ -142,7 +142,7 @@ function Find-OrcaCli([string]$ExplicitPath) {
   if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
     $hit = Resolve-OrcaFromCandidate $ExplicitPath
     if ($hit) { return $hit }
-    Write-Warn "Khong tim thay orca.exe tai duong dan chi dinh: $ExplicitPath"
+    Write-Warn "orca.exe was not found at custom path: $ExplicitPath"
   }
 
   # 2. PATH lookup
@@ -201,7 +201,6 @@ function Find-OrcaCli([string]$ExplicitPath) {
 
 function Find-OrcaGuiExe([string]$OrcaCliPath) {
   if ([string]::IsNullOrWhiteSpace($OrcaCliPath)) { return $null }
-  # Typical layout: <OrcaRoot>\resources\bin\orca.exe -> <OrcaRoot>\Orca.exe
   $binDir = Split-Path -Parent $OrcaCliPath
   $resDir = Split-Path -Parent $binDir
   $rootDir = Split-Path -Parent $resDir
@@ -265,23 +264,23 @@ function Ensure-OrcaRunning([string]$OrcaCliPath) {
     return $plugins
   }
 
-  Write-Warn 'Orca Desktop chua chay. Dang thu khoi dong Orca Desktop...'
+  Write-Warn 'Orca Desktop is not running. Attempting to launch Orca Desktop...'
   $guiExe = Find-OrcaGuiExe $OrcaCliPath
   if ($guiExe) {
     Start-Process -FilePath $guiExe | Out-Null
-    Write-Step 'Dang cho Orca Desktop san sang (toi da 20 giay)...'
+    Write-Step 'Waiting for Orca Desktop runtime (up to 20s)...'
     for ($sec = 1; $sec -le 20; $sec++) {
       Start-Sleep -Seconds 1
       $plugins = Get-InstalledPlugins $OrcaCliPath
       if ($null -ne $plugins) {
-        Write-Ok "Orca Desktop da san sang sau ${sec}s."
+        Write-Ok "Orca Desktop ready after ${sec}s."
         return $plugins
       }
     }
   }
 
-  Write-Err 'Khong ket noi duoc toi Orca Desktop runtime.'
-  Write-Host '       Hay mo ung dung Orca Desktop truoc, sau do chay lai install.bat.' -ForegroundColor Yellow
+  Write-Err 'Could not connect to the Orca Desktop runtime.'
+  Write-Host '       Please open Orca Desktop first, then re-run install.bat.' -ForegroundColor Yellow
   exit 1
 }
 
@@ -291,37 +290,37 @@ function Ensure-DistReady([string]$Root) {
   $manifestPath = Join-Path $Root 'orca-plugin.json'
 
   if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    Write-Err "Khong tim thay orca-plugin.json tai: $Root"
+    Write-Err "orca-plugin.json not found in: $Root"
     exit 1
   }
 
   if ((Test-Path -LiteralPath $workerPath -PathType Leaf) -and (Test-Path -LiteralPath $panelPath -PathType Leaf)) {
-    Write-Ok 'Da co san ban build dist/ (khong can Node.js).'
+    Write-Ok 'Prebuilt dist/ bundle found (Node.js not required).'
     return
   }
 
   if ($ModeCheckOnly) {
-    Write-Warn 'Thieu thu muc dist/ (can chay npm install && npm run build).'
+    Write-Warn 'Missing dist/ build artifacts (run npm install && npm run build).'
     return
   }
 
-  Write-Warn 'Chua thay thu muc dist/. Dang kiem tra npm de tu dong build...'
+  Write-Warn 'dist/ bundle missing. Checking for npm to build automatically...'
   $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
   if (-not $npmCmd) {
-    Write-Err 'Khong co dist/ va may chua cai Node.js/npm.'
-    Write-Host '       Hay tai ban release co san dist/ hoac cai Node.js >= 20 roi chay lai.' -ForegroundColor Yellow
+    Write-Err 'dist/ is missing and Node.js/npm is not installed.'
+    Write-Host '       Download a prebuilt release archive or install Node.js >= 20 and retry.' -ForegroundColor Yellow
     exit 1
   }
 
   Push-Location -LiteralPath $Root
   try {
-    Write-Step 'Chay npm install...'
+    Write-Step 'Running npm install...'
     & npm install
-    if ($LASTEXITCODE -ne 0) { Write-Err 'npm install that bai.'; exit 1 }
-    Write-Step 'Chay npm run build...'
+    if ($LASTEXITCODE -ne 0) { Write-Err 'npm install failed.'; exit 1 }
+    Write-Step 'Running npm run build...'
     & npm run build
-    if ($LASTEXITCODE -ne 0) { Write-Err 'npm run build that bai.'; exit 1 }
-    Write-Ok 'Da build xong dist/.'
+    if ($LASTEXITCODE -ne 0) { Write-Err 'npm run build failed.'; exit 1 }
+    Write-Ok 'Built dist/ bundle successfully.'
   } finally {
     Pop-Location
   }
@@ -331,28 +330,28 @@ Write-Host ''
 Write-Host '==============================================================' -ForegroundColor DarkCyan
 Write-Host '  Agent Live Explorer - Orca IDE Auto-Installer' -ForegroundColor Cyan
 Write-Host '==============================================================' -ForegroundColor DarkCyan
-Write-Host "Thu muc plugin: $RepoRoot" -ForegroundColor DarkGray
+Write-Host "Plugin directory: $RepoRoot" -ForegroundColor DarkGray
 Write-Host ''
 
 # Step 1: Auto-discover Orca CLI
-Write-Step 'Buoc 1/5: Dang quet tim Orca IDE tren may...'
+Write-Step 'Step 1/5: Scanning for Orca IDE installation...'
 $orcaCli = Find-OrcaCli $CustomOrcaPath
 
 if (-not $orcaCli -and -not $ModeCheckOnly) {
-  Write-Warn 'Khong tu dong tim thay Orca IDE tai PATH, thu muc chuan hay Registry.'
-  $manual = Read-Host 'Dan duong dan thu muc cai Orca (hoac orca.exe), nhan Enter de huy'
+  Write-Warn 'Could not auto-detect Orca IDE in PATH, standard folders, or Registry.'
+  $manual = Read-Host 'Paste the path to your Orca folder or orca.exe (press Enter to cancel)'
   if (-not [string]::IsNullOrWhiteSpace($manual)) {
     $orcaCli = Resolve-OrcaFromCandidate $manual
   }
 }
 
 if (-not $orcaCli) {
-  Write-Err 'Khong tim thay Orca IDE tren may nay.'
-  Write-Host '       Tai Orca IDE tai: https://orca.dev' -ForegroundColor Yellow
-  Write-Host '       Hoac chay lai voi: install.bat --orca-path "D:\DuongDan\Orca"' -ForegroundColor Yellow
+  Write-Err 'Orca IDE was not found on this machine.'
+  Write-Host '       Install Orca IDE from: https://orca.dev' -ForegroundColor Yellow
+  Write-Host '       Or re-run with: install.bat --orca-path "C:\Path\To\Orca"' -ForegroundColor Yellow
   exit 1
 }
-Write-Ok "Tim thay Orca CLI: $orcaCli"
+Write-Ok "Found Orca CLI: $orcaCli"
 
 # Step 2: Check-only mode exits cleanly after reporting environment
 Ensure-DistReady $RepoRoot
@@ -362,27 +361,27 @@ if ($ModeCheckOnly) {
   if ($null -ne $listCheck) {
     $existing = $listCheck | Where-Object { $_.pluginKey -eq $PLUGIN_KEY } | Select-Object -First 1
     if ($existing) {
-      Write-Ok "Orca Runtime dang chay. Plugin hien tai: $($existing.pluginKey) $($existing.version) (status: $($existing.status), isDev: $($existing.isDev))."
+      Write-Ok "Orca Runtime is active. Installed plugin: $($existing.pluginKey) $($existing.version) (status: $($existing.status), isDev: $($existing.isDev))."
     } else {
-      Write-Ok 'Orca Runtime dang chay. Plugin chua duoc cai dat.'
+      Write-Ok 'Orca Runtime is active. Plugin is not installed yet.'
     }
   } else {
-    Write-Warn 'Orca Desktop chua mo (hoac runtime bi chan truy cap).'
+    Write-Warn 'Orca Desktop is not running (or runtime IPC is unavailable).'
   }
-  Write-Ok 'Check-only hoan tat.'
+  Write-Ok 'Check-only completed.'
   exit 0
 }
 
 # Step 3: Ensure Orca Desktop is running
-Write-Step 'Buoc 2/5: Dang kiem tra Orca Desktop runtime...'
+Write-Step 'Step 2/5: Checking Orca Desktop runtime...'
 $installedPlugins = Ensure-OrcaRunning $orcaCli
 $existingPlugin = $installedPlugins | Where-Object { $_.pluginKey -eq $PLUGIN_KEY } | Select-Object -First 1
 
 # Handle --uninstall
 if ($ModeUninstall) {
-  Write-Step "Dang go cai dat $PLUGIN_KEY..."
+  Write-Step "Uninstalling $PLUGIN_KEY..."
   if (-not $existingPlugin) {
-    Write-Warn "Plugin $PLUGIN_KEY chua duoc cai dat trong Orca."
+    Write-Warn "Plugin $PLUGIN_KEY is not currently installed in Orca."
     exit 0
   }
   if ($existingPlugin.isDev) {
@@ -392,33 +391,33 @@ if ($ModeUninstall) {
     $unRes = Invoke-OrcaRaw $orcaCli @('plugin', 'uninstall', $PLUGIN_KEY)
   }
   if ($unRes.ExitCode -ne 0) {
-    Write-Err "Go cai dat that bai (exit $($unRes.ExitCode)):"
+    Write-Err "Uninstall failed (exit $($unRes.ExitCode)):"
     Write-Host $unRes.Output
     exit $unRes.ExitCode
   }
-  Write-Ok "Da go sach plugin $PLUGIN_KEY khoi Orca."
+  Write-Ok "Uninstalled $PLUGIN_KEY from Orca."
   exit 0
 }
 
 # Step 4: Validate manifest and enable plugin system
-Write-Step 'Buoc 3/5: Kiem tra hop le manifest & bat he thong plugin Orca...'
+Write-Step 'Step 3/5: Validating manifest & enabling Orca plugin system...'
 $valRes = Invoke-OrcaRaw $orcaCli @('plugin', 'validate', $RepoRoot)
 if ($valRes.ExitCode -ne 0) {
-  Write-Err 'Manifest orca-plugin.json khong hop le:'
+  Write-Err 'Manifest validation failed for orca-plugin.json:'
   Write-Host $valRes.Output
   exit $valRes.ExitCode
 }
-Write-Ok 'Manifest orca-plugin.json hop le.'
+Write-Ok 'Manifest orca-plugin.json is valid.'
 
 $sysRes = Invoke-OrcaRaw $orcaCli @('plugin', 'system', 'on')
 if ($sysRes.ExitCode -ne 0) {
-  Write-Warn "Khong bat duoc plugin system tu dong (exit $($sysRes.ExitCode)), tiep tuc thu cai..."
+  Write-Warn "Could not enable plugin system automatically (exit $($sysRes.ExitCode)); continuing..."
 }
 
 # Auto-clean legacy plugin (local.antigravity-live-explorer) to avoid duplicate panels in Orca
 $legacyPlugin = $installedPlugins | Where-Object { $_.pluginKey -eq $LEGACY_PLUGIN_KEY } | Select-Object -First 1
 if ($legacyPlugin) {
-  Write-Warn "Phat hien phien ban cu ($LEGACY_PLUGIN_KEY) -> dang tu dong go bo de tranh trung lap..."
+  Write-Warn "Detected legacy plugin ($LEGACY_PLUGIN_KEY) -> removing automatically to avoid duplicates..."
   if ($legacyPlugin.isDev) {
     $legacyTarget = if ($legacyPlugin.source -and $legacyPlugin.source.path) { [string]$legacyPlugin.source.path } else { $RepoRoot }
     $null = Invoke-OrcaRaw $orcaCli @('plugin', 'dev', 'unload', $legacyTarget)
@@ -430,10 +429,10 @@ if ($legacyPlugin) {
 # Resolve mode conflict if already installed in opposite mode (dev vs production)
 if ($existingPlugin) {
   if ($ModeDev -and -not $existingPlugin.isDev) {
-    Write-Warn 'Phat hien ban cai chuan dang ton tai -> go ban cu truoc khi chuyen sang --dev...'
+    Write-Warn 'Existing standard install detected -> removing before switching to --dev...'
     $null = Invoke-OrcaRaw $orcaCli @('plugin', 'uninstall', $PLUGIN_KEY)
   } elseif (-not $ModeDev -and $existingPlugin.isDev) {
-    Write-Warn 'Phat hien ban --dev dang ton tai -> go ban --dev truoc khi cai ban chuan...'
+    Write-Warn 'Existing --dev load detected -> unloading before standard install...'
     $devTarget = if ($existingPlugin.source -and $existingPlugin.source.path) { [string]$existingPlugin.source.path } else { $RepoRoot }
     $null = Invoke-OrcaRaw $orcaCli @('plugin', 'dev', 'unload', $devTarget)
   }
@@ -459,8 +458,8 @@ try {
 
   $actionArgs = if ($ModeDev) { @('plugin', 'dev', 'load', $installTarget, '--json') } else { @('plugin', 'install', $installTarget, '--json') }
   $initialArgs = if (-not [string]::IsNullOrWhiteSpace($ExplicitApprove)) { $actionArgs + @('--approve', $ExplicitApprove) } else { $actionArgs }
-  $modeLabel = if ($ModeDev) { 'Che do Dev (dev load)' } else { 'Che do Chuan (install)' }
-  Write-Step "Buoc 4/5: Dang cai dat plugin [$modeLabel]..."
+  $modeLabel = if ($ModeDev) { 'Developer mode (dev load)' } else { 'Standard mode (install)' }
+  Write-Step "Step 4/5: Installing plugin [$modeLabel]..."
 
   $instRes = Invoke-OrcaRaw $orcaCli $initialArgs
 
@@ -475,12 +474,12 @@ try {
 
     Write-Host ''
     Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
-    Write-Host '  ORCA YEU CAU XAC NHAN CAP QUYEN CHO PLUGIN (TRUSTED-WORKER)' -ForegroundColor Yellow
+    Write-Host '  ORCA REQUIRES APPROVAL FOR THIS PLUGIN (TRUSTED-WORKER)' -ForegroundColor Yellow
     Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
     if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.grants) {
       $grants = $errJson.error.data.grants
       if ($grants.executionDescription) {
-        Write-Host "  * Thuc thi: $($grants.executionDescription)"
+        Write-Host "  * Execution: $($grants.executionDescription)"
       }
       if ($grants.capabilities) {
         foreach ($cap in $grants.capabilities) {
@@ -497,23 +496,23 @@ try {
     Write-Host ''
 
     if (-not $fingerprint) {
-      Write-Err 'Khong trich xuat duoc ma approval fingerprint tu Orca.'
+      Write-Err 'Could not extract approval fingerprint from Orca output.'
       exit 1
     }
 
-    $confirm = Read-Host 'Ban co dong y cap cac quyen tren va cai dat plugin vao Orca? [Y/n]'
+    $confirm = Read-Host 'Approve these permissions and install the plugin into Orca? [Y/n]'
     if ($confirm -match '^(?i)(n|no)$') {
-      Write-Warn 'Da huy cai dat theo yeu cau. Khong co thay doi nao duoc ghi.'
+      Write-Warn 'Installation cancelled. No changes were made.'
       exit 0
     }
 
-    Write-Step 'Dang xac nhan quyen & hoan tat cai dat...'
+    Write-Step 'Approving permissions and completing installation...'
     $approveArgs = $actionArgs + @('--approve', $fingerprint)
     $instRes = Invoke-OrcaRaw $orcaCli $approveArgs
   }
 
   if ($instRes.ExitCode -ne 0) {
-    Write-Err "Cai dat plugin that bai (exit $($instRes.ExitCode)):"
+    Write-Err "Plugin installation failed (exit $($instRes.ExitCode)):"
     Write-Host $instRes.Output
     exit $instRes.ExitCode
   }
@@ -523,17 +522,17 @@ try {
   }
 }
 
-Write-Ok "Da cai dat thanh cong $PLUGIN_KEY vao Orca IDE!"
+Write-Ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
 # Step 6: Open plugin panel in Orca right sidebar
-Write-Step 'Buoc 5/5: Dang mo panel Agent Live trong Orca...'
+Write-Step 'Step 5/5: Opening the Agent Live panel in Orca...'
 $openRes = Invoke-OrcaRaw $orcaCli @('plugin', 'open', $PLUGIN_KEY, '--panel', $PANEL_ID)
 if ($openRes.ExitCode -eq 0) {
-  Write-Ok 'Panel "Agent Live" da duoc mo san o thanh ben phai Orca.'
+  Write-Ok 'Panel "Agent Live" is now open in the Orca right sidebar.'
 } else {
-  Write-Warn 'Plugin da cai xong. Hay mo 1 workspace trong Orca va chon tab "Agent Live" o sidebar ben phai.'
+  Write-Warn 'Plugin installed. Open any workspace in Orca and select the "Agent Live" tab in the right sidebar.'
 }
 
 Write-Host ''
-Write-Ok 'HOAN TAT CAI DAT! Ban co the dong cua so nay.'
+Write-Ok 'INSTALLATION COMPLETE! You may close this window.'
 exit 0

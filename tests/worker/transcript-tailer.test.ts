@@ -32,7 +32,7 @@ describe('TranscriptTailer', () => {
     const events: NormalizedToolEvent[] = [];
     const tailer = new TranscriptTailer({
       brainDir: dir,
-      getWorkspaceRoot: () => 'F:/Mod_antigravity',
+      getWorkspaceRoot: () => 'D:/Workspaces/sample-app',
       onEvent: (ev) => events.push(ev),
     });
     tailer.setActiveFileForTest(transcript, 0);
@@ -41,7 +41,7 @@ describe('TranscriptTailer', () => {
     const line1 = JSON.stringify({
       step_index: 1,
       status: 'DONE',
-      tool_calls: [{ name: 'read_file', args: { Path: 'F:\\Mod_antigravity\\src\\a.ts' } }],
+      tool_calls: [{ name: 'read_file', args: { Path: 'D:\\Workspaces\\sample-app\\src\\a.ts' } }],
     });
     await fs.appendFile(transcript, line1.slice(0, 25), 'utf8');
     await tailer.poll();
@@ -84,7 +84,7 @@ describe('TranscriptTailer', () => {
           {
             name: 'edit_file',
             args: {
-              Path: 'F:\\Mod_antigravity\\src\\worker\\index.ts',
+              Path: 'D:\\Workspaces\\sample-app\\src\\worker\\index.ts',
               Target: 'old',
               Replacement: 'new',
             },
@@ -97,7 +97,7 @@ describe('TranscriptTailer', () => {
     const events: NormalizedToolEvent[] = [];
     const tailer = new TranscriptTailer({
       brainDir: dir,
-      getWorkspaceRoot: () => 'F:/Mod_antigravity',
+      getWorkspaceRoot: () => 'D:/Workspaces/sample-app',
       onEvent: (ev) => events.push(ev),
     });
     tailer.setActiveFileForTest(transcript, 0);
@@ -113,7 +113,7 @@ describe('TranscriptTailer', () => {
     const dir = await makeTempDir();
     const transcript = path.join(dir, 'transcript.jsonl');
     const wrappedPath = JSON.stringify(
-      'C:\\Users\\LONG\\Downloads\\[EroVNS]Agent17\\game\\script_version.txt'
+      'C:\\Users\\dev\\projects\\[demo]sample-app\\game\\script_version.txt'
     );
 
     await fs.writeFile(
@@ -129,7 +129,7 @@ describe('TranscriptTailer', () => {
     const events: NormalizedToolEvent[] = [];
     const tailer = new TranscriptTailer({
       brainDir: dir,
-      getWorkspaceRoot: () => 'C:\\Users\\LONG\\Downloads\\[EroVNS]Agent17',
+      getWorkspaceRoot: () => 'C:\\Users\\dev\\projects\\[demo]sample-app',
       onEvent: (ev) => events.push(ev),
     });
     tailer.setActiveFileForTest(transcript, 0);
@@ -177,7 +177,7 @@ describe('TranscriptTailer', () => {
         input_tokens: 2500,
         cache_read_tokens: 80000,
         output_tokens: 400,
-        tool_calls: [{ name: 'read_file', args: { Path: 'F:\\Mod_antigravity\\src\\index.ts' } }],
+        tool_calls: [{ name: 'read_file', args: { Path: 'D:\\Workspaces\\sample-app\\src\\index.ts' } }],
       }) + '\n',
       'utf8'
     );
@@ -200,12 +200,12 @@ describe('TranscriptTailer', () => {
     const reg = new SubagentRegistry();
     const tailer = new TranscriptTailer({
       brainDir: brain,
-      getWorkspaceRoot: () => 'F:/Mod_antigravity',
+      getWorkspaceRoot: () => 'D:/Workspaces/sample-app',
       subagentRegistry: reg,
       onEvent: () => {},
     });
 
-    await tailer.hydrateForWorkspace('F:/Mod_antigravity');
+    await tailer.hydrateForWorkspace('D:/Workspaces/sample-app');
 
     const metrics = reg.getTokenMetrics();
     expect(metrics.contextTokens).toBe(82500);
@@ -244,7 +244,7 @@ describe('TranscriptTailer', () => {
           status: 'DONE',
           model: 'gemini-4-neon-high',
           tool_calls: [
-            { name: 'read_file', args: { Path: 'F:\\Mod_antigravity\\src\\a.ts' } },
+            { name: 'read_file', args: { Path: 'D:\\Workspaces\\sample-app\\src\\a.ts' } },
             {
               name: 'run_command',
               args: { CommandLine: 'npm test', toolSummary: 'Run unit tests' },
@@ -272,7 +272,7 @@ describe('TranscriptTailer', () => {
     const cmdStore = new CommandStore();
     const tailer = new TranscriptTailer({
       brainDir: dir,
-      getWorkspaceRoot: () => 'F:/Mod_antigravity',
+      getWorkspaceRoot: () => 'D:/Workspaces/sample-app',
       subagentRegistry: reg,
       commandStore: cmdStore,
       onEvent: () => {},

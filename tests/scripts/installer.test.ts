@@ -103,7 +103,7 @@ describe('One-Click Orca IDE Auto-Installer', () => {
       );
 
       expect(out).toContain(fakeOrcaExe);
-      expect(out).toContain('Check-only hoan tat.');
+      expect(out).toContain('Check-only completed.');
     } finally {
       fs.rmSync(fakeRoot, { recursive: true, force: true });
     }

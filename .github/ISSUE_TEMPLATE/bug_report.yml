@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Agent Live Explorer
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting an issue! Please include the details below so we can reproduce and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: checkboxes
+    id: providers
+    attributes:
+      label: Affected CLI Provider(s)
+      options:
+        - label: Antigravity CLI
+        - label: Claude Code
+        - label: OpenAI Codex CLI
+        - label: Installer (install.bat / install.sh)
+  - type: input
+    id: versions
+    attributes:
+      label: Plugin & Orca Versions
+      placeholder: "e.g., Agent Live Explorer v0.6.0, Orca Desktop 1.4.x"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open workspace in Orca
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (orca plugin logs)
+      description: Please remove any personal paths or secrets before pasting.
+      render: shell

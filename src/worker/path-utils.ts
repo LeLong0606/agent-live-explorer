@@ -2,7 +2,7 @@ import path from 'node:path';
 
 /**
  * Normalizes a filesystem path to a canonical forward-slash form with
- * an uppercase Windows drive letter (e.g. `F:/Mod_antigravity/src/app.ts`).
+ * an uppercase Windows drive letter (e.g. `D:/Workspaces/sample-app/src/app.ts`).
  */
 export function normalizeWindowsPath(inputPath: string): string {
   const resolved = path.win32.resolve(inputPath);

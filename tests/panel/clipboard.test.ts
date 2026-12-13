@@ -3,11 +3,11 @@ import { formatAbsolutePath } from '../../src/panel/utils/clipboard.ts';
 
 describe('formatAbsolutePath', () => {
   it('joins Windows workspaceRoot and POSIX relPath with backslashes', () => {
-    expect(formatAbsolutePath('F:\\Mod_antigravity\\', 'src/panel/App.tsx')).toBe(
-      'F:\\Mod_antigravity\\src\\panel\\App.tsx'
+    expect(formatAbsolutePath('D:\\Workspaces\\sample-app\\', 'src/panel/App.tsx')).toBe(
+      'D:\\Workspaces\\sample-app\\src\\panel\\App.tsx'
     );
-    expect(formatAbsolutePath('C:/Users/LONG/proj', 'web/src/index.ts')).toBe(
-      'C:\\Users\\LONG\\proj\\web\\src\\index.ts'
+    expect(formatAbsolutePath('C:/Users/dev/proj', 'web/src/index.ts')).toBe(
+      'C:\\Users\\dev\\proj\\web\\src\\index.ts'
     );
   });
 

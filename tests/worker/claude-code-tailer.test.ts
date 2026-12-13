@@ -25,7 +25,7 @@ afterEach(async () => {
 describe('ClaudeCodeTailer', () => {
   it('matches workspace via cwd with spaces on Windows and filters out other workspaces', async () => {
     const projectsDir = await makeTempDir();
-    const projSlug = path.join(projectsDir, 'F--Agent-Live-Explorer');
+    const projSlug = path.join(projectsDir, 'D--Workspaces-Agent-Live-Explorer');
     const otherSlug = path.join(projectsDir, 'E--Other-Repo');
     await fs.mkdir(projSlug, { recursive: true });
     await fs.mkdir(otherSlug, { recursive: true });
@@ -37,7 +37,7 @@ describe('ClaudeCodeTailer', () => {
       matchFile,
       JSON.stringify({
         type: 'assistant',
-        cwd: 'F:\\Agent Live Explorer',
+        cwd: 'D:\\Workspaces\\Agent Live Explorer',
         message: {
           id: 'msg_01',
           model: 'claude-sonnet-4-6',
@@ -54,7 +54,7 @@ describe('ClaudeCodeTailer', () => {
               id: 'toolu_01',
               name: 'Edit',
               input: {
-                file_path: 'F:\\Agent Live Explorer\\src\\panel\\App.tsx',
+                file_path: 'D:\\Workspaces\\Agent Live Explorer\\src\\panel\\App.tsx',
                 old_string: 'old',
                 new_string: 'new',
               },
@@ -91,7 +91,7 @@ describe('ClaudeCodeTailer', () => {
     const reg = new SubagentRegistry();
     const tailer = new ClaudeCodeTailer({
       projectsDir,
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       subagentRegistry: reg,
       onEvent: (ev) => events.push(ev),
     });
@@ -120,7 +120,7 @@ describe('ClaudeCodeTailer', () => {
     const file = path.join(dir, 'sess.jsonl');
     const line = JSON.stringify({
       type: 'assistant',
-      cwd: 'F:\\Agent Live Explorer',
+      cwd: 'D:\\Workspaces\\Agent Live Explorer',
       message: {
         id: 'msg_dup',
         model: 'claude-sonnet-4-6',
@@ -130,7 +130,7 @@ describe('ClaudeCodeTailer', () => {
             type: 'tool_use',
             id: 'toolu_same',
             name: 'Write',
-            input: { file_path: 'F:\\Agent Live Explorer\\src\\new.ts', content: 'export {};' },
+            input: { file_path: 'D:\\Workspaces\\Agent Live Explorer\\src\\new.ts', content: 'export {};' },
           },
         ],
       },
@@ -141,7 +141,7 @@ describe('ClaudeCodeTailer', () => {
     const reg = new SubagentRegistry();
     const tailer = new ClaudeCodeTailer({
       projectsDir: dir,
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       subagentRegistry: reg,
       onEvent: (ev) => events.push(ev),
     });
@@ -161,7 +161,7 @@ describe('ClaudeCodeTailer', () => {
       [
         JSON.stringify({
           type: 'assistant',
-          cwd: 'F:\\Agent Live Explorer',
+          cwd: 'D:\\Workspaces\\Agent Live Explorer',
           message: {
             id: 'msg_b1',
             model: 'claude-sonnet-4-6',
@@ -177,7 +177,7 @@ describe('ClaudeCodeTailer', () => {
         }),
         JSON.stringify({
           type: 'user',
-          cwd: 'F:\\Agent Live Explorer',
+          cwd: 'D:\\Workspaces\\Agent Live Explorer',
           message: {
             content: [
               {
@@ -197,7 +197,7 @@ describe('ClaudeCodeTailer', () => {
     const cmdStore = new CommandStore();
     const tailer = new ClaudeCodeTailer({
       projectsDir: dir,
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       subagentRegistry: reg,
       commandStore: cmdStore,
       onEvent: () => {},
@@ -216,13 +216,13 @@ describe('ClaudeCodeTailer', () => {
     const errors: unknown[] = [];
     const tailer = new ClaudeCodeTailer({
       projectsDir: path.join(os.tmpdir(), 'definitely-missing-claude-dir-999999'),
-      getWorkspaceRoot: () => 'F:\\Agent Live Explorer',
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
       onEvent: () => {},
       onError: (err) => errors.push(err),
     });
 
     await tailer.discoverActiveTranscripts(true);
-    await tailer.hydrateForWorkspace('F:\\Agent Live Explorer');
+    await tailer.hydrateForWorkspace('D:\\Workspaces\\Agent Live Explorer');
     await tailer.poll();
     expect(errors).toHaveLength(0);
   });

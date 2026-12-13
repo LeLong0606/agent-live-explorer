@@ -100,9 +100,9 @@ export function AgentTimeline({ agents, timeline, settings }: Props) {
       <div className="ag-timeline-list">
         {filtered.length === 0 ? (
           <div className="ag-empty-card">
-            <strong>Chưa có sự kiện nào trong Timeline</strong>
+            <strong>No timeline events yet</strong>
             <span>
-              Các lượt suy nghĩ, thao tác file, lệnh terminal và subagent mới sẽ xuất hiện theo thời gian thực.
+              Reasoning updates, file actions, terminal commands, and spawned subagents will appear here in real time.
             </span>
           </div>
         ) : (

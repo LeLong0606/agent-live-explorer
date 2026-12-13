@@ -93,7 +93,7 @@ export function ActiveFilesDock({ pinnedFiles, selectedPath, onSelect }: Props) 
       <div className="ag-dock-list">
         {pinnedFiles.length === 0 ? (
           <div className="ag-dock-empty">
-            Chờ Antigravity thao tác file (Create · Read · Update · Delete)...
+            Waiting for agent file activity (Create · Read · Update · Delete)...
           </div>
         ) : (
           pinnedFiles.map((entry) => {

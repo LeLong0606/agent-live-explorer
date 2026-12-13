@@ -29,8 +29,8 @@ describe('IpcBridge', () => {
       stateMachine: sm,
       diffEngine: new DiffEngine(),
       getWorkspaceInfo: () => ({
-        workspaceRoot: 'F:/Mod_antigravity',
-        workspaceName: 'Mod_antigravity',
+        workspaceRoot: 'D:/Workspaces/sample-app',
+        workspaceName: 'sample-app',
         branch: 'main',
         tree: [],
       }),
@@ -46,7 +46,7 @@ describe('IpcBridge', () => {
       sm.applyEvent({
         kind: 'tool_start',
         toolName: 'read_file',
-        filePath: `F:/Mod_antigravity/src/file${i}.ts`,
+        filePath: `D:/Workspaces/sample-app/src/file${i}.ts`,
         relPath: `src/file${i}.ts`,
         action: 'reading',
         timestamp: Date.now(),

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & hygiene tests
+        run: npm run test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Package clean release archive
+        run: npm run package
+
+  shellcheck:
+    name: Lint install.sh (ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify LF line endings & ShellCheck
+        run: |
+          if grep -q $'\r' install.sh; then
+            echo "install.sh contains CRLF bytes!" >&2
+            exit 1
+          fi
+          shellcheck install.sh
