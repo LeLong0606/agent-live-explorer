@@ -226,4 +226,42 @@ describe('ClaudeCodeTailer', () => {
     await tailer.poll();
     expect(errors).toHaveLength(0);
   });
+
+  it('never promotes a Claude Code subagents/*.jsonl file to Main Agent even if discovered first', async () => {
+    const projectsDir = await makeTempDir();
+    const subDir = path.join(projectsDir, 'D--Workspaces-Agent-Live-Explorer', 'sess-main', 'subagents');
+    await fs.mkdir(subDir, { recursive: true });
+
+    const subFile = path.join(subDir, 'agent-sub-1.jsonl');
+    await fs.writeFile(
+      subFile,
+      JSON.stringify({
+        type: 'assistant',
+        cwd: 'D:\\Workspaces\\Agent Live Explorer',
+        message: {
+          id: 'msg_sub_1',
+          model: 'claude-haiku-4-5',
+          usage: { input_tokens: 1500, output_tokens: 100 },
+          content: [{ type: 'thinking', thinking: 'Subagent scanning files' }],
+        },
+      }) + '\n',
+      'utf8'
+    );
+
+    const reg = new SubagentRegistry();
+    const tailer = new ClaudeCodeTailer({
+      projectsDir,
+      getWorkspaceRoot: () => 'D:\\Workspaces\\Agent Live Explorer',
+      subagentRegistry: reg,
+      onEvent: () => {},
+    });
+
+    await tailer.discoverActiveTranscripts(false);
+    await tailer.poll();
+
+    const agents = reg.getAgents();
+    expect(agents).toHaveLength(1);
+    expect(agents[0].isMain).toBe(false);
+    expect(agents[0].provider).toBe('claude-code');
+  });
 });

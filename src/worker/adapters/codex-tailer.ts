@@ -520,6 +520,10 @@ export class CodexTailer {
     if (payload.call_id) {
       if (cursor.seenCallIds.has(payload.call_id)) return;
       cursor.seenCallIds.add(payload.call_id);
+      if (cursor.seenCallIds.size > 2000) {
+        const oldest = cursor.seenCallIds.values().next().value;
+        if (oldest !== undefined) cursor.seenCallIds.delete(oldest);
+      }
     }
 
     const agent = this.subagentRegistry?.touchAgent(cursor.convId, cursor.model, 'codex');

@@ -726,6 +726,7 @@ var ClaudeCodeTailer = class {
     const output = typeof usage.output_tokens === "number" && usage.output_tokens >= 0 ? usage.output_tokens : void 0;
     return this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
       provider: "claude-code",
+      isSubagent: cursor.isSubagentFile,
       stepKey: msg?.id || parsed.uuid,
       model: msg?.model,
       inputTokens: input + cacheCreation,
@@ -778,6 +779,7 @@ var ClaudeCodeTailer = class {
     }
     let agent = parsed.message.usage ? this.recordClaudeUsage(cursor, parsed, thinkingText) : thinkingText ? this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
       provider: "claude-code",
+      isSubagent: cursor.isSubagentFile,
       model: parsed.message.model,
       thinking: thinkingText
     }) : void 0;
@@ -786,9 +788,18 @@ var ClaudeCodeTailer = class {
       if (block.id) {
         if (cursor.seenToolUseIds.has(block.id)) continue;
         cursor.seenToolUseIds.add(block.id);
+        if (cursor.seenToolUseIds.size > 2e3) {
+          const oldest = cursor.seenToolUseIds.values().next().value;
+          if (oldest !== void 0) cursor.seenToolUseIds.delete(oldest);
+        }
       }
       if (!agent) {
-        agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.message.model, "claude-code");
+        agent = this.subagentRegistry?.touchAgent(
+          cursor.convId,
+          parsed.message.model,
+          "claude-code",
+          cursor.isSubagentFile
+        );
       }
       const args = block.input && typeof block.input === "object" && !Array.isArray(block.input) ? block.input : {};
       const lowerName = block.name.toLowerCase();
@@ -834,7 +845,8 @@ var ClaudeCodeTailer = class {
               relPath,
               "Read",
               "reading",
-              "claude-code"
+              "claude-code",
+              cursor.isSubagentFile
             );
             this.onEvent({
               kind: "tool_end",
@@ -869,7 +881,8 @@ var ClaudeCodeTailer = class {
             ev.relPath,
             verb,
             ev.action,
-            "claude-code"
+            "claude-code",
+            cursor.isSubagentFile
           );
         }
         this.onEvent(ev);
@@ -1267,6 +1280,10 @@ var CodexTailer = class {
     if (payload.call_id) {
       if (cursor.seenCallIds.has(payload.call_id)) return;
       cursor.seenCallIds.add(payload.call_id);
+      if (cursor.seenCallIds.size > 2e3) {
+        const oldest = cursor.seenCallIds.values().next().value;
+        if (oldest !== void 0) cursor.seenCallIds.delete(oldest);
+      }
     }
     const agent = this.subagentRegistry?.touchAgent(cursor.convId, cursor.model, "codex");
     const lowerName = payload.name.toLowerCase();
@@ -5320,6 +5337,14 @@ var SUBAGENT_PALETTE = [
 ];
 var UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 var MAX_TIMELINE_EVENTS = 50;
+var MAX_SEEN_STEPS = 2e3;
+function addBounded(set, value, maxSize) {
+  set.add(value);
+  if (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== void 0) set.delete(oldest);
+  }
+}
 var SubagentRegistry = class {
   constructor(idleTimeoutMs = 8e3, onChange) {
     this.idleTimeoutMs = idleTimeoutMs;
@@ -5334,7 +5359,7 @@ var SubagentRegistry = class {
   mainConvIdByProvider = /* @__PURE__ */ new Map();
   subagentCounter = 0;
   timelineCounter = 0;
-  ensureAgent(convId, isMainHint = false, provider = "antigravity") {
+  ensureAgent(convId, isMainHint = false, provider = "antigravity", isSubagentHint = false) {
     const existing = this.agents.get(convId);
     if (existing) {
       if (!existing.provider) existing.provider = provider;
@@ -5344,8 +5369,8 @@ var SubagentRegistry = class {
     const recentPendingIdx = !isMainHint ? this.pendingInvokes.findIndex(
       (p) => p.provider === provider && p.parentConvId !== convId && now - p.createdAt <= 3e3
     ) : -1;
-    let isMain = isMainHint;
-    if (!this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
+    let isMain = isMainHint && !isSubagentHint;
+    if (!isSubagentHint && !this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
       isMain = true;
       this.mainConvIdByProvider.set(provider, convId);
     }
@@ -5451,8 +5476,8 @@ var SubagentRegistry = class {
   hasAgent(convId) {
     return this.agents.has(convId);
   }
-  touchAgent(convId, model, provider = "antigravity") {
-    const info = this.ensureAgent(convId, false, provider);
+  touchAgent(convId, model, provider = "antigravity", isSubagentHint = false) {
+    const info = this.ensureAgent(convId, false, provider, isSubagentHint);
     info.status = "working";
     info.lastActivityAt = Date.now();
     if (model) {
@@ -5463,7 +5488,7 @@ var SubagentRegistry = class {
   }
   recordTurnMetrics(convId, opts) {
     const provider = opts.provider ?? this.agents.get(convId)?.provider ?? "antigravity";
-    const info = this.touchAgent(convId, opts.model, provider);
+    const info = this.touchAgent(convId, opts.model, provider, opts.isSubagent ?? false);
     if (typeof opts.thinking === "string") {
       const cleaned = opts.thinking.replace(/\s+/g, " ").trim();
       if (cleaned) {
@@ -5475,7 +5500,7 @@ var SubagentRegistry = class {
       if (this.seenSteps.has(dedupKey)) {
         return info;
       }
-      this.seenSteps.add(dedupKey);
+      addBounded(this.seenSteps, dedupKey, MAX_SEEN_STEPS);
     }
     const hasTokenData = typeof opts.inputTokens === "number" || typeof opts.cacheReadTokens === "number" || typeof opts.contextTokens === "number" || typeof opts.outputTokens === "number";
     if (hasTokenData) {
@@ -5513,9 +5538,9 @@ var SubagentRegistry = class {
     this.onChange?.();
     return info;
   }
-  recordFileTouch(convId, relPath, verb = "Modified", action, provider) {
+  recordFileTouch(convId, relPath, verb = "Modified", action, provider, isSubagentHint = false) {
     const resolvedProvider = provider ?? this.agents.get(convId)?.provider ?? "antigravity";
-    const info = this.ensureAgent(convId, false, resolvedProvider);
+    const info = this.ensureAgent(convId, false, resolvedProvider, isSubagentHint);
     let set = this.touchedFilesByAgent.get(convId);
     if (!set) {
       set = /* @__PURE__ */ new Set();
@@ -5806,15 +5831,25 @@ async function activate(orca) {
   };
   const recentHookEvents = /* @__PURE__ */ new Map();
   const handleEvent = (ev) => {
-    const dedupKey = `${ev.relPath}|${ev.action}`;
-    const prev = recentHookEvents.get(dedupKey);
     const now = Date.now();
-    if (prev && prev.source !== ev.source && now - prev.at < 400) {
-      return;
-    }
-    recentHookEvents.set(dedupKey, { source: ev.source, at: now });
-    if (recentHookEvents.size > 120) {
-      recentHookEvents.clear();
+    if (ev.kind === "fs_change") {
+      const startKey = `${ev.relPath}|${ev.action}|tool_start`;
+      const endKey = `${ev.relPath}|${ev.action}|tool_end`;
+      const prevStart = recentHookEvents.get(startKey);
+      const prevEnd = recentHookEvents.get(endKey);
+      if (prevStart && now - prevStart.at < 400 || prevEnd && now - prevEnd.at < 400) {
+        return;
+      }
+    } else {
+      const dedupKey = `${ev.relPath}|${ev.action}|${ev.kind}`;
+      const prev = recentHookEvents.get(dedupKey);
+      if (prev && prev.source !== ev.source && now - prev.at < 400) {
+        return;
+      }
+      recentHookEvents.set(dedupKey, { source: ev.source, at: now });
+      if (recentHookEvents.size > 160) {
+        recentHookEvents.clear();
+      }
     }
     if (workspaceRoot && (ev.kind === "tool_start" || ev.action === "reading")) {
       void diffEngine.captureBaseline(workspaceRoot, ev.relPath);
@@ -5895,6 +5930,7 @@ async function activate(orca) {
     getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
     getSettings: () => settings,
     saveSettings: async (partial) => {
+      const prevProviders = settings.enabledProviders;
       const next = {
         ...settings,
         ...partial,
@@ -5912,6 +5948,17 @@ async function activate(orca) {
       syncStatusBar();
       const metrics = subagentRegistry.getTokenMetrics();
       void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
+      if (workspaceRoot) {
+        if (!prevProviders.antigravity && next.enabledProviders.antigravity) {
+          void tailer.hydrateForWorkspace(workspaceRoot);
+        }
+        if (!prevProviders.claudeCode && next.enabledProviders.claudeCode) {
+          void claudeTailer.hydrateForWorkspace(workspaceRoot);
+        }
+        if (!prevProviders.codex && next.enabledProviders.codex) {
+          void codexTailer.hydrateForWorkspace(workspaceRoot);
+        }
+      }
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings);
       } catch {

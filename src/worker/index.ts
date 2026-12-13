@@ -151,16 +151,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const recentHookEvents = new Map<string, { source: NormalizedToolEvent['source']; at: number }>();
 
   const handleEvent = (ev: NormalizedToolEvent) => {
-    // Prevent rapid double-flicker when OrcaHookAdapter (0ms) and JSONL tailer report the same file action
-    const dedupKey = `${ev.relPath}|${ev.action}`;
-    const prev = recentHookEvents.get(dedupKey);
     const now = Date.now();
-    if (prev && prev.source !== ev.source && now - prev.at < 400) {
-      return;
-    }
-    recentHookEvents.set(dedupKey, { source: ev.source, at: now });
-    if (recentHookEvents.size > 120) {
-      recentHookEvents.clear();
+    // Only suppress duplicate events of the same kind (or noisy fs_change right after an authoritative tool event)
+    // Never drop tool_end after tool_start across sources so stateMachine and agentModel always resolve cleanly
+    if (ev.kind === 'fs_change') {
+      const startKey = `${ev.relPath}|${ev.action}|tool_start`;
+      const endKey = `${ev.relPath}|${ev.action}|tool_end`;
+      const prevStart = recentHookEvents.get(startKey);
+      const prevEnd = recentHookEvents.get(endKey);
+      if (
+        (prevStart && now - prevStart.at < 400) ||
+        (prevEnd && now - prevEnd.at < 400)
+      ) {
+        return;
+      }
+    } else {
+      const dedupKey = `${ev.relPath}|${ev.action}|${ev.kind}`;
+      const prev = recentHookEvents.get(dedupKey);
+      if (prev && prev.source !== ev.source && now - prev.at < 400) {
+        return;
+      }
+      recentHookEvents.set(dedupKey, { source: ev.source, at: now });
+      if (recentHookEvents.size > 160) {
+        recentHookEvents.clear();
+      }
     }
 
     if (workspaceRoot && (ev.kind === 'tool_start' || ev.action === 'reading')) {
@@ -247,6 +261,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
     getSettings: () => settings,
     saveSettings: async (partial) => {
+      const prevProviders = settings.enabledProviders;
       const next: PluginSettings = {
         ...settings,
         ...partial,
@@ -264,6 +279,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       syncStatusBar();
       const metrics = subagentRegistry.getTokenMetrics();
       void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
+
+      // Immediately hydrate active transcripts for any CLI provider toggled back ON
+      if (workspaceRoot) {
+        if (!prevProviders.antigravity && next.enabledProviders.antigravity) {
+          void tailer.hydrateForWorkspace(workspaceRoot);
+        }
+        if (!prevProviders.claudeCode && next.enabledProviders.claudeCode) {
+          void claudeTailer.hydrateForWorkspace(workspaceRoot);
+        }
+        if (!prevProviders.codex && next.enabledProviders.codex) {
+          void codexTailer.hydrateForWorkspace(workspaceRoot);
+        }
+      }
+
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings as unknown as JsonValue);
       } catch {

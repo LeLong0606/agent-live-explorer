@@ -5,6 +5,14 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-13
+
+### Fixed
+- **Cross-Source Event Deduplication:** Scoped deduplication in `src/worker/index.ts` by `ev.kind` so JSONL `tool_end` events carrying `agentModel` and diff previews are never dropped after an Orca Hook `tool_start`.
+- **CLI Source Toggle Hydration:** Re-enabling a provider under `Settings -> CLI Sources` now immediately hydrates active transcripts for that provider.
+- **Claude Code Subagent Attribution:** Transcript files under `subagents/*.jsonl` now explicitly register with `isSubagent: true` so they never claim the Main Agent slot on startup races.
+- **Bounded Deduplication Sets:** Capped `seenSteps`, `seenToolUseIds`, and `seenCallIds` at 2,000 entries for long-running sessions.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

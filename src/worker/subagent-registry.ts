@@ -39,6 +39,15 @@ type PendingInvoke = {
 };
 
 const MAX_TIMELINE_EVENTS = 50;
+const MAX_SEEN_STEPS = 2000;
+
+function addBounded(set: Set<string>, value: string, maxSize: number): void {
+  set.add(value);
+  if (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
 
 export class SubagentRegistry {
   private readonly agents = new Map<string, AgentInfo>();
@@ -59,7 +68,8 @@ export class SubagentRegistry {
   ensureAgent(
     convId: string,
     isMainHint = false,
-    provider: AgentProvider = 'antigravity'
+    provider: AgentProvider = 'antigravity',
+    isSubagentHint = false
   ): AgentInfo {
     const existing = this.agents.get(convId);
     if (existing) {
@@ -78,8 +88,8 @@ export class SubagentRegistry {
         )
       : -1;
 
-    let isMain = isMainHint;
-    if (!this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
+    let isMain = isMainHint && !isSubagentHint;
+    if (!isSubagentHint && !this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
       isMain = true;
       this.mainConvIdByProvider.set(provider, convId);
     }
@@ -207,9 +217,10 @@ export class SubagentRegistry {
   touchAgent(
     convId: string,
     model?: string,
-    provider: AgentProvider = 'antigravity'
+    provider: AgentProvider = 'antigravity',
+    isSubagentHint = false
   ): AgentInfo {
-    const info = this.ensureAgent(convId, false, provider);
+    const info = this.ensureAgent(convId, false, provider, isSubagentHint);
     info.status = 'working';
     info.lastActivityAt = Date.now();
     if (model) {
@@ -223,6 +234,7 @@ export class SubagentRegistry {
     convId: string,
     opts: {
       provider?: AgentProvider;
+      isSubagent?: boolean;
       stepIndex?: number;
       stepKey?: string;
       model?: string;
@@ -234,7 +246,7 @@ export class SubagentRegistry {
     }
   ): AgentInfo {
     const provider = opts.provider ?? this.agents.get(convId)?.provider ?? 'antigravity';
-    const info = this.touchAgent(convId, opts.model, provider);
+    const info = this.touchAgent(convId, opts.model, provider, opts.isSubagent ?? false);
 
     if (typeof opts.thinking === 'string') {
       const cleaned = opts.thinking.replace(/\s+/g, ' ').trim();
@@ -254,7 +266,7 @@ export class SubagentRegistry {
       if (this.seenSteps.has(dedupKey)) {
         return info;
       }
-      this.seenSteps.add(dedupKey);
+      addBounded(this.seenSteps, dedupKey, MAX_SEEN_STEPS);
     }
 
     const hasTokenData =
@@ -315,10 +327,11 @@ export class SubagentRegistry {
     relPath: string,
     verb = 'Modified',
     action?: FileActivityState,
-    provider?: AgentProvider
+    provider?: AgentProvider,
+    isSubagentHint = false
   ): void {
     const resolvedProvider = provider ?? this.agents.get(convId)?.provider ?? 'antigravity';
-    const info = this.ensureAgent(convId, false, resolvedProvider);
+    const info = this.ensureAgent(convId, false, resolvedProvider, isSubagentHint);
     let set = this.touchedFilesByAgent.get(convId);
     if (!set) {
       set = new Set<string>();

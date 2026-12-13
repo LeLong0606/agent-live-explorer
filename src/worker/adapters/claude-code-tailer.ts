@@ -377,6 +377,7 @@ export class ClaudeCodeTailer {
 
     return this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
       provider: 'claude-code',
+      isSubagent: cursor.isSubagentFile,
       stepKey: msg?.id || parsed.uuid,
       model: msg?.model,
       inputTokens: input + cacheCreation,
@@ -441,6 +442,7 @@ export class ClaudeCodeTailer {
       : thinkingText
         ? this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
             provider: 'claude-code',
+            isSubagent: cursor.isSubagentFile,
             model: parsed.message.model,
             thinking: thinkingText,
           })
@@ -451,10 +453,19 @@ export class ClaudeCodeTailer {
       if (block.id) {
         if (cursor.seenToolUseIds.has(block.id)) continue;
         cursor.seenToolUseIds.add(block.id);
+        if (cursor.seenToolUseIds.size > 2000) {
+          const oldest = cursor.seenToolUseIds.values().next().value;
+          if (oldest !== undefined) cursor.seenToolUseIds.delete(oldest);
+        }
       }
 
       if (!agent) {
-        agent = this.subagentRegistry?.touchAgent(cursor.convId, parsed.message.model, 'claude-code');
+        agent = this.subagentRegistry?.touchAgent(
+          cursor.convId,
+          parsed.message.model,
+          'claude-code',
+          cursor.isSubagentFile
+        );
       }
 
       const args =
@@ -510,7 +521,8 @@ export class ClaudeCodeTailer {
               relPath,
               'Read',
               'reading',
-              'claude-code'
+              'claude-code',
+              cursor.isSubagentFile
             );
             this.onEvent({
               kind: 'tool_end',
@@ -553,7 +565,8 @@ export class ClaudeCodeTailer {
             ev.relPath,
             verb,
             ev.action,
-            'claude-code'
+            'claude-code',
+            cursor.isSubagentFile
           );
         }
         this.onEvent(ev);
