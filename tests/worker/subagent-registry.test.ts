@@ -79,11 +79,23 @@ describe('SubagentRegistry', () => {
     const metrics = reg.getTokenMetrics();
     // contextTokens = latest inputTokens (15500) + latest cacheReadTokens (10000)
     expect(metrics.contextTokens).toBe(25500);
+    expect(metrics.activeModel).toBe('gemini-3-pro');
     expect(metrics.latestCacheReadTokens).toBe(10000);
     expect(metrics.cacheHitPct).toBe(39);
     expect(metrics.cacheReadTokens).toBe(18000);
     expect(metrics.outputTokens).toBe(750);
     expect(metrics.totalTurns).toBe(2);
+
+    // Subagent running another model must not hijack Main Agent's activeModel in global TokenMetrics
+    reg.recordTurnMetrics('bbbbbbbb-1111-2222-3333-444444444444', {
+      stepIndex: 1,
+      model: 'gemini-2.5-flash-lite',
+      inputTokens: 4000,
+      cacheReadTokens: 1000,
+      outputTokens: 120,
+    });
+    expect(reg.getTokenMetrics().activeModel).toBe('gemini-3-pro');
+    expect(reg.getTokenMetrics().contextTokens).toBe(25500);
 
     const agent = reg.getAgents()[0];
     expect(agent.contextTokens).toBe(25500);

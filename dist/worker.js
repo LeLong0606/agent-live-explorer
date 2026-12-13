@@ -1,5 +1,161 @@
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 
+// src/shared/model-context.ts
+var LEGACY_DEFAULT_CONTEXT_WARN_TOKENS = 16e4;
+var MIN_CUSTOM_CONTEXT_MAX = 16e3;
+var MAX_CUSTOM_CONTEXT_MAX = 2e7;
+var GEMINI_1M_CONTEXT = 1048576;
+var GEMINI_2M_CONTEXT = 2097152;
+var MODEL_RULES = [
+  {
+    pattern: /^gemini[-_\s]?1\.5[-_\s]?pro/i,
+    family: "Gemini 1.5 Pro",
+    maxContextTokens: GEMINI_2M_CONTEXT,
+    autoWarnTokens: 25e4,
+    autoCompactTokens: 45e4
+  },
+  {
+    pattern: /gemini/i,
+    family: "Gemini",
+    maxContextTokens: GEMINI_1M_CONTEXT,
+    autoWarnTokens: 25e4,
+    autoCompactTokens: 45e4
+  },
+  {
+    pattern: /claude.*(?:1m|1000k)/i,
+    family: "Claude 1M",
+    maxContextTokens: 1e6,
+    autoWarnTokens: 25e4,
+    autoCompactTokens: 45e4
+  },
+  {
+    pattern: /claude/i,
+    family: "Claude",
+    maxContextTokens: 2e5,
+    autoWarnTokens: 12e4,
+    autoCompactTokens: 16e4
+  },
+  {
+    pattern: /^(?:gpt[-_\s]?5|codex)/i,
+    family: "OpenAI GPT-5/Codex",
+    maxContextTokens: 4e5,
+    autoWarnTokens: 18e4,
+    autoCompactTokens: 3e5
+  },
+  {
+    pattern: /^(?:o[134](?:[-_\s]|$)|gpt[-_\s]?4\.1)/i,
+    family: "OpenAI Reasoning",
+    maxContextTokens: 2e5,
+    autoWarnTokens: 12e4,
+    autoCompactTokens: 16e4
+  },
+  {
+    pattern: /^gpt[-_\s]?4/i,
+    family: "OpenAI GPT-4",
+    maxContextTokens: 128e3,
+    autoWarnTokens: 75e3,
+    autoCompactTokens: 1e5
+  }
+];
+var FALLBACK_SPEC = {
+  family: "Default (Gemini 1M)",
+  maxContextTokens: GEMINI_1M_CONTEXT,
+  autoWarnTokens: 25e4,
+  autoCompactTokens: 45e4,
+  source: "fallback"
+};
+function clampPct(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+function sanitizeCustomContextMax(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const rounded = Math.round(value);
+  if (rounded < MIN_CUSTOM_CONTEXT_MAX || rounded > MAX_CUSTOM_CONTEXT_MAX) {
+    return null;
+  }
+  return rounded;
+}
+function resolveModelContextSpec(model, customMaxTokens) {
+  const validCustom = sanitizeCustomContextMax(customMaxTokens);
+  if (validCustom !== null) {
+    return {
+      family: model?.trim() ? `${model.trim()} (Custom)` : "Custom Limit",
+      maxContextTokens: validCustom,
+      autoWarnTokens: Math.min(25e4, Math.round(validCustom * 0.6)),
+      autoCompactTokens: Math.min(45e4, Math.round(validCustom * 0.8)),
+      source: "override"
+    };
+  }
+  const trimmed = model?.trim();
+  if (trimmed) {
+    for (const rule of MODEL_RULES) {
+      if (rule.pattern.test(trimmed)) {
+        return {
+          family: rule.family,
+          maxContextTokens: rule.maxContextTokens,
+          autoWarnTokens: rule.autoWarnTokens,
+          autoCompactTokens: rule.autoCompactTokens,
+          source: "matched"
+        };
+      }
+    }
+  }
+  return FALLBACK_SPEC;
+}
+function evaluateContextUsage(contextTokens, model, settings = {}) {
+  const safeTokens = Number.isFinite(contextTokens) && contextTokens > 0 ? contextTokens : 0;
+  const mode = settings.contextWarnMode === "manual" ? "manual" : "auto";
+  const spec = resolveModelContextSpec(model, settings.customContextMaxTokens);
+  const maxTokens = spec.maxContextTokens;
+  let compactTokens;
+  let warnTokens;
+  if (mode === "manual") {
+    const rawManual = typeof settings.contextWarnTokens === "number" && Number.isFinite(settings.contextWarnTokens) ? settings.contextWarnTokens : spec.autoCompactTokens;
+    compactTokens = Math.min(maxTokens, Math.max(1e4, Math.round(rawManual)));
+    warnTokens = Math.round(compactTokens * 0.75);
+  } else {
+    compactTokens = Math.min(maxTokens, spec.autoCompactTokens);
+    warnTokens = Math.min(Math.round(compactTokens * 0.85), spec.autoWarnTokens);
+  }
+  const usedPct = clampPct(safeTokens / maxTokens * 100);
+  const warnPct = clampPct(warnTokens / maxTokens * 100);
+  const compactPct = clampPct(compactTokens / maxTokens * 100);
+  const level = safeTokens >= compactTokens ? "high" : safeTokens >= warnTokens ? "warn" : "normal";
+  return {
+    spec,
+    contextTokens: safeTokens,
+    maxTokens,
+    warnTokens,
+    compactTokens,
+    usedPct,
+    warnPct,
+    compactPct,
+    level,
+    mode
+  };
+}
+function formatContextTokens(n) {
+  const safe = Number.isFinite(n) && n > 0 ? n : 0;
+  if (safe >= 1e6) return `${(safe / 1e6).toFixed(1)}M`;
+  if (safe >= 1e5) return `${Math.round(safe / 1e3)}k`;
+  if (safe >= 1e3) return `${(safe / 1e3).toFixed(1)}k`;
+  return String(Math.round(safe));
+}
+function formatContextLimit(maxTokens) {
+  if (!Number.isFinite(maxTokens) || maxTokens <= 0) return "1M";
+  if (maxTokens === GEMINI_2M_CONTEXT || maxTokens === 2e6) return "2M";
+  if (maxTokens === GEMINI_1M_CONTEXT || maxTokens === 1e6) return "1M";
+  if (maxTokens >= 1e6) {
+    const millions = maxTokens / 1e6;
+    return Number.isInteger(millions) ? `${millions}M` : `${millions.toFixed(1)}M`;
+  }
+  if (maxTokens >= 1e3) {
+    return `${Math.round(maxTokens / 1e3)}k`;
+  }
+  return String(Math.round(maxTokens));
+}
+
 // src/shared/types.ts
 var DEFAULT_PLUGIN_SETTINGS = {
   guardedPaths: [".env*", "migrations/**", "package.json", "*.pem", "*.key"],
@@ -7,7 +163,9 @@ var DEFAULT_PLUGIN_SETTINGS = {
   notificationsEnabled: true,
   soundEnabled: false,
   longRunThresholdSec: 20,
-  contextWarnTokens: 16e4
+  contextWarnMode: "auto",
+  contextWarnTokens: 45e4,
+  customContextMaxTokens: null
 };
 
 // src/worker/adapters/fs-fallback-adapter.ts
@@ -3994,11 +4152,6 @@ var FileStateMachine = class {
 var STATUS_ITEM_ID = "live-status";
 var MAX_STATUS_TEXT_LEN = 64;
 var MAX_TOOLTIP_LEN = 256;
-function formatCompactTokens(n) {
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return String(n);
-}
 function truncateText(text, maxLen) {
   if (text.length <= maxLen) return text;
   return `${text.slice(0, maxLen - 3)}...`;
@@ -4010,6 +4163,10 @@ var StatusBarUpdater = class {
   }
   timer = null;
   lastPayloadKey = "";
+  settings = { ...DEFAULT_PLUGIN_SETTINGS };
+  updateSettings(settings) {
+    this.settings = { ...settings };
+  }
   schedule(agents, metrics, activeFile) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -4020,20 +4177,23 @@ var StatusBarUpdater = class {
   async flush(agents, metrics, activeFile) {
     const working = agents.filter((a) => a.status === "working");
     const workingCount = working.length;
-    const ctxLabel = formatCompactTokens(metrics.contextTokens);
+    const activeModel = metrics.activeModel ?? agents.find((a) => a.isMain)?.model ?? agents[0]?.model;
+    const ctxEval = evaluateContextUsage(metrics.contextTokens, activeModel, this.settings);
+    const ctxLabel = `${formatContextTokens(metrics.contextTokens)}/${formatContextLimit(ctxEval.maxTokens)}`;
     let rawText = "Antigravity Idle";
     let tone = "neutral";
     if (workingCount > 0) {
       tone = "accent";
       const filePart = activeFile ? ` \xB7 ${activeFile.split("/").pop() ?? activeFile}` : "";
-      rawText = metrics.contextTokens > 0 ? `${workingCount} working \xB7 ${ctxLabel} ctx${filePart}` : `${workingCount} working${filePart}`;
+      rawText = metrics.contextTokens > 0 ? `${workingCount} working \xB7 ${ctxLabel}${filePart}` : `${workingCount} working${filePart}`;
     } else if (metrics.totalTurns > 0 || metrics.contextTokens > 0) {
-      rawText = `Idle \xB7 ${ctxLabel} ctx \xB7 ${metrics.totalTurns}t`;
+      rawText = `Idle \xB7 ${ctxLabel} \xB7 ${metrics.totalTurns}t`;
     }
     const text = truncateText(rawText, MAX_STATUS_TEXT_LEN);
     const workingNames = working.map((a) => a.role).join(", ") || "None";
+    const modelPart = activeModel ? ` (${activeModel})` : "";
     const tooltip = truncateText(
-      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} | Cache Hit: ${metrics.cacheHitPct}% | Output: ${metrics.outputTokens.toLocaleString()}`,
+      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} / ${ctxEval.maxTokens.toLocaleString()} (${ctxEval.usedPct}%)${modelPart} | Cache Hit: ${metrics.cacheHitPct}% | Output: ${metrics.outputTokens.toLocaleString()}`,
       MAX_TOOLTIP_LEN
     );
     const payloadKey = `${tone}|${text}|${tooltip}`;
@@ -4069,34 +4229,42 @@ var SmartNotifier = class {
   lastStatusNotifyAt = null;
   enabled = true;
   minRunDurationMs;
-  contextWarnTokens = 16e4;
+  settings = { ...DEFAULT_PLUGIN_SETTINGS };
+  lastEffectiveCompactTokens = 0;
   contextWarned = false;
   updateSettings(settings) {
-    const nextWarn = Math.max(1e4, settings.contextWarnTokens);
-    if (nextWarn !== this.contextWarnTokens) {
-      this.contextWarned = false;
-    }
     this.enabled = settings.notificationsEnabled;
     this.minRunDurationMs = Math.max(1, settings.longRunThresholdSec) * 1e3;
-    this.contextWarnTokens = nextWarn;
+    const changed = settings.contextWarnMode !== this.settings.contextWarnMode || settings.contextWarnTokens !== this.settings.contextWarnTokens || settings.customContextMaxTokens !== this.settings.customContextMaxTokens;
+    this.settings = { ...settings };
+    if (changed) {
+      this.contextWarned = false;
+    }
   }
   resetWorkspace() {
     this.contextWarned = false;
+    this.lastEffectiveCompactTokens = 0;
     this.workingStartedAt = null;
   }
-  async checkContextThreshold(contextTokens) {
-    if (contextTokens < this.contextWarnTokens * 0.7) {
+  async checkContextThreshold(contextTokens, activeModel) {
+    const ctxEval = evaluateContextUsage(contextTokens, activeModel, this.settings);
+    if (ctxEval.compactTokens !== this.lastEffectiveCompactTokens) {
+      this.lastEffectiveCompactTokens = ctxEval.compactTokens;
+      this.contextWarned = false;
+    }
+    if (contextTokens < ctxEval.compactTokens * 0.7) {
       this.contextWarned = false;
       return false;
     }
-    if (!this.enabled || this.contextWarned || contextTokens < this.contextWarnTokens) {
+    if (!this.enabled || this.contextWarned || ctxEval.level !== "high") {
       return false;
     }
     this.contextWarned = true;
+    const modelSuffix = activeModel ? ` on ${activeModel}` : "";
     try {
       await this.orca.host.call("notifications.show", {
         title: "Context Window High",
-        body: `Reached ${formatCompactTokens(contextTokens)} tokens. Consider running /compact.`
+        body: `Reached ${formatContextTokens(contextTokens)} / ${formatContextLimit(ctxEval.maxTokens)} (${ctxEval.usedPct}%)${modelSuffix}. Consider running /compact.`
       });
       return true;
     } catch {
@@ -4395,6 +4563,7 @@ var SubagentRegistry = class {
   }
   getTokenMetrics() {
     let contextTokens = 0;
+    let activeModel;
     let latestCacheReadTokens = 0;
     let cacheReadTokens = 0;
     let outputTokens = 0;
@@ -4402,10 +4571,12 @@ var SubagentRegistry = class {
     const main = this.mainConvId ? this.agents.get(this.mainConvId) : void 0;
     if (main && main.contextTokens > 0) {
       contextTokens = main.contextTokens;
+      activeModel = main.model;
       latestCacheReadTokens = main.latestCacheReadTokens;
     }
     let latestContext = 0;
     let latestCache = 0;
+    let latestModel;
     let latestActivity = -1;
     for (const a of this.agents.values()) {
       cacheReadTokens += a.cacheReadTokens;
@@ -4415,15 +4586,20 @@ var SubagentRegistry = class {
         latestActivity = a.lastActivityAt;
         latestContext = a.contextTokens;
         latestCache = a.latestCacheReadTokens;
+        latestModel = a.model;
       }
     }
     if (contextTokens === 0 && latestContext > 0) {
       contextTokens = latestContext;
+      activeModel = latestModel;
       latestCacheReadTokens = latestCache;
+    } else if (!activeModel && main?.model) {
+      activeModel = main.model;
     }
     const cacheHitPct = contextTokens > 0 ? Math.min(100, Math.round(latestCacheReadTokens / contextTokens * 100)) : 0;
     return {
       contextTokens,
+      ...activeModel ? { activeModel } : {},
       latestCacheReadTokens,
       cacheHitPct,
       cacheReadTokens,
@@ -4560,8 +4736,22 @@ async function activate(orca) {
       if (typeof obj.longRunThresholdSec === "number" && Number.isFinite(obj.longRunThresholdSec)) {
         settings.longRunThresholdSec = obj.longRunThresholdSec;
       }
-      if (typeof obj.contextWarnTokens === "number" && Number.isFinite(obj.contextWarnTokens)) {
-        settings.contextWarnTokens = obj.contextWarnTokens;
+      if (obj.contextWarnMode === "auto" || obj.contextWarnMode === "manual") {
+        settings.contextWarnMode = obj.contextWarnMode;
+        if (typeof obj.contextWarnTokens === "number" && Number.isFinite(obj.contextWarnTokens)) {
+          settings.contextWarnTokens = obj.contextWarnTokens;
+        }
+      } else if (typeof obj.contextWarnTokens === "number" && Number.isFinite(obj.contextWarnTokens)) {
+        if (obj.contextWarnTokens === LEGACY_DEFAULT_CONTEXT_WARN_TOKENS) {
+          settings.contextWarnMode = "auto";
+          settings.contextWarnTokens = DEFAULT_PLUGIN_SETTINGS.contextWarnTokens;
+        } else {
+          settings.contextWarnMode = "manual";
+          settings.contextWarnTokens = obj.contextWarnTokens;
+        }
+      }
+      if ("customContextMaxTokens" in obj) {
+        settings.customContextMaxTokens = sanitizeCustomContextMax(obj.customContextMaxTokens);
       }
     }
   } catch {
@@ -4569,12 +4759,14 @@ async function activate(orca) {
   const diffEngine = new DiffEngine();
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
+  statusBarUpdater.updateSettings(settings);
   smartNotifier.updateSettings(settings);
   let ipcBridge = null;
   const subagentRegistry = new SubagentRegistry(8e3, () => {
     ipcBridge?.scheduleDelta(false);
     syncStatusBar();
-    void smartNotifier.checkContextThreshold(subagentRegistry.getTokenMetrics().contextTokens);
+    const metrics = subagentRegistry.getTokenMetrics();
+    void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
   });
   const commandStore = new CommandStore(3e4, () => {
     ipcBridge?.scheduleDelta(false);
@@ -4655,9 +4847,16 @@ async function activate(orca) {
     getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
     getSettings: () => settings,
     saveSettings: async (partial) => {
-      settings = { ...settings, ...partial };
+      const next = { ...settings, ...partial };
+      if ("customContextMaxTokens" in partial) {
+        next.customContextMaxTokens = sanitizeCustomContextMax(partial.customContextMaxTokens);
+      }
+      settings = next;
+      statusBarUpdater.updateSettings(settings);
       smartNotifier.updateSettings(settings);
-      void smartNotifier.checkContextThreshold(subagentRegistry.getTokenMetrics().contextTokens);
+      syncStatusBar();
+      const metrics = subagentRegistry.getTokenMetrics();
+      void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings);
       } catch {

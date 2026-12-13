@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { evaluateContextUsage } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
   type AgentInfo,
@@ -124,11 +125,16 @@ export function App() {
           }
         }
 
-        // Sound cue on context threshold cross
+        // Sound cue on context threshold cross (model-aware)
         const ctxTok = delta.tokenMetrics?.contextTokens ?? 0;
-        if (ctxTok < curSettings.contextWarnTokens * 0.7) {
+        const ctxEval = evaluateContextUsage(
+          ctxTok,
+          delta.tokenMetrics?.activeModel,
+          curSettings
+        );
+        if (ctxTok < ctxEval.compactTokens * 0.7) {
           contextChimedRef.current = false;
-        } else if (!contextChimedRef.current && ctxTok >= curSettings.contextWarnTokens) {
+        } else if (!contextChimedRef.current && ctxEval.level === 'high') {
           contextChimedRef.current = true;
           playChime('warn');
         }
@@ -258,7 +264,7 @@ export function App() {
       <TokenRibbon
         metrics={tokenMetrics}
         agents={agents}
-        contextWarnTokens={settings.contextWarnTokens}
+        settings={settings}
       />
 
       {activeTab === 'files' ? (
@@ -287,6 +293,7 @@ export function App() {
             agents={agents}
             commands={commands}
             statuses={statuses}
+            settings={settings}
             lastModifiedFile={lastModifiedFile}
             inspectedFile={inspectedFile}
             workspaceRoot={workspaceRoot}
@@ -301,7 +308,7 @@ export function App() {
         </div>
       ) : (
         <div className="ag-timeline-wrap ag-tab-panel">
-          <AgentTimeline agents={agents} timeline={timeline} />
+          <AgentTimeline agents={agents} timeline={timeline} settings={settings} />
         </div>
       )}
     </div>

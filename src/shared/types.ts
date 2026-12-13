@@ -10,6 +10,7 @@ export type SignalSource = 'orca-hook' | 'transcript' | 'fs-watch';
 
 export type TokenMetrics = {
   contextTokens: number;
+  activeModel?: string;
   latestCacheReadTokens: number;
   cacheHitPct: number;
   cacheReadTokens: number;
@@ -145,13 +146,17 @@ export type GitFileChange = {
   removed: number;
 };
 
+export type ContextWarnMode = 'auto' | 'manual';
+
 export type PluginSettings = {
   guardedPaths: string[];
   autoExpandActiveFolders: boolean;
   notificationsEnabled: boolean;
   soundEnabled: boolean;
   longRunThresholdSec: number;
+  contextWarnMode: ContextWarnMode;
   contextWarnTokens: number;
+  customContextMaxTokens: number | null;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -160,7 +165,9 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   notificationsEnabled: true,
   soundEnabled: false,
   longRunThresholdSec: 20,
-  contextWarnTokens: 160_000,
+  contextWarnMode: 'auto',
+  contextWarnTokens: 450_000,
+  customContextMaxTokens: null,
 };
 
 export type WorkspaceSnapshot = {

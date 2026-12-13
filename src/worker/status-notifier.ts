@@ -1,14 +1,22 @@
 import type { OrcaWorkerApi } from 'orca/worker';
-import type { AgentInfo, PluginSettings, TokenMetrics } from '../shared/types.ts';
+import {
+  evaluateContextUsage,
+  formatContextLimit,
+  formatContextTokens,
+} from '../shared/model-context.ts';
+import {
+  DEFAULT_PLUGIN_SETTINGS,
+  type AgentInfo,
+  type PluginSettings,
+  type TokenMetrics,
+} from '../shared/types.ts';
 
 const STATUS_ITEM_ID = 'live-status';
 const MAX_STATUS_TEXT_LEN = 64;
 const MAX_TOOLTIP_LEN = 256;
 
 export function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+  return formatContextTokens(n);
 }
 
 export function truncateText(text: string, maxLen: number): string {
@@ -19,11 +27,16 @@ export function truncateText(text: string, maxLen: number): string {
 export class StatusBarUpdater {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastPayloadKey = '';
+  private settings: PluginSettings = { ...DEFAULT_PLUGIN_SETTINGS };
 
   constructor(
     private readonly orca: OrcaWorkerApi,
     private readonly debounceMs = 500
   ) {}
+
+  updateSettings(settings: PluginSettings): void {
+    this.settings = { ...settings };
+  }
 
   schedule(agents: AgentInfo[], metrics: TokenMetrics, activeFile?: string | null): void {
     if (this.timer) clearTimeout(this.timer);
@@ -36,7 +49,10 @@ export class StatusBarUpdater {
   async flush(agents: AgentInfo[], metrics: TokenMetrics, activeFile?: string | null): Promise<void> {
     const working = agents.filter((a) => a.status === 'working');
     const workingCount = working.length;
-    const ctxLabel = formatCompactTokens(metrics.contextTokens);
+    const activeModel =
+      metrics.activeModel ?? agents.find((a) => a.isMain)?.model ?? agents[0]?.model;
+    const ctxEval = evaluateContextUsage(metrics.contextTokens, activeModel, this.settings);
+    const ctxLabel = `${formatContextTokens(metrics.contextTokens)}/${formatContextLimit(ctxEval.maxTokens)}`;
 
     let rawText = 'Antigravity Idle';
     let tone: 'neutral' | 'accent' = 'neutral';
@@ -46,16 +62,17 @@ export class StatusBarUpdater {
       const filePart = activeFile ? ` · ${activeFile.split('/').pop() ?? activeFile}` : '';
       rawText =
         metrics.contextTokens > 0
-          ? `${workingCount} working · ${ctxLabel} ctx${filePart}`
+          ? `${workingCount} working · ${ctxLabel}${filePart}`
           : `${workingCount} working${filePart}`;
     } else if (metrics.totalTurns > 0 || metrics.contextTokens > 0) {
-      rawText = `Idle · ${ctxLabel} ctx · ${metrics.totalTurns}t`;
+      rawText = `Idle · ${ctxLabel} · ${metrics.totalTurns}t`;
     }
 
     const text = truncateText(rawText, MAX_STATUS_TEXT_LEN);
     const workingNames = working.map((a) => a.role).join(', ') || 'None';
+    const modelPart = activeModel ? ` (${activeModel})` : '';
     const tooltip = truncateText(
-      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} | Cache Hit: ${metrics.cacheHitPct}% | Output: ${metrics.outputTokens.toLocaleString()}`,
+      `Working: ${workingNames} | Context: ${metrics.contextTokens.toLocaleString()} / ${ctxEval.maxTokens.toLocaleString()} (${ctxEval.usedPct}%)${modelPart} | Cache Hit: ${metrics.cacheHitPct}% | Output: ${metrics.outputTokens.toLocaleString()}`,
       MAX_TOOLTIP_LEN
     );
 
@@ -91,7 +108,8 @@ export class SmartNotifier {
   private lastStatusNotifyAt: number | null = null;
   private enabled = true;
   private minRunDurationMs: number;
-  private contextWarnTokens = 160_000;
+  private settings: PluginSettings = { ...DEFAULT_PLUGIN_SETTINGS };
+  private lastEffectiveCompactTokens = 0;
   private contextWarned = false;
 
   constructor(
@@ -103,33 +121,43 @@ export class SmartNotifier {
   }
 
   updateSettings(settings: PluginSettings): void {
-    const nextWarn = Math.max(10_000, settings.contextWarnTokens);
-    if (nextWarn !== this.contextWarnTokens) {
-      this.contextWarned = false;
-    }
     this.enabled = settings.notificationsEnabled;
     this.minRunDurationMs = Math.max(1, settings.longRunThresholdSec) * 1000;
-    this.contextWarnTokens = nextWarn;
+    const changed =
+      settings.contextWarnMode !== this.settings.contextWarnMode ||
+      settings.contextWarnTokens !== this.settings.contextWarnTokens ||
+      settings.customContextMaxTokens !== this.settings.customContextMaxTokens;
+    this.settings = { ...settings };
+    if (changed) {
+      this.contextWarned = false;
+    }
   }
 
   resetWorkspace(): void {
     this.contextWarned = false;
+    this.lastEffectiveCompactTokens = 0;
     this.workingStartedAt = null;
   }
 
-  async checkContextThreshold(contextTokens: number): Promise<boolean> {
-    if (contextTokens < this.contextWarnTokens * 0.7) {
+  async checkContextThreshold(contextTokens: number, activeModel?: string): Promise<boolean> {
+    const ctxEval = evaluateContextUsage(contextTokens, activeModel, this.settings);
+    if (ctxEval.compactTokens !== this.lastEffectiveCompactTokens) {
+      this.lastEffectiveCompactTokens = ctxEval.compactTokens;
+      this.contextWarned = false;
+    }
+    if (contextTokens < ctxEval.compactTokens * 0.7) {
       this.contextWarned = false;
       return false;
     }
-    if (!this.enabled || this.contextWarned || contextTokens < this.contextWarnTokens) {
+    if (!this.enabled || this.contextWarned || ctxEval.level !== 'high') {
       return false;
     }
     this.contextWarned = true;
+    const modelSuffix = activeModel ? ` on ${activeModel}` : '';
     try {
       await this.orca.host.call('notifications.show', {
         title: 'Context Window High',
-        body: `Reached ${formatCompactTokens(contextTokens)} tokens. Consider running /compact.`,
+        body: `Reached ${formatContextTokens(contextTokens)} / ${formatContextLimit(ctxEval.maxTokens)} (${ctxEval.usedPct}%)${modelSuffix}. Consider running /compact.`,
       });
       return true;
     } catch {

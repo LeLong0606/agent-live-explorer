@@ -308,6 +308,7 @@ export class SubagentRegistry {
 
   getTokenMetrics(): TokenMetrics {
     let contextTokens = 0;
+    let activeModel: string | undefined;
     let latestCacheReadTokens = 0;
     let cacheReadTokens = 0;
     let outputTokens = 0;
@@ -316,11 +317,13 @@ export class SubagentRegistry {
     const main = this.mainConvId ? this.agents.get(this.mainConvId) : undefined;
     if (main && main.contextTokens > 0) {
       contextTokens = main.contextTokens;
+      activeModel = main.model;
       latestCacheReadTokens = main.latestCacheReadTokens;
     }
 
     let latestContext = 0;
     let latestCache = 0;
+    let latestModel: string | undefined;
     let latestActivity = -1;
     for (const a of this.agents.values()) {
       cacheReadTokens += a.cacheReadTokens;
@@ -330,11 +333,15 @@ export class SubagentRegistry {
         latestActivity = a.lastActivityAt;
         latestContext = a.contextTokens;
         latestCache = a.latestCacheReadTokens;
+        latestModel = a.model;
       }
     }
     if (contextTokens === 0 && latestContext > 0) {
       contextTokens = latestContext;
+      activeModel = latestModel;
       latestCacheReadTokens = latestCache;
+    } else if (!activeModel && main?.model) {
+      activeModel = main.model;
     }
 
     const cacheHitPct =
@@ -344,6 +351,7 @@ export class SubagentRegistry {
 
     return {
       contextTokens,
+      ...(activeModel ? { activeModel } : {}),
       latestCacheReadTokens,
       cacheHitPct,
       cacheReadTokens,

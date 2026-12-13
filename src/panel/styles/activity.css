@@ -844,9 +844,16 @@ body,
   font-weight: 600;
 }
 
+.ag-metric-denom {
+  color: var(--ag-muted);
+  font-weight: 400;
+  font-size: 10px;
+}
+
 .ag-ctx-bar {
-  width: 36px;
-  height: 4px;
+  position: relative;
+  width: 44px;
+  height: 5px;
   border-radius: 999px;
   background: rgba(139, 148, 158, 0.25);
   overflow: hidden;
@@ -858,6 +865,23 @@ body,
   background: #3b82f6;
   border-radius: 999px;
   transition: width 0.25s ease;
+}
+
+.ag-ctx-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ag-ctx-tick.warn {
+  background: rgba(217, 119, 6, 0.72);
+}
+
+.ag-ctx-tick.compact {
+  background: rgba(220, 38, 38, 0.82);
 }
 
 .ag-thinking-ticker {
@@ -1761,9 +1785,29 @@ body,
   background: var(--ag-accent);
 }
 
+.ag-metric-chip.ctx-warn {
+  border-color: rgba(217, 119, 6, 0.55);
+}
+
 .ag-metric-chip.ctx-high {
   border-color: rgba(217, 119, 87, 0.6);
   background: var(--ag-accent-soft);
+}
+
+.ag-agent-ctx.level-warn {
+  color: #d97706;
+  font-weight: 600;
+}
+
+.ag-agent-ctx.level-high {
+  color: var(--ag-accent);
+  font-weight: 600;
+}
+
+.ag-settings-hint {
+  font-size: 10px;
+  color: var(--ag-muted);
+  line-height: 1.35;
 }
 
 .ag-compact-cue {

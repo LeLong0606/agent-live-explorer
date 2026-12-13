@@ -25,10 +25,11 @@ Plugin chính thống cho **Orca Desktop** (`orca-plugin.json`, Manifest v2, `tr
    * Mặc định **che nội dung** các file `.env*` / secret ở tầng Worker cho tới khi bấm mở khóa.
    * Tự động bỏ qua tính diff cho file nhị phân và file `> 500KB`, tối ưu đọc tail `transcript_full.jsonl` chỉ khi `tool_calls` bị cắt.
    * Tự giải phóng trạng thái sau tối đa `15s` nếu agent bị dừng đột ngột.
-4. **Tab `Timeline`, Quick Settings (`⚙`) & Context Alert (`v0.4.1`):**
-   * **Token & Context Ribbon + `/compact` Alert:** Hiển thị chính xác **`Ctx = Input + Cache Read`** của lượt mới nhất, **`Cache Hit %`**, `Out` và `Turns`; thanh ngữ cảnh tự đổi màu (`normal` → `warn` tại `75%` ngưỡng → `high` + `/compact` tại `>= ngưỡng cảnh báo`).
-   * **Quick Settings Popover (`⚙`):** Chỉnh trực tiếp và lưu vào `orca.storage`: `Auto-Expand Active Folders`, thông báo Windows, âm thanh Web Audio 2 nốt (kèm nút thử âm), ngưỡng tác vụ dài (`15s / 20s / 45s`), ngưỡng cảnh báo Context (`120k / 160k / 250k / 400k`), và danh sách `Guarded Paths`.
-   * **Tab `Timeline`:** Hiển thị thẻ thống kê từng agent (Main & Subagents: số turn, số file đã chạm, `Ctx`, `Out`, model, trạng thái) và luồng sự kiện theo thời gian thực (`file`, `tool`, `thinking`, `status`).
+4. **Tab `Timeline`, Quick Settings (`⚙`) & Model-Aware Context Alert (`v0.4.3`):**
+   * **Token & Context Ribbon theo đúng giới hạn Model:** Tự động nhận diện giới hạn Context Window theo họ model (`Gemini 2.0/2.5/3/4` = `1M`, `Gemini 1.5 Pro` = `2M`, `Claude` = `200k` / `1M`, `GPT-5/Codex` = `400k`), hiển thị gọn `Ctx 302k/1M` kèm 2 vạch mốc vàng/đỏ trên thanh progress và tooltip đầy đủ `%`, model, ngưỡng `/compact`.
+   * **Chế độ cảnh báo `Auto` chống báo động giả:** Mặc định cảnh báo thông minh trước mốc auto-compact thực tế (`Gemini`: Vàng `250k`, Đỏ `/compact` `450k` trước mốc tự nén `~500k`; `Claude 200k`: Vàng `120k`, Đỏ `160k`), đồng bộ thống nhất trên `TokenRibbon`, `StatusBar`, thông báo Windows và âm thanh.
+   * **Quick Settings Popover (`⚙`):** Chỉnh trực tiếp và lưu vào `orca.storage`: `Auto-Expand Active Folders`, thông báo Windows, âm thanh Web Audio 2 nốt (kèm nút thử âm), ngưỡng tác vụ dài (`15s / 20s / 45s`), ngưỡng `/compact` (`Auto` hoặc `200k / 350k / 450k / 750k`), ghi đè trần model (`Auto / 200k / 1M / 2M`), và danh sách `Guarded Paths`.
+   * **Tab `Timeline` & `Agents` theo từng Agent:** Hiển thị `Ctx/Max` riêng cho Main Agent và từng Subagent `1..N` theo đúng model của agent đó, cùng số turn, file đã chạm, `Out` và luồng sự kiện thời gian thực (`file`, `tool`, `thinking`, `status`).
    * **Orca Status Bar Live & Smart Notifications:** Cập nhật trạng thái realtime ở thanh đáy Orca (`live-status`, `<= 64` ký tự) và bắn thông báo Windows + âm thanh nhẹ (nếu bật) khi agent chạm `Guarded Paths` (cooldown `10s`), vượt ngưỡng Context, hoặc hoàn thành tác vụ dài.
 
 ## Cài đặt tự động 1-Click (Khuyên dùng — không cần Node.js)

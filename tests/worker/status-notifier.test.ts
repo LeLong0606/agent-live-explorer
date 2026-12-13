@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker';
 import { describe, expect, it, vi } from 'vitest';
-import type { AgentInfo, TokenMetrics } from '../../src/shared/types.ts';
+import { DEFAULT_PLUGIN_SETTINGS, type AgentInfo, type TokenMetrics } from '../../src/shared/types.ts';
 import { SmartNotifier, StatusBarUpdater } from '../../src/worker/status-notifier.ts';
 
 function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
@@ -32,6 +32,7 @@ describe('StatusBarUpdater & SmartNotifier', () => {
 
     const metrics: TokenMetrics = {
       contextTokens: 52400,
+      activeModel: 'gemini-4-neon-medium',
       latestCacheReadTokens: 48000,
       cacheHitPct: 92,
       cacheReadTokens: 100000,
@@ -40,7 +41,7 @@ describe('StatusBarUpdater & SmartNotifier', () => {
     };
 
     await updater.flush(
-      [makeAgent()],
+      [makeAgent({ model: 'gemini-4-neon-medium' })],
       metrics,
       'src/very/deeply/nested/folder/structure/extremely-long-component-filename.tsx'
     );
@@ -50,6 +51,8 @@ describe('StatusBarUpdater & SmartNotifier', () => {
     expect(method).toBe('statusBar.update');
     expect(payload.id).toBe('live-status');
     expect(payload.tone).toBe('accent');
+    expect(payload.text).toContain('52.4k/1M');
+    expect(payload.tooltip).toContain('gemini-4-neon-medium');
     expect(payload.text.length).toBeLessThanOrEqual(64);
   });
 
@@ -74,18 +77,33 @@ describe('StatusBarUpdater & SmartNotifier', () => {
     expect(callSpy).toHaveBeenCalledTimes(3);
   });
 
-  it('notifies once when context tokens cross contextWarnTokens and resets when lowered', async () => {
+  it('notifies once when context crosses model-aware Auto threshold and resets after /compact', async () => {
     const callSpy = vi.fn().mockResolvedValue({ delivered: true });
     const mockOrca = { host: { call: callSpy } } as unknown as OrcaWorkerApi;
     const notifier = new SmartNotifier(mockOrca, 10_000, 20_000);
 
-    expect(await notifier.checkContextThreshold(100_000)).toBe(false);
-    expect(await notifier.checkContextThreshold(165_000)).toBe(true);
-    expect(await notifier.checkContextThreshold(175_000)).toBe(false);
+    // Gemini 4 (1M): Auto compact alert fires at 450k, NOT at 302k
+    expect(await notifier.checkContextThreshold(302_000, 'gemini-4-neon-medium')).toBe(false);
+    expect(await notifier.checkContextThreshold(455_000, 'gemini-4-neon-medium')).toBe(true);
+    expect(await notifier.checkContextThreshold(470_000, 'gemini-4-neon-medium')).toBe(false);
 
-    // After /compact drops context below 70% of 160k, alert re-arms
-    expect(await notifier.checkContextThreshold(80_000)).toBe(false);
-    expect(await notifier.checkContextThreshold(162_000)).toBe(true);
-    expect(callSpy).toHaveBeenCalledTimes(2);
+    // After /compact drops context below 70% of 450k, alert re-arms
+    expect(await notifier.checkContextThreshold(180_000, 'gemini-4-neon-medium')).toBe(false);
+    expect(await notifier.checkContextThreshold(460_000, 'gemini-4-neon-medium')).toBe(true);
+
+    // Claude 200k: Auto compact alert fires at 160k
+    expect(await notifier.checkContextThreshold(165_000, 'claude-sonnet-4')).toBe(true);
+
+    // Manual override (200k) applies even on Gemini
+    notifier.updateSettings({
+      ...DEFAULT_PLUGIN_SETTINGS,
+      contextWarnMode: 'manual',
+      contextWarnTokens: 200_000,
+    });
+    expect(await notifier.checkContextThreshold(205_000, 'gemini-4-neon-medium')).toBe(true);
+
+    expect(callSpy).toHaveBeenCalledTimes(4);
+    expect(callSpy.mock.calls[0][1].body).toContain('455k / 1M');
+    expect(callSpy.mock.calls[0][1].body).toContain('gemini-4-neon-medium');
   });
 });

@@ -4,6 +4,7 @@ import type {
   CommandWindowEntry,
   DiffPayload,
   FileStatusEntry,
+  PluginSettings,
 } from '../../shared/types.ts';
 import { AgentLiveCard } from './AgentLiveCard.tsx';
 
@@ -11,6 +12,7 @@ type Props = {
   agents: AgentInfo[];
   commands: CommandWindowEntry[];
   statuses: Record<string, FileStatusEntry>;
+  settings: PluginSettings;
   lastModifiedFile: string | null;
   inspectedFile: string | null;
   workspaceRoot: string | null;
@@ -45,6 +47,7 @@ export function AgentsMonitor({
   agents,
   commands,
   statuses,
+  settings,
   lastModifiedFile,
   inspectedFile,
   workspaceRoot,
@@ -149,6 +152,7 @@ export function AgentsMonitor({
               key={ag.id}
               agent={ag}
               statuses={statuses}
+              settings={settings}
               fallbackFile={lastModifiedFile}
               overrideFile={ag.isMain ? inspectedFile : null}
               latestCommand={latestCommandByAgent.get(ag.id)}

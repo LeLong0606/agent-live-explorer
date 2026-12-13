@@ -1,9 +1,15 @@
 import { useMemo, useState } from 'react';
-import type { AgentInfo, TimelineEvent } from '../../shared/types.ts';
+import {
+  evaluateContextUsage,
+  formatContextLimit,
+  formatContextTokens,
+} from '../../shared/model-context.ts';
+import type { AgentInfo, PluginSettings, TimelineEvent } from '../../shared/types.ts';
 
 type Props = {
   agents: AgentInfo[];
   timeline: TimelineEvent[];
+  settings: PluginSettings;
 };
 
 type FilterKind = 'all' | 'file' | 'tool' | 'thinking' | 'status';
@@ -17,13 +23,7 @@ function formatRelative(ts: number): string {
   return `${Math.floor(mins / 60)}h ago`;
 }
 
-function formatCompact(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
-}
-
-export function AgentTimeline({ agents, timeline }: Props) {
+export function AgentTimeline({ agents, timeline, settings }: Props) {
   const [filter, setFilter] = useState<FilterKind>('all');
 
   const filtered = useMemo(() => {
@@ -35,33 +35,41 @@ export function AgentTimeline({ agents, timeline }: Props) {
     <div className="ag-timeline-root">
       {agents.length > 0 && (
         <div className="ag-agent-cards">
-          {agents.map((ag) => (
-            <div
-              key={ag.id}
-              className={`ag-agent-card ${ag.status === 'working' ? 'working' : ''}`}
-              style={{ borderLeftColor: ag.color }}
-            >
-              <div className="ag-agent-card-head">
-                <span className="ag-agent-dot" style={{ backgroundColor: ag.color }} />
-                <strong className="ag-agent-card-role">{ag.role}</strong>
-                {ag.model && <span className="ag-model-pill">{ag.model}</span>}
-                <span className={`ag-status-pill ${ag.status}`}>
-                  {ag.status === 'working' ? 'Working' : 'Idle'}
-                </span>
-              </div>
-              <div className="ag-agent-card-stats">
-                <span>{ag.turns} turns</span>
-                <span>{ag.filesTouched} files</span>
-                <span>Ctx {formatCompact(ag.contextTokens)}</span>
-                <span>Out {formatCompact(ag.outputTokens)}</span>
-              </div>
-              {ag.lastThinking && (
-                <div className="ag-agent-card-thinking" title={ag.lastThinking}>
-                  {ag.lastThinking}
+          {agents.map((ag) => {
+            const agEval = evaluateContextUsage(ag.contextTokens, ag.model, settings);
+            return (
+              <div
+                key={ag.id}
+                className={`ag-agent-card ${ag.status === 'working' ? 'working' : ''}`}
+                style={{ borderLeftColor: ag.color }}
+              >
+                <div className="ag-agent-card-head">
+                  <span className="ag-agent-dot" style={{ backgroundColor: ag.color }} />
+                  <strong className="ag-agent-card-role">{ag.role}</strong>
+                  {ag.model && <span className="ag-model-pill">{ag.model}</span>}
+                  <span className={`ag-status-pill ${ag.status}`}>
+                    {ag.status === 'working' ? 'Working' : 'Idle'}
+                  </span>
                 </div>
-              )}
-            </div>
-          ))}
+                <div className="ag-agent-card-stats">
+                  <span>{ag.turns} turns</span>
+                  <span>{ag.filesTouched} files</span>
+                  <span
+                    className={`ag-agent-ctx level-${agEval.level}`}
+                    title={`${ag.model ?? agEval.spec.family}: ${ag.contextTokens.toLocaleString()} / ${agEval.maxTokens.toLocaleString()} (${agEval.usedPct}%)`}
+                  >
+                    Ctx {formatContextTokens(ag.contextTokens)}/{formatContextLimit(agEval.maxTokens)}
+                  </span>
+                  <span>Out {formatContextTokens(ag.outputTokens)}</span>
+                </div>
+                {ag.lastThinking && (
+                  <div className="ag-agent-card-thinking" title={ag.lastThinking}>
+                    {ag.lastThinking}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

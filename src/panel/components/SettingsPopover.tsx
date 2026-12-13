@@ -137,14 +137,61 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
           <div className="ag-settings-section">
             <div className="ag-settings-label">Context /compact Alert</div>
             <div className="ag-settings-pills">
-              {[120_000, 160_000, 250_000, 400_000].map((tok) => (
+              <button
+                type="button"
+                className={`ag-btn ${settings.contextWarnMode === 'auto' ? 'active' : ''}`}
+                onClick={() => void onUpdateSettings({ contextWarnMode: 'auto' })}
+                title="Auto threshold by model family (Gemini 250k/450k, Claude 120k/160k)"
+              >
+                Auto
+              </button>
+              {[200_000, 350_000, 450_000, 750_000].map((tok) => (
                 <button
                   key={tok}
                   type="button"
-                  className={`ag-btn ${settings.contextWarnTokens === tok ? 'active' : ''}`}
-                  onClick={() => void onUpdateSettings({ contextWarnTokens: tok })}
+                  className={`ag-btn ${
+                    settings.contextWarnMode === 'manual' && settings.contextWarnTokens === tok
+                      ? 'active'
+                      : ''
+                  }`}
+                  onClick={() =>
+                    void onUpdateSettings({
+                      contextWarnMode: 'manual',
+                      contextWarnTokens: tok,
+                    })
+                  }
                 >
                   {Math.round(tok / 1000)}k
+                </button>
+              ))}
+            </div>
+            <div className="ag-settings-hint">
+              Auto: Gemini 250k/450k (trước auto-compact ~500k) · Claude 120k/160k
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Model Context Limit</div>
+            <div className="ag-settings-pills">
+              {(
+                [
+                  { label: 'Auto', value: null },
+                  { label: '200k', value: 200_000 },
+                  { label: '1M', value: 1_048_576 },
+                  { label: '2M', value: 2_097_152 },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  className={`ag-btn ${
+                    settings.customContextMaxTokens === opt.value ? 'active' : ''
+                  }`}
+                  onClick={() =>
+                    void onUpdateSettings({ customContextMaxTokens: opt.value })
+                  }
+                >
+                  {opt.label}
                 </button>
               ))}
             </div>

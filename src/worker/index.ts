@@ -1,6 +1,10 @@
 import type { OrcaWorkerApi } from 'orca/worker';
 import type { JsonValue } from 'orca/host';
 import {
+  LEGACY_DEFAULT_CONTEXT_WARN_TOKENS,
+  sanitizeCustomContextMax,
+} from '../shared/model-context.ts';
+import {
   DEFAULT_PLUGIN_SETTINGS,
   type GitFileChange,
   type NormalizedToolEvent,
@@ -58,8 +62,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (typeof obj.longRunThresholdSec === 'number' && Number.isFinite(obj.longRunThresholdSec)) {
         settings.longRunThresholdSec = obj.longRunThresholdSec;
       }
-      if (typeof obj.contextWarnTokens === 'number' && Number.isFinite(obj.contextWarnTokens)) {
-        settings.contextWarnTokens = obj.contextWarnTokens;
+      if (obj.contextWarnMode === 'auto' || obj.contextWarnMode === 'manual') {
+        settings.contextWarnMode = obj.contextWarnMode;
+        if (typeof obj.contextWarnTokens === 'number' && Number.isFinite(obj.contextWarnTokens)) {
+          settings.contextWarnTokens = obj.contextWarnTokens;
+        }
+      } else if (
+        typeof obj.contextWarnTokens === 'number' &&
+        Number.isFinite(obj.contextWarnTokens)
+      ) {
+        // Migrate legacy v0.4.1/v0.4.2 storage: untouched 160k default upgrades to Auto; custom picks stay Manual
+        if (obj.contextWarnTokens === LEGACY_DEFAULT_CONTEXT_WARN_TOKENS) {
+          settings.contextWarnMode = 'auto';
+          settings.contextWarnTokens = DEFAULT_PLUGIN_SETTINGS.contextWarnTokens;
+        } else {
+          settings.contextWarnMode = 'manual';
+          settings.contextWarnTokens = obj.contextWarnTokens;
+        }
+      }
+      if ('customContextMaxTokens' in obj) {
+        settings.customContextMaxTokens = sanitizeCustomContextMax(obj.customContextMaxTokens);
       }
     }
   } catch {
@@ -69,13 +91,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const diffEngine = new DiffEngine();
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
+  statusBarUpdater.updateSettings(settings);
   smartNotifier.updateSettings(settings);
   let ipcBridge: IpcBridge | null = null;
 
   const subagentRegistry = new SubagentRegistry(8000, () => {
     ipcBridge?.scheduleDelta(false);
     syncStatusBar();
-    void smartNotifier.checkContextThreshold(subagentRegistry.getTokenMetrics().contextTokens);
+    const metrics = subagentRegistry.getTokenMetrics();
+    void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
   });
 
   const commandStore = new CommandStore(30000, () => {
@@ -165,9 +189,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getWorkspaceInfo: () => ({ workspaceRoot, workspaceName, branch, tree }),
     getSettings: () => settings,
     saveSettings: async (partial) => {
-      settings = { ...settings, ...partial };
+      const next: PluginSettings = { ...settings, ...partial };
+      if ('customContextMaxTokens' in partial) {
+        next.customContextMaxTokens = sanitizeCustomContextMax(partial.customContextMaxTokens);
+      }
+      settings = next;
+      statusBarUpdater.updateSettings(settings);
       smartNotifier.updateSettings(settings);
-      void smartNotifier.checkContextThreshold(subagentRegistry.getTokenMetrics().contextTokens);
+      syncStatusBar();
+      const metrics = subagentRegistry.getTokenMetrics();
+      void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
       try {
         await orca.storage.set(SETTINGS_STORAGE_KEY, settings as unknown as JsonValue);
       } catch {

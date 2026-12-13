@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  evaluateContextUsage,
+  formatContextLimit,
+  formatContextTokens,
+} from '../../shared/model-context.ts';
 import type {
   AgentInfo,
   CommandWindowEntry,
   DiffPayload,
   FileStatusEntry,
+  PluginSettings,
 } from '../../shared/types.ts';
 import { LiveCodeFrame } from './LiveCodeFrame.tsx';
 
 type Props = {
   agent: AgentInfo;
   statuses: Record<string, FileStatusEntry>;
+  settings: PluginSettings;
   fallbackFile?: string | null;
   overrideFile?: string | null;
   latestCommand?: CommandWindowEntry;
@@ -25,6 +32,7 @@ type Props = {
 export function AgentLiveCard({
   agent,
   statuses,
+  settings,
   fallbackFile = null,
   overrideFile = null,
   latestCommand,
@@ -131,6 +139,7 @@ export function AgentLiveCard({
   };
 
   const isWorking = agent.status === 'working';
+  const ctxEval = evaluateContextUsage(agent.contextTokens, agent.model, settings);
   const cmdPreviewLines = latestCommand?.outputPreview
     ? latestCommand.outputPreview.split(/\r?\n/).slice(-4)
     : [];
@@ -157,6 +166,14 @@ export function AgentLiveCard({
           </span>
         </div>
         <div className="ag-agent-live-meta">
+          {agent.contextTokens > 0 && (
+            <span
+              className={`ag-agent-ctx level-${ctxEval.level}`}
+              title={`${agent.model ?? ctxEval.spec.family}: ${agent.contextTokens.toLocaleString()} / ${ctxEval.maxTokens.toLocaleString()} (${ctxEval.usedPct}%)`}
+            >
+              {formatContextTokens(agent.contextTokens)}/{formatContextLimit(ctxEval.maxTokens)}
+            </span>
+          )}
           <span>{agent.turns}t</span>
           <span>{agent.filesTouched}f</span>
           {overrideFile && onClearOverride && (
