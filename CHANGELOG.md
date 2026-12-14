@@ -5,6 +5,16 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5] - 2026-12-14
+
+### Added
+- Multi-root Codex CLI session discovery across ~/.codex/sessions, CODEX_HOME/sessions, Orca codex-accounts/*/home/sessions, and optional customCodexPath in Settings with canonical deduplication.
+- Native Zstandard (.jsonl.zst) Codex rollout hydration and incremental polling alongside plain .jsonl files.
+- Read-only Codex directory/active/matched diagnostics caption under CLI Sources in Settings.
+
+### Fixed
+- Expanded Codex session_meta line-1 head-read from 4 KB up to 256 KB so long base_instructions no longer truncate workspace cwd.
+
 ## [0.8.4] - 2026-12-14
 
 ### Added

@@ -125,6 +125,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           codex: typeof ep.codex === 'boolean' ? ep.codex : true,
         };
       }
+      if (typeof obj.customCodexPath === 'string' && obj.customCodexPath.trim()) {
+        settings.customCodexPath = obj.customCodexPath.trim();
+      }
       if (typeof obj.dataDir === 'string' && obj.dataDir.trim()) {
         settings.dataDir = obj.dataDir;
       }
@@ -497,6 +500,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   });
   const codexTailer = new CodexTailer({
     isEnabled: () => settings.enabledProviders.codex,
+    getCustomCodexPath: () => settings.customCodexPath,
     getWorkspaceRoot: () => workspaceRoot,
     subagentRegistry,
     commandStore,
@@ -544,6 +548,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getSettings: () => settings,
     saveSettings: async (partial) => {
       const prevProviders = settings.enabledProviders;
+      const prevCodexPath = settings.customCodexPath;
       const next: PluginSettings = {
         ...settings,
         ...partial,
@@ -552,6 +557,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ...(partial.enabledProviders ?? {}),
         },
       };
+      if ('customCodexPath' in partial) {
+        const trimmed = typeof partial.customCodexPath === 'string' ? partial.customCodexPath.trim() : '';
+        next.customCodexPath = trimmed || undefined;
+      }
       if ('customContextMaxTokens' in partial) {
         next.customContextMaxTokens = sanitizeCustomContextMax(partial.customContextMaxTokens);
       }
@@ -562,8 +571,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const metrics = subagentRegistry.getTokenMetrics();
       void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
 
-      // Immediately hydrate active transcripts for any CLI provider toggled back ON
-      if (workspaceRoot) {
+      if (prevCodexPath !== next.customCodexPath) {
+        await codexTailer.clearAndRehydrate(workspaceRoot);
+      } else if (workspaceRoot) {
+        // Immediately hydrate active transcripts for any CLI provider toggled back ON
         if (!prevProviders.antigravity && next.enabledProviders.antigravity) {
           void tailer.hydrateForWorkspace(workspaceRoot);
         }
@@ -587,6 +598,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getGitChanges: () => gitChanges,
     getTokenMetrics: () => subagentRegistry.getTokenMetrics(),
     getTimeline: () => subagentRegistry.getTimeline(),
+    getCodexDiagnostics: () => codexTailer.getDiagnostics(),
     clearCompletedCommands: () => commandStore.clearCompleted(),
     openInEditor: (relPath) => openFileInOrca(orca, workspaceId, workspaceRoot, relPath),
     revertFile: async (relPath) => {

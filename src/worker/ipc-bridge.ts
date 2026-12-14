@@ -2,6 +2,7 @@ import type { OrcaWorkerApi } from 'orca/worker';
 import type {
   ActivityLogsPage,
   AgentInfo,
+  CodexDiagnostics,
   CommandWindowEntry,
   DeltaPanelEvent,
   DiffPayload,
@@ -39,6 +40,7 @@ export type IpcBridgeDeps = {
   getGitChanges?: () => Record<string, GitFileChange>;
   getTokenMetrics?: () => TokenMetrics;
   getTimeline?: () => TimelineEvent[];
+  getCodexDiagnostics?: () => CodexDiagnostics;
   clearCompletedCommands: () => void;
   openInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
   revertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
@@ -105,6 +107,7 @@ export class IpcBridge {
           },
           timeline: this.deps.getTimeline?.() ?? [],
           settings: getSettings(),
+          codexDiagnostics: this.deps.getCodexDiagnostics?.(),
         };
       })
     );
@@ -262,6 +265,7 @@ export class IpcBridge {
         totalTurns: 0,
       },
       timeline: this.deps.getTimeline?.() ?? [],
+      codexDiagnostics: this.deps.getCodexDiagnostics?.(),
     };
     if (this.pendingTreeChanged) {
       payload.treeChanged = true;
@@ -297,6 +301,7 @@ export class IpcBridge {
       },
       timeline: this.deps.getTimeline?.() ?? [],
       settings: getSettings(),
+      codexDiagnostics: this.deps.getCodexDiagnostics?.(),
     };
     orca.panels.post('workspace:switched', snapshot);
   }

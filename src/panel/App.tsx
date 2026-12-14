@@ -106,6 +106,7 @@ export function App() {
   const [allTimeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [follow, setFollow] = useState<FollowState>(INITIAL_FOLLOW);
   const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
+  const [codexDiagnostics, setCodexDiagnostics] = useState<WorkspaceSnapshot['codexDiagnostics']>();
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
@@ -178,6 +179,7 @@ export function App() {
     setCommands(snap.commands ?? []);
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
+    setCodexDiagnostics(snap.codexDiagnostics);
     if (snap.settings) {
       setSettings({
         ...DEFAULT_PLUGIN_SETTINGS,
@@ -297,6 +299,7 @@ export function App() {
       if (delta.commands) setCommands(delta.commands);
       if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
       if (delta.timeline) setTimeline(delta.timeline);
+      if (delta.codexDiagnostics) setCodexDiagnostics(delta.codexDiagnostics);
       setLastModifiedFile(delta.lastModifiedFile);
       if (delta.treeMeta) {
         setTreeMeta(delta.treeMeta);
@@ -548,6 +551,7 @@ export function App() {
           <SettingsPopover
             settings={settings}
             currentDataDir={usageSummary?.dataDir}
+            codexDiagnostics={codexDiagnostics}
             onUpdateSettings={handleUpdateSettings}
             onSwitchDataDir={handleSwitchDataDir}
           />

@@ -1,9 +1,14 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { NormalizedToolEvent } from '../../src/shared/types.ts';
-import { CodexTailer, parseApplyPatchActions } from '../../src/worker/adapters/codex-tailer.ts';
+import {
+  CodexTailer,
+  parseApplyPatchActions,
+  resolveCodexSessionDirs,
+} from '../../src/worker/adapters/codex-tailer.ts';
 import { CommandStore } from '../../src/worker/command-store.ts';
 import { SubagentRegistry } from '../../src/worker/subagent-registry.ts';
 
@@ -339,5 +344,159 @@ describe('CodexTailer shell-first (PowerShell) sessions', () => {
     tailer.setActiveFileForTest(file, 0);
     for (let i = 0; i < 8; i += 1) await tailer.poll();
     expect(events.some((e) => e.relPath === 'a.ts' && e.action === 'reading')).toBe(true);
+  });
+
+  it('resolves multi-root Codex session dirs across customPath, CODEX_HOME, default, and Orca codex-accounts with canonical dedupe', async () => {
+    const root = await makeTempDir();
+    const customSessions = path.join(root, 'custom-home', 'sessions');
+    const codexHome = path.join(root, 'env-codex');
+    const homeDir = path.join(root, 'user-home');
+    const appDataDir = path.join(root, 'appdata');
+    const acct1Sessions = path.join(appDataDir, 'orca', 'codex-accounts', 'acct-1', 'home', 'sessions');
+    const acct2Sessions = path.join(appDataDir, 'orca', 'codex-accounts', 'acct-2', 'home', 'sessions');
+
+    await fs.mkdir(customSessions, { recursive: true });
+    await fs.mkdir(path.join(codexHome, 'sessions'), { recursive: true });
+    await fs.mkdir(path.join(homeDir, '.codex', 'sessions'), { recursive: true });
+    await fs.mkdir(acct1Sessions, { recursive: true });
+    await fs.mkdir(acct2Sessions, { recursive: true });
+
+    const dirs = await resolveCodexSessionDirs({
+      customPath: path.join(root, 'custom-home'),
+      codexHomeEnv: codexHome,
+      homeDir,
+      appDataDir,
+      platform: 'win32',
+    });
+
+    expect(dirs).toHaveLength(5);
+    expect(dirs[0].toLowerCase()).toBe(customSessions.toLowerCase());
+    expect(dirs[1].toLowerCase()).toBe(path.join(codexHome, 'sessions').toLowerCase());
+    expect(dirs[2].toLowerCase()).toBe(path.join(homeDir, '.codex', 'sessions').toLowerCase());
+    expect(dirs.some((d) => d.toLowerCase() === acct1Sessions.toLowerCase())).toBe(true);
+    expect(dirs.some((d) => d.toLowerCase() === acct2Sessions.toLowerCase())).toBe(true);
+
+    // Overlapping customPath + codexHomeEnv with trailing slash/different casing dedupes to 1 entry
+    const deduped = await resolveCodexSessionDirs({
+      customPath: `${path.join(codexHome, 'sessions')}${path.sep}`.toUpperCase(),
+      codexHomeEnv: codexHome,
+      homeDir,
+      appDataDir: path.join(root, 'missing-appdata'),
+      platform: 'win32',
+    });
+    const normCodexSessions = path.join(codexHome, 'sessions').toLowerCase();
+    expect(deduped.filter((d) => d.toLowerCase() === normCodexSessions)).toHaveLength(1);
+  });
+
+  it('discovers, hydrates, and incrementally polls Zstandard (.jsonl.zst) Codex rollouts', async () => {
+    const sessionsDir = await makeTempDir();
+    const ws = await makeTempDir();
+    await fs.writeFile(path.join(ws, 'app.ts'), 'console.log(1);\n', 'utf8');
+
+    const now = new Date();
+    const dayDir = path.join(
+      sessionsDir,
+      String(now.getUTCFullYear()),
+      String(now.getUTCMonth() + 1).padStart(2, '0'),
+      String(now.getUTCDate()).padStart(2, '0')
+    );
+    await fs.mkdir(dayDir, { recursive: true });
+
+    const zstPath = path.join(dayDir, 'rollout-2026-12-14T12-00-00-zst123.jsonl.zst');
+    const line1 = JSON.stringify({
+      timestamp: '2026-12-14T12:00:01Z',
+      type: 'session_meta',
+      payload: { id: 'zst123', cwd: ws },
+    });
+    const line2 = JSON.stringify({
+      timestamp: '2026-12-14T12:00:02Z',
+      type: 'turn_context',
+      payload: { cwd: ws, model: 'gpt-5-codex' },
+    });
+    const initialText = `${line1}\n${line2}\n`;
+    await fs.writeFile(zstPath, zlib.zstdCompressSync(Buffer.from(initialText, 'utf8')));
+
+    const events: NormalizedToolEvent[] = [];
+    const errors: unknown[] = [];
+    const registry = new SubagentRegistry();
+    const tailer = new CodexTailer({
+      sessionsDir,
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: registry,
+      commandStore: new CommandStore(),
+      onEvent: (ev) => events.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    await tailer.hydrateForWorkspace(ws);
+    expect(errors).toHaveLength(0);
+    expect(tailer.getDiagnostics()).toEqual({
+      dirsScanned: 1,
+      activeFiles: 1,
+      matchedFiles: 1,
+    });
+
+    // Polling while unchanged emits nothing
+    await tailer.poll();
+    expect(events).toHaveLength(0);
+
+    // Append new compressed rollout lines and poll again
+    const line3 = JSON.stringify(execCall('zst-c1', 'Get-Content app.ts', ws));
+    const line4 = JSON.stringify({
+      timestamp: '2026-12-14T12:00:04Z',
+      type: 'response_item',
+      payload: {
+        type: 'custom_tool_call',
+        name: 'apply_patch',
+        call_id: 'zst-p1',
+        input: '*** Begin Patch\n*** Update File: app.ts\n*** End Patch',
+      },
+    });
+    await fs.writeFile(
+      zstPath,
+      zlib.zstdCompressSync(Buffer.from(`${initialText}${line3}\n${line4}\n`, 'utf8'))
+    );
+
+    await tailer.poll();
+    expect(events.some((e) => e.relPath === 'app.ts' && e.action === 'reading')).toBe(true);
+    expect(events.some((e) => e.relPath === 'app.ts' && e.action === 'writing')).toBe(true);
+    expect(registry.getAgents().some((a) => a.id === 'codex:rollout-2026-12-14T12-00-00-zst123')).toBe(true);
+  });
+
+  it('hydrates session_meta.cwd when line 1 exceeds 16 KB (large base_instructions)', async () => {
+    const sessionsDir = await makeTempDir();
+    const ws = await makeTempDir();
+    await fs.writeFile(path.join(ws, 'big.ts'), '', 'utf8');
+
+    const now = new Date();
+    const dayDir = path.join(
+      sessionsDir,
+      String(now.getUTCFullYear()),
+      String(now.getUTCMonth() + 1).padStart(2, '0'),
+      String(now.getUTCDate()).padStart(2, '0')
+    );
+    await fs.mkdir(dayDir, { recursive: true });
+
+    const rollout = path.join(dayDir, 'rollout-2026-12-14T12-00-00-bigmeta.jsonl');
+    const bigMeta = JSON.stringify({
+      timestamp: '2026-12-14T12:00:01Z',
+      type: 'session_meta',
+      payload: {
+        id: 'bigmeta',
+        base_instructions: { text: 'B'.repeat(18_000) },
+        cwd: ws,
+      },
+    });
+    await fs.writeFile(rollout, `${bigMeta}\n`, 'utf8');
+
+    const tailer = new CodexTailer({
+      sessionsDir,
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: new SubagentRegistry(),
+      onEvent: () => {},
+    });
+
+    await tailer.hydrateForWorkspace(ws);
+    expect(tailer.getDiagnostics().matchedFiles).toBe(1);
   });
 });

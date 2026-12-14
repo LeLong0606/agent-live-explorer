@@ -234,6 +234,7 @@ export type PluginSettings = {
   contextWarnTokens: number;
   customContextMaxTokens: number | null;
   enabledProviders: EnabledProviders;
+  customCodexPath?: string;
   dataDir?: string;
   dailyBudgetUsd?: number | null;
   monthlyBudgetUsd?: number | null;
@@ -259,6 +260,12 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   customModelRates: {},
 };
 
+export type CodexDiagnostics = {
+  dirsScanned: number;
+  activeFiles: number;
+  matchedFiles: number;
+};
+
 export type WorkspaceSnapshot = {
   workspaceRoot: string | null;
   workspaceName: string | null;
@@ -275,6 +282,7 @@ export type WorkspaceSnapshot = {
   tokenMetrics: TokenMetrics;
   timeline: TimelineEvent[];
   settings: PluginSettings;
+  codexDiagnostics?: CodexDiagnostics;
 };
 
 export type DeltaPanelEvent = {
@@ -287,6 +295,7 @@ export type DeltaPanelEvent = {
   commands: CommandWindowEntry[];
   tokenMetrics: TokenMetrics;
   timeline: TimelineEvent[];
+  codexDiagnostics?: CodexDiagnostics;
   treeChanged?: boolean;
   tree?: TreeNode[];
   treeMeta?: TreeScanMeta;

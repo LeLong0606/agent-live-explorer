@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { JsonValue } from 'orca/worker';
-import type { FileActivityState, NormalizedToolEvent } from '../../shared/types.ts';
+import type { CodexDiagnostics, FileActivityState, NormalizedToolEvent } from '../../shared/types.ts';
 import type { CommandStore } from '../command-store.ts';
-import { clearCanonicalPathCache, toWorkspaceRelative } from '../path-utils.ts';
+import { canonicalizePath, clearCanonicalPathCache, toWorkspaceRelative } from '../path-utils.ts';
 import type { SubagentRegistry } from '../subagent-registry.ts';
 import {
   ACTIVE_TRANSCRIPT_WINDOW_MS,
@@ -53,6 +54,9 @@ type CodexLine = {
 type CodexCursor = {
   offset: number;
   partialLine: string;
+  isZst: boolean;
+  lastFileSize: number;
+  decompressedOffset: number;
   convId: string;
   sessionUuid?: string;
   model?: string;
@@ -61,6 +65,92 @@ type CodexCursor = {
   seenCallIds: Set<string>;
   commandByCallId: Map<string, string>;
 };
+
+export type ResolveCodexSessionDirsOptions = {
+  customPath?: string;
+  codexHomeEnv?: string;
+  homeDir?: string;
+  appDataDir?: string;
+  xdgConfigHome?: string;
+  platform?: NodeJS.Platform;
+};
+
+function expandHomeDir(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function toSessionsDirCandidate(raw: string, homeDir: string): string {
+  const expanded = path.resolve(expandHomeDir(raw, homeDir));
+  return path.basename(expanded).toLowerCase() === 'sessions'
+    ? expanded
+    : path.join(expanded, 'sessions');
+}
+
+/**
+ * Resolves all candidate Codex CLI `sessions` directories across:
+ * 1. Custom user path (Settings)
+ * 2. `$CODEX_HOME`
+ * 3. Default `~/.codex/sessions`
+ * 4. Orca multi-account directories (`codex-accounts/<uuid>/home/sessions`)
+ * Results are deduplicated canonically (case-insensitive on Windows).
+ */
+export async function resolveCodexSessionDirs(
+  options: ResolveCodexSessionDirsOptions = {}
+): Promise<string[]> {
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? os.homedir();
+  const codexHomeEnv = options.codexHomeEnv ?? process.env.CODEX_HOME;
+  const candidates: string[] = [];
+
+  if (options.customPath && options.customPath.trim()) {
+    candidates.push(toSessionsDirCandidate(options.customPath, homeDir));
+  }
+  if (codexHomeEnv && codexHomeEnv.trim()) {
+    candidates.push(toSessionsDirCandidate(codexHomeEnv, homeDir));
+  }
+  candidates.push(path.join(homeDir, '.codex', 'sessions'));
+
+  let orcaAccountsDir: string;
+  if (platform === 'win32') {
+    const appData = options.appDataDir ?? process.env.APPDATA ?? path.join(homeDir, 'AppData', 'Roaming');
+    orcaAccountsDir = path.join(appData, 'orca', 'codex-accounts');
+  } else if (platform === 'darwin') {
+    orcaAccountsDir = path.join(homeDir, 'Library', 'Application Support', 'orca', 'codex-accounts');
+  } else {
+    const xdgConfig = options.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? path.join(homeDir, '.config');
+    orcaAccountsDir = path.join(xdgConfig, 'orca', 'codex-accounts');
+  }
+
+  try {
+    const entries = await fs.readdir(orcaAccountsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      candidates.push(path.join(orcaAccountsDir, entry.name, 'home', 'sessions'));
+    }
+  } catch {
+    // No Orca codex-accounts directory
+  }
+
+  const deduped = new Map<string, string>();
+  for (const candidate of candidates) {
+    let canon: string;
+    try {
+      canon = canonicalizePath(candidate);
+    } catch {
+      canon = path.resolve(candidate);
+    }
+    const key = platform === 'win32' ? canon.toLowerCase() : canon;
+    if (!deduped.has(key)) {
+      deduped.set(key, path.resolve(candidate));
+    }
+  }
+  return Array.from(deduped.values());
+}
 
 export type ApplyPatchFileAction = {
   filePath: string;
@@ -171,6 +261,40 @@ function extractExitCodeFromOutput(output: string): number | undefined {
 
 /** Max bytes consumed per file per poll tick so bursts cannot stall the event loop. */
 const MAX_POLL_CHUNK_BYTES = 256 * 1024;
+const MAX_ZST_COMPRESSED_BYTES = 32 * 1024 * 1024;
+const MAX_ZST_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+async function decompressZstFile(filePath: string): Promise<Buffer | null> {
+  const zstdFn = (zlib as unknown as { zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer }).zstdDecompressSync;
+  if (typeof zstdFn !== 'function') return null;
+  try {
+    const stat = await fs.stat(filePath);
+    if (stat.size === 0 || stat.size > MAX_ZST_COMPRESSED_BYTES) return null;
+    const raw = await fs.readFile(filePath);
+    return zstdFn(raw, { maxOutputLength: MAX_ZST_DECOMPRESSED_BYTES });
+  } catch {
+    // Ignore transient partial-frame writes on active .jsonl.zst files
+    return null;
+  }
+}
+
+async function readFirstHeadLine(filePath: string, totalSize: number): Promise<string> {
+  if (totalSize <= 0) return '';
+  const maxRead = Math.min(totalSize, MAX_POLL_CHUNK_BYTES);
+  let targetBytes = Math.min(maxRead, TAIL_HYDRATE_BYTES);
+
+  while (true) {
+    const buf = await readRangeWithRetry(filePath, 0, targetBytes);
+    const nlIdx = buf.indexOf(0x0a);
+    if (nlIdx >= 0) {
+      return buf.subarray(0, nlIdx).toString('utf8').trim();
+    }
+    if (targetBytes >= maxRead) {
+      return buf.toString('utf8').trim();
+    }
+    targetBytes = Math.min(maxRead, targetBytes + TAIL_HYDRATE_BYTES);
+  }
+}
 
 function verbForAction(action: FileActivityState): string {
   return action === 'reading'
@@ -184,6 +308,7 @@ function verbForAction(action: FileActivityState): string {
 
 export type CodexTailerOptions = {
   sessionsDir?: string;
+  getCustomCodexPath?: () => string | undefined;
   pollIntervalMs?: number;
   rescanIntervalMs?: number;
   isEnabled?: () => boolean;
@@ -195,7 +320,8 @@ export type CodexTailerOptions = {
 };
 
 export class CodexTailer {
-  private readonly sessionsDir: string;
+  private readonly sessionsDir?: string;
+  private readonly getCustomCodexPath?: () => string | undefined;
   private readonly pollIntervalMs: number;
   private readonly rescanIntervalMs: number;
   private readonly isEnabled: () => boolean;
@@ -207,13 +333,15 @@ export class CodexTailer {
 
   private readonly cursors = new Map<string, CodexCursor>();
   private readonly matchedConvIds = new Set<string>();
+  private lastDiagnostics: CodexDiagnostics = { dirsScanned: 0, activeFiles: 0, matchedFiles: 0 };
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private rescanTimer: ReturnType<typeof setInterval> | null = null;
   private reading = false;
   private stopped = false;
 
   constructor(options: CodexTailerOptions) {
-    this.sessionsDir = options.sessionsDir ?? path.join(os.homedir(), '.codex', 'sessions');
+    this.sessionsDir = options.sessionsDir;
+    this.getCustomCodexPath = options.getCustomCodexPath;
     this.pollIntervalMs = options.pollIntervalMs ?? 200;
     this.rescanIntervalMs = options.rescanIntervalMs ?? 2500;
     this.isEnabled = options.isEnabled ?? (() => true);
@@ -222,6 +350,25 @@ export class CodexTailer {
     this.commandStore = options.commandStore;
     this.onEvent = options.onEvent;
     this.onError = options.onError;
+  }
+
+  getDiagnostics(): CodexDiagnostics {
+    return {
+      dirsScanned: this.lastDiagnostics.dirsScanned,
+      activeFiles: this.lastDiagnostics.activeFiles,
+      matchedFiles: this.matchedConvIds.size,
+    };
+  }
+
+  async clearAndRehydrate(workspaceRoot: string | null): Promise<void> {
+    this.cursors.clear();
+    this.matchedConvIds.clear();
+    this.lastDiagnostics = { dirsScanned: 0, activeFiles: 0, matchedFiles: 0 };
+    if (workspaceRoot) {
+      await this.hydrateForWorkspace(workspaceRoot);
+    } else {
+      await this.discoverActiveTranscripts(true);
+    }
   }
 
   async start(): Promise<void> {
@@ -245,49 +392,71 @@ export class CodexTailer {
 
   async discoverActiveTranscripts(seekToEnd: boolean): Promise<void> {
     if (this.stopped || !this.isEnabled()) return;
-    try {
-      await fs.access(this.sessionsDir);
-    } catch {
-      // ~/.codex/sessions does not exist on machines without Codex CLI
-      return;
-    }
+
+    const rootDirs = this.sessionsDir
+      ? [this.sessionsDir]
+      : await resolveCodexSessionDirs({ customPath: this.getCustomCodexPath?.() });
 
     const now = Date.now();
     const cutoff = now - ACTIVE_TRANSCRIPT_WINDOW_MS;
     const activeSet = new Set<string>();
     const dateFolders = getRecentDateFolders(now);
+    let dirsScanned = 0;
 
-    for (const relDay of dateFolders) {
-      const dayDir = path.join(this.sessionsDir, relDay);
-      let entries;
+    for (const rootDir of rootDirs) {
       try {
-        entries = await fs.readdir(dayDir, { withFileTypes: true });
+        await fs.access(rootDir);
+        dirsScanned += 1;
       } catch {
         continue;
       }
 
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-        const filePath = path.join(dayDir, entry.name);
+      for (const relDay of dateFolders) {
+        const dayDir = path.join(rootDir, relDay);
+        let entries;
         try {
-          const stat = await fs.stat(filePath);
-          if (stat.mtimeMs < cutoff) continue;
-          activeSet.add(filePath);
-          if (!this.cursors.has(filePath)) {
-            const baseId = path.basename(filePath, '.jsonl');
-            const convId = `codex:${baseId}`;
-            const preMatched = this.matchedConvIds.has(convId);
-            this.cursors.set(filePath, {
-              offset: seekToEnd ? stat.size : 0,
-              partialLine: '',
-              convId,
-              workspaceAffinity: preMatched ? 'match' : 'unknown',
-              seenCallIds: new Set<string>(),
-              commandByCallId: new Map<string, string>(),
-            });
-          }
+          entries = await fs.readdir(dayDir, { withFileTypes: true });
         } catch {
-          // Ignore transient stat errors
+          continue;
+        }
+
+        for (const entry of entries) {
+          if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+          const isZst = entry.name.endsWith('.jsonl.zst');
+          const isJsonl = !isZst && entry.name.endsWith('.jsonl');
+          if (!isZst && !isJsonl) continue;
+
+          const filePath = path.join(dayDir, entry.name);
+          try {
+            const stat = await fs.stat(filePath);
+            if (stat.mtimeMs < cutoff) continue;
+            activeSet.add(filePath);
+            if (!this.cursors.has(filePath)) {
+              const baseId = isZst
+                ? entry.name.slice(0, -'.jsonl.zst'.length)
+                : entry.name.slice(0, -'.jsonl'.length);
+              const convId = `codex:${baseId}`;
+              const preMatched = this.matchedConvIds.has(convId);
+              let decompressedOffset = 0;
+              if (isZst && seekToEnd) {
+                const decomp = await decompressZstFile(filePath);
+                if (decomp) decompressedOffset = decomp.length;
+              }
+              this.cursors.set(filePath, {
+                offset: !isZst && seekToEnd ? stat.size : 0,
+                partialLine: '',
+                isZst,
+                lastFileSize: seekToEnd ? stat.size : 0,
+                decompressedOffset,
+                convId,
+                workspaceAffinity: preMatched ? 'match' : 'unknown',
+                seenCallIds: new Set<string>(),
+                commandByCallId: new Map<string, string>(),
+              });
+            }
+          } catch {
+            // Ignore transient stat errors
+          }
         }
       }
     }
@@ -297,6 +466,12 @@ export class CodexTailer {
         this.cursors.delete(existing);
       }
     }
+
+    this.lastDiagnostics = {
+      dirsScanned,
+      activeFiles: activeSet.size,
+      matchedFiles: this.matchedConvIds.size,
+    };
   }
 
   async hydrateForWorkspace(workspaceRoot: string | null): Promise<void> {
@@ -315,16 +490,33 @@ export class CodexTailer {
         const stat = await fs.stat(filePath);
         if (stat.size === 0) continue;
 
-        // Read head (first 4KB) for session_meta.cwd and tail (64KB) for latest model/tokens
-        const headBuf = await readRangeWithRetry(filePath, 0, Math.min(stat.size, 4096));
-        const headLines = headBuf.toString('utf8').split('\n');
-        let affinity: WorkspaceAffinity = 'unknown';
+        let headLine = '';
+        let tailLines: string[] = [];
 
-        for (const raw of headLines) {
-          const t = raw.trim();
-          if (!t) continue;
+        if (cursor.isZst) {
+          const decomp = await decompressZstFile(filePath);
+          if (!decomp || decomp.length === 0) continue;
+          cursor.decompressedOffset = decomp.length;
+          cursor.lastFileSize = stat.size;
+          const nlIdx = decomp.indexOf(0x0a);
+          headLine = (nlIdx >= 0 ? decomp.subarray(0, nlIdx) : decomp).toString('utf8').trim();
+          const tailStart = Math.max(0, decomp.length - TAIL_HYDRATE_BYTES);
+          tailLines = decomp.subarray(tailStart).toString('utf8').split('\n');
+          if (tailStart > 0 && tailLines.length > 0) tailLines.shift();
+        } else {
+          // Read complete line 1 (up to 256KB) for session_meta.cwd and tail (64KB) for latest model/tokens
+          headLine = await readFirstHeadLine(filePath, stat.size);
+          const readLen = Math.min(stat.size, TAIL_HYDRATE_BYTES);
+          const startOffset = stat.size - readLen;
+          const tailBuf = await readRangeWithRetry(filePath, startOffset, readLen);
+          tailLines = tailBuf.toString('utf8').split('\n');
+          if (startOffset > 0 && tailLines.length > 0) tailLines.shift();
+        }
+
+        let affinity: WorkspaceAffinity = 'unknown';
+        if (headLine) {
           try {
-            const p = JSON.parse(t) as CodexLine;
+            const p = JSON.parse(headLine) as CodexLine;
             if (p.type === 'session_meta' && p.payload?.cwd) {
               this.bindCodexParent(cursor, p.payload);
               cursor.cwd = p.payload.cwd;
@@ -333,18 +525,11 @@ export class CodexTailer {
                 : isSharedSystemPath(p.payload.cwd)
                   ? 'unknown'
                   : 'other';
-              break;
             }
           } catch {
-            // Incomplete head boundary line
+            // Incomplete or invalid head line
           }
         }
-
-        const readLen = Math.min(stat.size, TAIL_HYDRATE_BYTES);
-        const startOffset = stat.size - readLen;
-        const tailBuf = await readRangeWithRetry(filePath, startOffset, readLen);
-        const tailLines = tailBuf.toString('utf8').split('\n');
-        if (startOffset > 0 && tailLines.length > 0) tailLines.shift();
 
         let latestTokenLine: CodexLine | null = null;
         for (const raw of tailLines) {
@@ -382,6 +567,7 @@ export class CodexTailer {
         // Ignore hydration errors
       }
     }
+    this.lastDiagnostics.matchedFiles = this.matchedConvIds.size;
   }
 
   async poll(): Promise<void> {
@@ -399,6 +585,42 @@ export class CodexTailer {
   private async pollSingleFile(filePath: string, cursor: CodexCursor): Promise<void> {
     try {
       const stat = await fs.stat(filePath);
+
+      if (cursor.isZst) {
+        if (stat.size < cursor.lastFileSize) {
+          cursor.decompressedOffset = 0;
+          cursor.partialLine = '';
+        }
+        if (stat.size === cursor.lastFileSize) return;
+
+        const decomp = await decompressZstFile(filePath);
+        if (!decomp) return;
+        if (decomp.length < cursor.decompressedOffset) {
+          cursor.decompressedOffset = 0;
+          cursor.partialLine = '';
+        }
+        if (decomp.length === cursor.decompressedOffset) {
+          cursor.lastFileSize = stat.size;
+          return;
+        }
+
+        const remaining = decomp.length - cursor.decompressedOffset;
+        let slice = decomp.subarray(
+          cursor.decompressedOffset,
+          cursor.decompressedOffset + Math.min(remaining, MAX_POLL_CHUNK_BYTES)
+        );
+        if (remaining > MAX_POLL_CHUNK_BYTES) {
+          const lastNl = slice.lastIndexOf(0x0a);
+          if (lastNl >= 0) slice = slice.subarray(0, lastNl + 1);
+        }
+        cursor.decompressedOffset += slice.length;
+        if (cursor.decompressedOffset >= decomp.length) {
+          cursor.lastFileSize = stat.size;
+        }
+        this.consumeUtf8Chunk(cursor, slice);
+        return;
+      }
+
       if (stat.size < cursor.offset) {
         cursor.offset = 0;
         cursor.partialLine = '';
@@ -413,18 +635,21 @@ export class CodexTailer {
         if (lastNl >= 0) buf = buf.subarray(0, lastNl + 1);
       }
       cursor.offset += buf.length;
-
-      const chunk = cursor.partialLine + buf.toString('utf8');
-      const lines = chunk.split('\n');
-      cursor.partialLine = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        this.processLine(cursor, trimmed);
-      }
+      this.consumeUtf8Chunk(cursor, buf);
     } catch (err) {
       this.onError?.(err);
+    }
+  }
+
+  private consumeUtf8Chunk(cursor: CodexCursor, buf: Buffer): void {
+    const chunk = cursor.partialLine + buf.toString('utf8');
+    const lines = chunk.split('\n');
+    cursor.partialLine = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      this.processLine(cursor, trimmed);
     }
   }
 
@@ -764,10 +989,16 @@ export class CodexTailer {
   setActiveFileForTest(filePath: string, initialOffset = 0): void {
     this.cursors.clear();
     this.matchedConvIds.clear();
-    const baseId = path.basename(filePath, '.jsonl');
+    const isZst = filePath.endsWith('.jsonl.zst');
+    const baseId = isZst
+      ? path.basename(filePath, '.jsonl.zst')
+      : path.basename(filePath, '.jsonl');
     this.cursors.set(filePath, {
       offset: initialOffset,
       partialLine: '',
+      isZst,
+      lastFileSize: 0,
+      decompressedOffset: initialOffset,
       convId: `codex:${baseId}`,
       workspaceAffinity: 'unknown',
       seenCallIds: new Set<string>(),
