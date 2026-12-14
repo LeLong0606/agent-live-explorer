@@ -7,6 +7,7 @@ import type {
   PluginSettings,
 } from '../../shared/types.ts';
 import { AgentLiveCard } from './AgentLiveCard.tsx';
+import { SearchBox } from './SearchBox.tsx';
 
 type Props = {
   agents: AgentInfo[];
@@ -42,6 +43,7 @@ export function AgentsMonitor({
   onClearCommands,
 }: Props) {
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
 
   const latestCommandByAgent = useMemo(() => {
     const map = new Map<string, CommandWindowEntry>();
@@ -53,11 +55,30 @@ export function AgentsMonitor({
 
   const effectiveAgents = agents;
 
+  const trimmedQuery = query.trim().toLowerCase();
+  const queriedAgents = useMemo(() => {
+    if (!trimmedQuery) return effectiveAgents;
+    return effectiveAgents.filter((a) => {
+      const cmd = latestCommandByAgent.get(a.id);
+      const haystack = [
+        a.role,
+        a.model ?? '',
+        a.provider ?? '',
+        a.typeName,
+        cmd?.commandLine ?? '',
+        cmd?.toolSummary ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(trimmedQuery);
+    });
+  }, [effectiveAgents, latestCommandByAgent, trimmedQuery]);
+
   const visibleAgents = useMemo(() => {
-    if (!selectedAgentId) return effectiveAgents;
-    const filtered = effectiveAgents.filter((a) => a.id === selectedAgentId);
-    return filtered.length > 0 ? filtered : effectiveAgents;
-  }, [effectiveAgents, selectedAgentId]);
+    if (!selectedAgentId) return queriedAgents;
+    const filtered = queriedAgents.filter((a) => a.id === selectedAgentId);
+    return filtered.length > 0 ? filtered : queriedAgents;
+  }, [queriedAgents, selectedAgentId]);
 
   const gridClass =
     visibleAgents.length <= 1
@@ -70,8 +91,17 @@ export function AgentsMonitor({
 
   return (
     <div className="ag-agents-monitor">
-      {(effectiveAgents.length > 1 || hasDoneCommands) && (
+      {(effectiveAgents.length > 0 || hasDoneCommands) && (
         <div className="ag-agents-toolbar">
+          {effectiveAgents.length > 0 && (
+            <SearchBox
+              className="ag-agents-search"
+              value={query}
+              onChange={setQuery}
+              placeholder="Filter agents, models, commands..."
+              ariaLabel="Filter agents"
+            />
+          )}
           <div className="ag-agents-filters">
             <button
               type="button"
@@ -116,7 +146,14 @@ export function AgentsMonitor({
         </div>
       )}
 
-      {visibleAgents.length === 0 ? (
+      {visibleAgents.length === 0 && effectiveAgents.length > 0 ? (
+        <div className="ag-empty-card" style={{ margin: 'auto' }}>
+          <strong>No matching agents</strong>
+          <button type="button" className="ag-btn ag-empty-action" onClick={() => setQuery('')}>
+            Clear
+          </button>
+        </div>
+      ) : visibleAgents.length === 0 ? (
         <div className="ag-empty-card" style={{ margin: 'auto' }}>
           <strong>No active agents in this workspace</strong>
           <span style={{ fontSize: 11 }}>

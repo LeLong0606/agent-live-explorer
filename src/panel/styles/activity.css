@@ -2316,3 +2316,33 @@ body,
   font-size: 11px;
   color: var(--ag-muted);
 }
+
+/* Search boxes (Timeline / Agents) and restored badge */
+.ag-search-box {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.ag-timeline-search,
+.ag-agents-search {
+  flex: 1 1 130px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ag-search-db-cue {
+  align-self: flex-start;
+  margin: 6px 0;
+}
+
+.ag-restored-pill {
+  font-family: var(--ag-font-mono);
+  font-size: 9.5px;
+  line-height: 1.4;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px dashed var(--ag-border);
+  color: var(--ag-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

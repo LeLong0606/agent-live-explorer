@@ -255,3 +255,36 @@ describe('SubagentRegistry per-conversation roots', () => {
     expect(['x', 'y']).toContain(reg.resolveRootConvId('x'));
   });
 });
+
+describe('SubagentRegistry restored agents', () => {
+  it('hydrates agents as restored/idle under their root and clears the flag on live activity', () => {
+    const reg = new SubagentRegistry();
+    reg.hydrateAgents([
+      { id: 'claude:main', rootConvId: 'claude:main', role: 'Claude Code', isMain: true, turns: 4, updatedAt: 5000 },
+      { id: 'claude:sub', rootConvId: 'claude:main', role: 'Reviewer', isMain: false, turns: 1, updatedAt: 4000 },
+    ]);
+    const [main, sub] = [
+      reg.getAgents().find((a) => a.id === 'claude:main')!,
+      reg.getAgents().find((a) => a.id === 'claude:sub')!,
+    ];
+    expect(main.restored).toBe(true);
+    expect(main.status).toBe('idle');
+    expect(main.rootConvId).toBe('claude:main');
+    expect(sub.rootConvId).toBe('claude:main');
+    expect(reg.resolveRootConvId('claude:sub')).toBe('claude:main');
+
+    reg.touchAgent('claude:main', 'claude-sonnet-4-6', 'claude-code');
+    const live = reg.getAgents().find((a) => a.id === 'claude:main')!;
+    expect(live.status).toBe('working');
+    expect(live.restored).toBeUndefined();
+    expect(reg.getAgents().find((a) => a.id === 'claude:sub')!.restored).toBe(true);
+  });
+
+  it('keeps the restored main agent as the single main of its root', () => {
+    const reg = new SubagentRegistry();
+    reg.hydrateAgents([{ id: 'claude:main', rootConvId: 'claude:main', role: 'Claude Code', isMain: true }]);
+    const again = reg.touchAgent('claude:main', undefined, 'claude-code');
+    expect(again.isMain).toBe(true);
+    expect(reg.getAgents().filter((a) => a.isMain)).toHaveLength(1);
+  });
+});

@@ -100,6 +100,10 @@ export function resolveAutoFollow(
   }
   if (best.rootConvId === current.rootConvId) return state;
 
+  // A restored/idle chat never blocks a chat that just started working
+  if (current.status === 'idle' && best.status === 'working') {
+    return { ...state, autoId: best.rootConvId, lastSwitchAt: now };
+  }
   const currentStillBusy = current.status === 'working' && now - current.lastActivityAt < AUTO_QUIET_MS;
   if (currentStillBusy) return state;
   if (now - state.lastSwitchAt < AUTO_COOLDOWN_MS) return state;

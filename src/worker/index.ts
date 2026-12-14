@@ -8,6 +8,7 @@ import {
 } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
+  type AgentInfo,
   type AgentProvider,
   type CommandWindowEntry,
   type GitFileChange,
@@ -610,7 +611,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!coreClient.isReady()) return { rows: [], nextCursor: null };
       try {
         return await coreClient.request('query_logs', {
-          project: input.project ?? '',
+          // Default to the current workspace so history search never crosses projects
+          project: input.project || getProjectKey(workspaceRoot, workspaceName),
+          sessionId: input.sessionId ?? '',
+          query: input.query ?? '',
           cursorTs: input.cursorTs,
           cursorId: input.cursorId,
           limit: input.limit ?? 50,
@@ -686,37 +690,114 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
 
-        // Hydrate persisted Commands and Timeline before live tailers run (keep Agents tab strictly live)
+        // Restore ONLY the most recent conversation of this exact project from the local DB
+        // (agents shown idle + commands + timeline, all tagged with its rootConvId).
         if (coreClient.isReady() && workspaceRoot) {
           const proj = getProjectKey(workspaceRoot, workspaceName);
           try {
-            const [cmdRes, logRes] = await Promise.all([
-              coreClient.request<{ rows?: CommandWindowEntry[] }>('query_commands', { project: proj, limit: 30 }),
-              coreClient.request<{ rows?: Array<{ id: number; kind: string; ts: number; payload: string; agentId: string; agentRole: string; agentColor: string; title: string; detail: string }> }>('query_logs', { project: proj, limit: 50 }),
-            ]);
-            if (Array.isArray(cmdRes?.rows)) {
-              commandStore.hydrateCommands(cmdRes.rows);
-            }
-            if (Array.isArray(logRes?.rows)) {
-              const tl = logRes.rows
-                .filter((r) => r.kind === 'file' || r.kind === 'tool' || r.kind === 'thinking' || r.kind === 'status')
-                .map((r) => ({
-                  id: `db-${r.id}`,
-                  timestamp: r.ts,
-                  agentId: r.agentId || 'main',
-                  agentRole: r.agentRole || 'Agent',
-                  agentColor: r.agentColor || '#f59e0b',
-                  kind: r.kind as 'file' | 'tool' | 'thinking' | 'status',
-                  title: r.title || r.payload,
-                  ...(r.detail ? { detail: r.detail } : {}),
-                }));
-              subagentRegistry.hydrateTimeline(tl);
+            const latest = await coreClient.request<{ sessionId?: string | null }>(
+              'query_latest_session',
+              { project: proj }
+            );
+            const sessionId = latest?.sessionId;
+            if (sessionId) {
+              type RestoredAgentRow = Partial<AgentInfo> & { id: string; sessionId?: string };
+              type RestoredCommandRow = {
+                id: string;
+                sessionId?: string;
+                agentId: string;
+                commandLine: string;
+                toolSummary: string;
+                status: 'running' | 'done' | 'error';
+                exitCode: number | null;
+                outputPreview: string;
+                startedAt: number;
+                finishedAt: number | null;
+              };
+              type RestoredLogRow = {
+                id: number;
+                kind: string;
+                ts: number;
+                payload: string;
+                agentId: string;
+                agentRole: string;
+                agentColor: string;
+                title: string;
+                detail: string;
+              };
+              const [agRes, cmdRes, logRes] = await Promise.all([
+                coreClient.request<{ rows?: RestoredAgentRow[] }>('query_agents', {
+                  project: proj,
+                  sessionId,
+                  limit: 30,
+                }),
+                coreClient.request<{ rows?: RestoredCommandRow[] }>('query_commands', {
+                  project: proj,
+                  sessionId,
+                  limit: 25,
+                }),
+                coreClient.request<{ rows?: RestoredLogRow[] }>('query_logs', {
+                  project: proj,
+                  sessionId,
+                  limit: 50,
+                }),
+              ]);
+              const agentRows = Array.isArray(agRes?.rows) ? agRes.rows : [];
+              const agentById = new Map(agentRows.map((a) => [a.id, a]));
+              if (agentRows.length > 0) {
+                subagentRegistry.hydrateAgents(
+                  agentRows.map((a) => ({ ...a, rootConvId: sessionId }))
+                );
+              }
+              if (Array.isArray(cmdRes?.rows)) {
+                commandStore.hydrateCommands(
+                  cmdRes.rows.map((c) => {
+                    const owner = agentById.get(c.agentId);
+                    return {
+                      id: c.id,
+                      rootConvId: sessionId,
+                      agentId: c.agentId,
+                      agentRole: owner?.role ?? 'Agent',
+                      ...(owner?.model ? { agentModel: owner.model } : {}),
+                      agentColor: owner?.color ?? '#f59e0b',
+                      commandLine: c.commandLine,
+                      toolSummary: c.toolSummary,
+                      status: c.status,
+                      exitCode: c.exitCode,
+                      outputPreview: c.outputPreview,
+                      startedAt: c.startedAt,
+                      finishedAt: c.finishedAt,
+                    };
+                  })
+                );
+              }
+              if (Array.isArray(logRes?.rows)) {
+                const tl = logRes.rows
+                  .filter(
+                    (r) =>
+                      r.kind === 'file' ||
+                      r.kind === 'tool' ||
+                      r.kind === 'thinking' ||
+                      r.kind === 'status'
+                  )
+                  .map((r) => ({
+                    id: `db-${r.id}`,
+                    timestamp: r.ts,
+                    agentId: r.agentId || 'main',
+                    agentRole: r.agentRole || 'Agent',
+                    agentColor: r.agentColor || '#f59e0b',
+                    rootConvId: sessionId,
+                    kind: r.kind as 'file' | 'tool' | 'thinking' | 'status',
+                    title: r.title || r.payload,
+                    ...(r.detail ? { detail: r.detail } : {}),
+                  }));
+                subagentRegistry.hydrateTimeline(tl);
+              }
             }
           } catch {
             // Non-fatal hydration failure
           }
         }
-
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
           claudeTailer.hydrateForWorkspace(workspaceRoot),

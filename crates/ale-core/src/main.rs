@@ -124,12 +124,14 @@ fn handle_request(
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
+            let session = req.args["sessionId"].as_str();
+            let query = req.args["query"].as_str();
             let limit = req.args["limit"].as_u64().unwrap_or(50) as usize;
             let cursor = match (req.args["cursorTs"].as_i64(), req.args["cursorId"].as_i64()) {
                 (Some(ts), Some(id)) => Some((ts, id)),
                 _ => None,
             };
-            match db.query_logs(project, cursor, limit) {
+            match db.query_logs(project, session, query, cursor, limit) {
                 Ok(page) => Response::ok(req.id, serde_json::to_value(page).unwrap_or_default()),
                 Err(e) => Response::err(req.id, e),
             }
@@ -158,13 +160,24 @@ fn handle_request(
                 Err(e) => Response::err(req.id, format!("Invalid command payload: {e}")),
             }
         }
+        "query_latest_session" => {
+            let Some(ref db) = db_handle else {
+                return Response::err(req.id, "DB not initialized");
+            };
+            let project = req.args["project"].as_str().unwrap_or("");
+            match db.query_latest_session(project) {
+                Ok(session) => Response::ok(req.id, json!({ "sessionId": session })),
+                Err(e) => Response::err(req.id, e),
+            }
+        }
         "query_agents" => {
             let Some(ref db) = db_handle else {
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
+            let session = req.args["sessionId"].as_str();
             let limit = req.args["limit"].as_u64().unwrap_or(50) as usize;
-            match db.query_agents(project, limit) {
+            match db.query_agents(project, session, limit) {
                 Ok(rows) => Response::ok(req.id, json!({ "rows": rows })),
                 Err(e) => Response::err(req.id, e),
             }
@@ -174,8 +187,9 @@ fn handle_request(
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
+            let session = req.args["sessionId"].as_str();
             let limit = req.args["limit"].as_u64().unwrap_or(30) as usize;
-            match db.query_commands(project, limit) {
+            match db.query_commands(project, session, limit) {
                 Ok(rows) => Response::ok(req.id, json!({ "rows": rows })),
                 Err(e) => Response::err(req.id, e),
             }

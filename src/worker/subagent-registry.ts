@@ -274,6 +274,7 @@ export class SubagentRegistry {
   ): AgentInfo {
     const info = this.ensureAgent(convId, false, provider, isSubagentHint);
     info.status = 'working';
+    if (info.restored) delete info.restored;
     info.lastActivityAt = Date.now();
     if (model) {
       info.model = model;
@@ -447,6 +448,9 @@ export class SubagentRegistry {
     const now = Date.now();
     for (const ag of agents) {
       if (this.agents.has(ag.id)) continue;
+      const restoredRoot = ag.rootConvId ?? ag.id;
+      if (restoredRoot !== ag.id) this.parentByConv.set(ag.id, restoredRoot);
+      if (ag.isMain && restoredRoot === ag.id) this.mainConvIdByRoot.set(restoredRoot, ag.id);
       const inputTokens = Number.isFinite(ag.inputTokens) ? Number(ag.inputTokens) : 0;
       const outputTokens = Number.isFinite(ag.outputTokens) ? Number(ag.outputTokens) : 0;
       const cacheReadTokens = Number.isFinite(ag.cacheReadTokens) ? Number(ag.cacheReadTokens) : 0;
@@ -465,7 +469,8 @@ export class SubagentRegistry {
         role: ag.role || 'Agent',
         typeName: ag.typeName || 'agent',
         ...(ag.provider ? { provider: ag.provider } : {}),
-        rootConvId: ag.rootConvId ?? this.resolveRootConvId(ag.id),
+        rootConvId: restoredRoot,
+        restored: true,
         ...(ag.parentConvId ? { parentConvId: ag.parentConvId } : {}),
         ...(ag.model ? { model: ag.model } : {}),
         color: ag.color || '#f59e0b',

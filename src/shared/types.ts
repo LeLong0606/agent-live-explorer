@@ -54,6 +54,8 @@ export type AgentInfo = {
   provider?: AgentProvider;
   rootConvId?: string;
   parentConvId?: string;
+  /** True for agents rebuilt from the local DB after a restart until live activity arrives. */
+  restored?: boolean;
   model?: string;
   color: string;
   isMain: boolean;
@@ -337,7 +339,14 @@ declare module 'orca' {
       output: UsageSummaryPayload | null;
     };
     queryActivityLogs: {
-      input: { project?: string; cursorTs?: number; cursorId?: number; limit?: number };
+      input: {
+        project?: string;
+        sessionId?: string;
+        query?: string;
+        cursorTs?: number;
+        cursorId?: number;
+        limit?: number;
+      };
       output: ActivityLogsPage;
     };
     switchDataDir: {

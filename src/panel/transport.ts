@@ -22,6 +22,8 @@ export type TransportClient = {
   getUsageSummary(): Promise<UsageSummaryPayload | null>;
   queryActivityLogs(input?: {
     project?: string;
+    sessionId?: string;
+    query?: string;
     cursorTs?: number;
     cursorId?: number;
     limit?: number;
@@ -80,6 +82,8 @@ class OrcaTransport implements TransportClient {
 
   queryActivityLogs(input: {
     project?: string;
+    sessionId?: string;
+    query?: string;
     cursorTs?: number;
     cursorId?: number;
     limit?: number;

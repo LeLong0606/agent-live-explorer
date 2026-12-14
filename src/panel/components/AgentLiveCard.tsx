@@ -168,6 +168,11 @@ export function AgentLiveCard({
           <span className={`ag-status-pill ${agent.status}`}>
             {isWorking ? 'Working' : 'Idle'}
           </span>
+          {agent.restored && (
+            <span className="ag-restored-pill" title="Restored from the local history; live activity will replace it">
+              Restored
+            </span>
+          )}
         </div>
         <div className="ag-agent-live-meta">
           {agent.contextTokens > 0 && (

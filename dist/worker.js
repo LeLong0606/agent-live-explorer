@@ -6552,6 +6552,7 @@ var SubagentRegistry = class {
   touchAgent(convId, model, provider = "antigravity", isSubagentHint = false) {
     const info = this.ensureAgent(convId, false, provider, isSubagentHint);
     info.status = "working";
+    if (info.restored) delete info.restored;
     info.lastActivityAt = Date.now();
     if (model) {
       info.model = model;
@@ -6674,6 +6675,9 @@ var SubagentRegistry = class {
     const now = Date.now();
     for (const ag of agents) {
       if (this.agents.has(ag.id)) continue;
+      const restoredRoot = ag.rootConvId ?? ag.id;
+      if (restoredRoot !== ag.id) this.parentByConv.set(ag.id, restoredRoot);
+      if (ag.isMain && restoredRoot === ag.id) this.mainConvIdByRoot.set(restoredRoot, ag.id);
       const inputTokens = Number.isFinite(ag.inputTokens) ? Number(ag.inputTokens) : 0;
       const outputTokens = Number.isFinite(ag.outputTokens) ? Number(ag.outputTokens) : 0;
       const cacheReadTokens = Number.isFinite(ag.cacheReadTokens) ? Number(ag.cacheReadTokens) : 0;
@@ -6686,7 +6690,8 @@ var SubagentRegistry = class {
         role: ag.role || "Agent",
         typeName: ag.typeName || "agent",
         ...ag.provider ? { provider: ag.provider } : {},
-        rootConvId: ag.rootConvId ?? this.resolveRootConvId(ag.id),
+        rootConvId: restoredRoot,
+        restored: true,
         ...ag.parentConvId ? { parentConvId: ag.parentConvId } : {},
         ...ag.model ? { model: ag.model } : {},
         color: ag.color || "#f59e0b",
@@ -7276,7 +7281,10 @@ async function activate(orca) {
       if (!coreClient.isReady()) return { rows: [], nextCursor: null };
       try {
         return await coreClient.request("query_logs", {
-          project: input.project ?? "",
+          // Default to the current workspace so history search never crosses projects
+          project: input.project || getProjectKey(workspaceRoot, workspaceName),
+          sessionId: input.sessionId ?? "",
+          query: input.query ?? "",
           cursorTs: input.cursorTs,
           cursorId: input.cursorId,
           limit: input.limit ?? 50
@@ -7347,25 +7355,74 @@ async function activate(orca) {
         if (coreClient.isReady() && workspaceRoot) {
           const proj = getProjectKey(workspaceRoot, workspaceName);
           try {
-            const [cmdRes, logRes] = await Promise.all([
-              coreClient.request("query_commands", { project: proj, limit: 30 }),
-              coreClient.request("query_logs", { project: proj, limit: 50 })
-            ]);
-            if (Array.isArray(cmdRes?.rows)) {
-              commandStore.hydrateCommands(cmdRes.rows);
-            }
-            if (Array.isArray(logRes?.rows)) {
-              const tl = logRes.rows.filter((r) => r.kind === "file" || r.kind === "tool" || r.kind === "thinking" || r.kind === "status").map((r) => ({
-                id: `db-${r.id}`,
-                timestamp: r.ts,
-                agentId: r.agentId || "main",
-                agentRole: r.agentRole || "Agent",
-                agentColor: r.agentColor || "#f59e0b",
-                kind: r.kind,
-                title: r.title || r.payload,
-                ...r.detail ? { detail: r.detail } : {}
-              }));
-              subagentRegistry.hydrateTimeline(tl);
+            const latest = await coreClient.request(
+              "query_latest_session",
+              { project: proj }
+            );
+            const sessionId = latest?.sessionId;
+            if (sessionId) {
+              const [agRes, cmdRes, logRes] = await Promise.all([
+                coreClient.request("query_agents", {
+                  project: proj,
+                  sessionId,
+                  limit: 30
+                }),
+                coreClient.request("query_commands", {
+                  project: proj,
+                  sessionId,
+                  limit: 25
+                }),
+                coreClient.request("query_logs", {
+                  project: proj,
+                  sessionId,
+                  limit: 50
+                })
+              ]);
+              const agentRows = Array.isArray(agRes?.rows) ? agRes.rows : [];
+              const agentById = new Map(agentRows.map((a) => [a.id, a]));
+              if (agentRows.length > 0) {
+                subagentRegistry.hydrateAgents(
+                  agentRows.map((a) => ({ ...a, rootConvId: sessionId }))
+                );
+              }
+              if (Array.isArray(cmdRes?.rows)) {
+                commandStore.hydrateCommands(
+                  cmdRes.rows.map((c) => {
+                    const owner = agentById.get(c.agentId);
+                    return {
+                      id: c.id,
+                      rootConvId: sessionId,
+                      agentId: c.agentId,
+                      agentRole: owner?.role ?? "Agent",
+                      ...owner?.model ? { agentModel: owner.model } : {},
+                      agentColor: owner?.color ?? "#f59e0b",
+                      commandLine: c.commandLine,
+                      toolSummary: c.toolSummary,
+                      status: c.status,
+                      exitCode: c.exitCode,
+                      outputPreview: c.outputPreview,
+                      startedAt: c.startedAt,
+                      finishedAt: c.finishedAt
+                    };
+                  })
+                );
+              }
+              if (Array.isArray(logRes?.rows)) {
+                const tl = logRes.rows.filter(
+                  (r) => r.kind === "file" || r.kind === "tool" || r.kind === "thinking" || r.kind === "status"
+                ).map((r) => ({
+                  id: `db-${r.id}`,
+                  timestamp: r.ts,
+                  agentId: r.agentId || "main",
+                  agentRole: r.agentRole || "Agent",
+                  agentColor: r.agentColor || "#f59e0b",
+                  rootConvId: sessionId,
+                  kind: r.kind,
+                  title: r.title || r.payload,
+                  ...r.detail ? { detail: r.detail } : {}
+                }));
+                subagentRegistry.hydrateTimeline(tl);
+              }
             }
           } catch {
           }

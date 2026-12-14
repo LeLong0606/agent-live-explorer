@@ -45,6 +45,8 @@ export type IpcBridgeDeps = {
   getUsageSummary?: () => Promise<UsageSummaryPayload | null>;
   queryActivityLogs?: (input: {
     project?: string;
+    sessionId?: string;
+    query?: string;
     cursorTs?: number;
     cursorId?: number;
     limit?: number;

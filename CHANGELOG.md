@@ -5,6 +5,15 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-14
+
+### Added
+- Restore the single latest conversation per workspace from ale.db on startup (Restored badge, rootConvId preserved, immediate Auto promotion when a new chat starts working).
+- Live plus SQLite search (escaped LIKE) on Timeline and a quick filter on Agents, scoped to the current project and safe at 220px width.
+
+### Fixed
+- Codex CLI on Windows: O(n) PowerShell command parser and cached canonical worktree matching.
+
 ## [0.8.3] - 2026-12-14
 
 ### Added

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   evaluateContextUsage,
   formatContextLimit,
@@ -13,13 +13,14 @@ import {
   type TimelineEvent,
   type UsageSummaryPayload,
 } from '../../shared/types.ts';
+import { SearchBox } from './SearchBox.tsx';
 
 type Props = {
   agents: AgentInfo[];
   timeline: TimelineEvent[];
   settings: PluginSettings;
   usageSummary?: UsageSummaryPayload | null;
-  onQueryLogs?: (cursorTs?: number, cursorId?: number) => Promise<ActivityLogsPage>;
+  onQueryLogs?: (cursorTs?: number, cursorId?: number, query?: string) => Promise<ActivityLogsPage>;
 };
 
 type FilterKind = 'all' | 'file' | 'tool' | 'thinking' | 'status';
@@ -46,25 +47,66 @@ export function AgentTimeline({
   const [nextCursor, setNextCursor] = useState<[number, number] | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
 
-  const loadPersistedLogs = async (reset: boolean) => {
+  const [query, setQuery] = useState('');
+  const reqSeqRef = useRef(0);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      reqSeqRef.current += 1;
+    },
+    []
+  );
+
+  const loadPersistedLogs = async (reset: boolean, q: string = query) => {
     if (!onQueryLogs) return;
+    const seq = ++reqSeqRef.current;
+    const term = q.trim() || undefined;
     setLoadingLogs(true);
     try {
       const page = reset
-        ? await onQueryLogs()
-        : await onQueryLogs(nextCursor?.[0], nextCursor?.[1]);
+        ? await onQueryLogs(undefined, undefined, term)
+        : await onQueryLogs(nextCursor?.[0], nextCursor?.[1], term);
+      if (seq !== reqSeqRef.current) return; // stale response (newer query / mode / workspace)
       setPersistedRows((prev) => (reset ? page.rows : [...prev, ...page.rows]));
       setNextCursor(page.nextCursor);
+    } catch {
+      if (seq === reqSeqRef.current && reset) {
+        setPersistedRows([]);
+        setNextCursor(null);
+      }
     } finally {
-      setLoadingLogs(false);
+      if (seq === reqSeqRef.current) setLoadingLogs(false);
     }
   };
 
-  const filtered = useMemo(() => {
-    if (filter === 'all') return timeline;
-    return timeline.filter((ev) => ev.kind === filter);
-  }, [timeline, filter]);
+  const handleQueryChange = (value: string) => {
+    setQuery(value);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    if (viewMode !== 'persisted') return;
+    if (value === '') {
+      void loadPersistedLogs(true, '');
+      return;
+    }
+    debounceRef.current = setTimeout(() => {
+      debounceRef.current = null;
+      void loadPersistedLogs(true, value);
+    }, 250);
+  };
 
+  const trimmedQuery = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    const byKind = filter === 'all' ? timeline : timeline.filter((ev) => ev.kind === filter);
+    if (!trimmedQuery) return byKind;
+    return byKind.filter(
+      (ev) =>
+        ev.title.toLowerCase().includes(trimmedQuery) ||
+        (ev.detail?.toLowerCase().includes(trimmedQuery) ?? false) ||
+        ev.agentRole.toLowerCase().includes(trimmedQuery) ||
+        ev.kind.includes(trimmedQuery)
+    );
+  }, [timeline, filter, trimmedQuery]);
   return (
     <div className="ag-timeline-root">
       {agents.length > 0 && (
@@ -93,6 +135,7 @@ export function AgentTimeline({
                   <span className={`ag-status-pill ${ag.status}`}>
                     {ag.status === 'working' ? 'Working' : 'Idle'}
                   </span>
+                  {ag.restored && <span className="ag-restored-pill">Restored</span>}
                 </div>
                 <div className="ag-agent-card-stats">
                   <span>{ag.turns ?? 0} turns</span>
@@ -118,6 +161,13 @@ export function AgentTimeline({
 
       <div className="ag-timeline-toolbar">
         <span className="ag-timeline-heading">Mission Timeline</span>
+        <SearchBox
+          className="ag-timeline-search"
+          value={query}
+          onChange={handleQueryChange}
+          placeholder="Search commands, files, thinking..."
+          ariaLabel="Search timeline"
+        />
         <div className="ag-timeline-filters">
           {onQueryLogs && (
             <button
@@ -126,8 +176,12 @@ export function AgentTimeline({
               onClick={() => {
                 const next = viewMode === 'live' ? 'persisted' : 'live';
                 setViewMode(next);
-                if (next === 'persisted' && persistedRows.length === 0) {
+                if (debounceRef.current) clearTimeout(debounceRef.current);
+                if (next === 'persisted') {
                   void loadPersistedLogs(true);
+                } else {
+                  reqSeqRef.current += 1;
+                  setLoadingLogs(false);
                 }
               }}
             >
@@ -196,9 +250,11 @@ export function AgentTimeline({
         <div className="ag-timeline-list">
         {filtered.length === 0 ? (
           <div className="ag-empty-card">
-            <strong>No timeline events yet</strong>
+            <strong>{trimmedQuery ? 'No matching timeline events' : 'No timeline events yet'}</strong>
             <span>
-              Reasoning updates, file actions, terminal commands, and spawned subagents will appear here in real time.
+              {trimmedQuery
+                ? 'Nothing in the live timeline matches. Try the saved history.'
+                : 'Reasoning updates, file actions, terminal commands, and spawned subagents will appear here in real time.'}
             </span>
           </div>
         ) : (
@@ -216,6 +272,18 @@ export function AgentTimeline({
               </div>
             </div>
           ))
+        )}
+        {viewMode === 'live' && trimmedQuery && onQueryLogs && (
+          <button
+            type="button"
+            className="ag-btn ag-search-db-cue"
+            onClick={() => {
+              setViewMode('persisted');
+              void loadPersistedLogs(true);
+            }}
+          >
+            Search older logs in DB
+          </button>
         )}
         </div>
       )}

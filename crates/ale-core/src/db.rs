@@ -815,100 +815,51 @@ impl DbHandle {
         }
     }
 
-    pub fn query_logs(&self, project: Option<&str>, cursor: Option<(i64, i64)>, limit: usize) -> Result<ActivityLogsPage, String> {
+    pub fn query_logs(
+        &self,
+        project: Option<&str>,
+        session: Option<&str>,
+        query: Option<&str>,
+        cursor: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<ActivityLogsPage, String> {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        let lim = limit.clamp(1, 200) as i64;
-        let mut rows = Vec::new();
-
-        let (c_ts, c_id) = cursor.unwrap_or((i64::MAX, i64::MAX));
-        if let Some(proj) = project.filter(|p| !p.is_empty()) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-                     FROM activity_logs
-                     WHERE project = ?1 AND (ts < ?2 OR (ts = ?2 AND id < ?3))
-                     ORDER BY ts DESC, id DESC
-                     LIMIT ?4",
-                )
-                .map_err(|e| e.to_string())?;
-            let iter = stmt
-                .query_map(params![proj, c_ts, c_id, lim], |r| {
-                    Ok(ActivityLogRow {
-                        id: r.get(0)?,
-                        session_id: r.get(1)?,
-                        project: r.get(2)?,
-                        kind: r.get(3)?,
-                        day: r.get(4)?,
-                        ts: r.get(5)?,
-                        payload: r.get(6)?,
-                        agent_id: r.get(7)?,
-                        agent_role: r.get(8)?,
-                        agent_color: r.get(9)?,
-                        title: r.get(10)?,
-                        detail: r.get(11)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            for row in iter.flatten() {
-                rows.push(row);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-                     FROM activity_logs
-                     WHERE (ts < ?1 OR (ts = ?1 AND id < ?2))
-                     ORDER BY ts DESC, id DESC
-                     LIMIT ?3",
-                )
-                .map_err(|e| e.to_string())?;
-            let iter = stmt
-                .query_map(params![c_ts, c_id, lim], |r| {
-                    Ok(ActivityLogRow {
-                        id: r.get(0)?,
-                        session_id: r.get(1)?,
-                        project: r.get(2)?,
-                        kind: r.get(3)?,
-                        day: r.get(4)?,
-                        ts: r.get(5)?,
-                        payload: r.get(6)?,
-                        agent_id: r.get(7)?,
-                        agent_role: r.get(8)?,
-                        agent_color: r.get(9)?,
-                        title: r.get(10)?,
-                        detail: r.get(11)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            for row in iter.flatten() {
-                rows.push(row);
-            }
-        }
-
-        let next_cursor = if rows.len() as i64 == lim {
-            rows.last().map(|r| (r.ts, r.id))
-        } else {
-            None
-        };
-        Ok(ActivityLogsPage { rows, next_cursor })
+        query_logs_on_conn(&conn, project, session, query, None, cursor, limit)
     }
 
-    pub fn query_agents(&self, project: Option<&str>, limit: usize) -> Result<Vec<AgentRow>, String> {
+    /// Most recently updated conversation (`session_id`) of a project, ignoring legacy rows without one.
+    pub fn query_latest_session(&self, project: &str) -> Result<Option<String>, String> {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_agents_on_conn(&conn, project, None, limit)
+        query_latest_session_on_conn(&conn, project)
     }
 
-    pub fn query_commands(&self, project: Option<&str>, limit: usize) -> Result<Vec<CommandRow>, String> {
+    pub fn query_agents(
+        &self,
+        project: Option<&str>,
+        session: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentRow>, String> {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_commands_on_conn(&conn, project, None, None, limit)
+        query_agents_on_conn(&conn, project, session, limit)
     }
 
+    pub fn query_commands(
+        &self,
+        project: Option<&str>,
+        session: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommandRow>, String> {
+        self.flush();
+        let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+        query_commands_on_conn(&conn, project, session, None, limit)
+    }
     pub fn shutdown(&mut self) {
         let (ack_tx, ack_rx) = bounded(1);
         if self.tx.send(WriteCmd::Shutdown(ack_tx)).is_ok() {
@@ -972,6 +923,94 @@ pub fn switch_data_dir(
     }
 }
 
+/// Builds a lowercase `%term%` LIKE pattern with `\`, `%` and `_` escaped; empty when there is no term.
+fn like_pattern(query: Option<&str>) -> String {
+    let q = query.map(str::trim).unwrap_or("");
+    if q.is_empty() {
+        return String::new();
+    }
+    let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+fn query_latest_session_on_conn(conn: &Connection, project: &str) -> Result<Option<String>, String> {
+    if project.is_empty() || !has_column(conn, "agents", "session_id") {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id FROM agents
+             WHERE project = ?1 AND session_id != ''
+             ORDER BY updated_at DESC, id LIMIT 1",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![project]).map_err(|e| e.to_string())?;
+    match rows.next().map_err(|e| e.to_string())? {
+        Some(r) => Ok(Some(r.get::<_, String>(0).map_err(|e| e.to_string())?)),
+        None => Ok(None),
+    }
+}
+
+/// Shared by the RPC (`query_logs`) and the CLI (`query --kind timeline`). One statement, optional filters.
+fn query_logs_on_conn(
+    conn: &Connection,
+    project: Option<&str>,
+    session: Option<&str>,
+    query: Option<&str>,
+    since_ms: Option<i64>,
+    cursor: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<ActivityLogsPage, String> {
+    let lim = limit.clamp(1, 200) as i64;
+    let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
+    let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
+    let pattern = like_pattern(query);
+    let min_ts = since_ms.unwrap_or(0);
+    let (c_ts, c_id) = cursor.unwrap_or((i64::MAX, i64::MAX));
+
+    let mut stmt = conn
+        .prepare(
+            r#"SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
+               FROM activity_logs
+               WHERE (?1 = '' OR project = ?1)
+                 AND (?2 = '' OR session_id = ?2)
+                 AND ts >= ?3
+                 AND (ts < ?4 OR (ts = ?4 AND id < ?5))
+                 AND (?6 = ''
+                      OR LOWER(title) LIKE ?6 ESCAPE '\'
+                      OR LOWER(detail) LIKE ?6 ESCAPE '\'
+                      OR LOWER(payload) LIKE ?6 ESCAPE '\'
+                      OR LOWER(agent_role) LIKE ?6 ESCAPE '\')
+               ORDER BY ts DESC, id DESC
+               LIMIT ?7"#,
+        )
+        .map_err(|e| e.to_string())?;
+    let iter = stmt
+        .query_map(params![proj, sess, min_ts, c_ts, c_id, pattern, lim], |r| {
+            Ok(ActivityLogRow {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                project: r.get(2)?,
+                kind: r.get(3)?,
+                day: r.get(4)?,
+                ts: r.get(5)?,
+                payload: r.get(6)?,
+                agent_id: r.get(7)?,
+                agent_role: r.get(8)?,
+                agent_color: r.get(9)?,
+                title: r.get(10)?,
+                detail: r.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<ActivityLogRow> = iter.flatten().collect();
+    let next_cursor = if rows.len() as i64 == lim {
+        rows.last().map(|r| (r.ts, r.id))
+    } else {
+        None
+    };
+    Ok(ActivityLogsPage { rows, next_cursor })
+}
 fn query_agents_on_conn(
     conn: &Connection,
     project: Option<&str>,
@@ -1099,41 +1138,10 @@ pub fn query_cli(
             Ok(json!({ "ok": true, "kind": "agents", "rows": rows, "truncated": truncated }))
         }
         "timeline" => {
-            let min_ts = since_ms.unwrap_or(0);
-            let mut rows = Vec::new();
-            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<ActivityLogRow> {
-                Ok(ActivityLogRow {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    project: r.get(2)?,
-                    kind: r.get(3)?,
-                    day: r.get(4)?,
-                    ts: r.get(5)?,
-                    payload: r.get(6)?,
-                    agent_id: r.get(7)?,
-                    agent_role: r.get(8)?,
-                    agent_color: r.get(9)?,
-                    title: r.get(10)?,
-                    detail: r.get(11)?,
-                })
-            };
-            let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
-            let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-                     FROM activity_logs
-                     WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR session_id = ?2) AND ts >= ?3
-                     ORDER BY ts DESC, id DESC LIMIT ?4",
-                )
-                .map_err(|e| e.to_string())?;
-            for r in stmt.query_map(params![proj, sess, min_ts, lim as i64], map_row).map_err(|e| e.to_string())?.flatten() {
-                rows.push(r);
-            }
-            let truncated = rows.len() == lim;
-            Ok(json!({ "ok": true, "kind": "timeline", "rows": rows, "truncated": truncated }))
-        }
-        "summary" => {
+            let page = query_logs_on_conn(&conn, project, session, None, since_ms, None, lim)?;
+            let truncated = page.rows.len() == lim;
+            Ok(json!({ "ok": true, "kind": "timeline", "rows": page.rows, "truncated": truncated }))
+        }        "summary" => {
             if let Some(sess) = session.filter(|s| !s.is_empty()) {
                 let mut stmt = conn
                     .prepare(
@@ -1278,15 +1286,15 @@ mod tests {
             finished_at: Some(1002),
         }).unwrap();
 
-        let p1 = db.as_ref().unwrap().query_logs(Some("projA"), None, 3).unwrap();
+        let p1 = db.as_ref().unwrap().query_logs(Some("projA"), None, None, None, 3).unwrap();
         assert_eq!(p1.rows.len(), 3);
         assert!(!p1.rows[0].payload.contains("sk-1234567890abcdef"));
-        let p2 = db.as_ref().unwrap().query_logs(Some("projA"), p1.next_cursor, 3).unwrap();
+        let p2 = db.as_ref().unwrap().query_logs(Some("projA"), None, None, p1.next_cursor, 3).unwrap();
         assert_eq!(p2.rows.len(), 2);
 
-        let agents = db.as_ref().unwrap().query_agents(Some("projA"), 10).unwrap();
+        let agents = db.as_ref().unwrap().query_agents(Some("projA"), None, 10).unwrap();
         assert_eq!(agents.len(), 1);
-        let cmds = db.as_ref().unwrap().query_commands(Some("projA"), 10).unwrap();
+        let cmds = db.as_ref().unwrap().query_commands(Some("projA"), None, 10).unwrap();
         assert_eq!(cmds.len(), 1);
         assert!(!cmds[0].command_line.contains("secret12345"));
 
@@ -1308,4 +1316,77 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
-}
+
+    #[test]
+    fn latest_session_and_escaped_search() {
+        let base = std::env::temp_dir().join(format!("ale-core-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).unwrap();
+        let (today, _) = today_utc_strings();
+
+        let agent = |id: &str, project: &str, sess: &str, upd: i64| AgentInput {
+            id: id.into(),
+            project: project.into(),
+            session_id: sess.into(),
+            role: "Coder".into(),
+            type_name: "main".into(),
+            provider: "claude-code".into(),
+            model: "m".into(),
+            color: "#fff".into(),
+            is_main: true,
+            status: "idle".into(),
+            started_at: 1,
+            updated_at: upd,
+            turns: 1,
+            files_touched: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            last_thinking: String::new(),
+        };
+        db.upsert_agent(agent("a-old", "projA", "s-old", 100)).unwrap();
+        db.upsert_agent(agent("a-new", "projA", "s-new", 200)).unwrap();
+        db.upsert_agent(agent("a-legacy", "projA", "", 999)).unwrap();
+        db.upsert_agent(agent("b-1", "projB", "s-b", 300)).unwrap();
+
+        assert_eq!(db.query_latest_session("projA").unwrap().as_deref(), Some("s-new"));
+        assert_eq!(db.query_latest_session("projB").unwrap().as_deref(), Some("s-b"));
+        assert_eq!(db.query_latest_session("nope").unwrap(), None);
+        let only_new = db.query_agents(Some("projA"), Some("s-new"), 10).unwrap();
+        assert_eq!(only_new.len(), 1);
+        assert_eq!(only_new[0].id, "a-new");
+
+        let log = |title: &str, sess: &str, ts: i64| LogInput {
+            session_id: sess.into(),
+            project: "projA".into(),
+            kind: "tool".into(),
+            day: today.clone(),
+            ts,
+            payload: title.into(),
+            agent_id: "a-new".into(),
+            agent_role: "Coder".into(),
+            agent_color: "#fff".into(),
+            title: title.into(),
+            detail: String::new(),
+        };
+        db.record_log(log("plain text", "s-new", 1000)).unwrap();
+        db.record_log(log("progress 100%_done", "s-new", 1001)).unwrap();
+        db.record_log(log("progressX100Ydone", "s-old", 1002)).unwrap();
+
+        let all = db.query_logs(Some("projA"), None, None, None, 10).unwrap();
+        assert_eq!(all.rows.len(), 3);
+        let literal = db.query_logs(Some("projA"), None, Some("100%_done"), None, 10).unwrap();
+        assert_eq!(literal.rows.len(), 1);
+        assert_eq!(literal.rows[0].title, "progress 100%_done");
+        let percent_only = db.query_logs(Some("projA"), None, Some("%"), None, 10).unwrap();
+        assert_eq!(percent_only.rows.len(), 1);
+        let upper = db.query_logs(Some("projA"), None, Some("PLAIN"), None, 10).unwrap();
+        assert_eq!(upper.rows.len(), 1);
+        let scoped = db.query_logs(Some("projA"), Some("s-old"), None, None, 10).unwrap();
+        assert_eq!(scoped.rows.len(), 1);
+        let other_project = db.query_logs(Some("projB"), None, Some("plain"), None, 10).unwrap();
+        assert_eq!(other_project.rows.len(), 0);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }}

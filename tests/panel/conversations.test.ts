@@ -64,16 +64,20 @@ describe('conversation switcher logic', () => {
     // current chat still busy (< 2.5s quiet) -> stays
     expect(resolveAutoFollow(first, rival, 10_600)).toBe(first);
 
-    // current went quiet but cooldown since last switch not elapsed -> stays
+    // an idle (e.g. restored) chat never blocks a chat that just started working -> immediate switch
     const quiet = buildConversations([
       agent({ id: 'claude:a', rootConvId: 'claude:a', status: 'idle', lastActivityAt: 10_400 }),
       agent({ id: 'claude:b', rootConvId: 'claude:b', status: 'working', lastActivityAt: 12_000 }),
     ]);
-    expect(resolveAutoFollow(first, quiet, 12_100)).toBe(first);
+    expect(resolveAutoFollow(first, quiet, 12_100).autoId).toBe('claude:b');
 
-    // after cooldown -> switches
-    const later = resolveAutoFollow(first, quiet, 10_500 + AUTO_COOLDOWN_MS + 1);
-    expect(later.autoId).toBe('claude:b');
+    // both idle: a newer chat only wins after the cooldown since the last switch
+    const bothIdle = buildConversations([
+      agent({ id: 'claude:a', rootConvId: 'claude:a', status: 'idle', lastActivityAt: 10_400 }),
+      agent({ id: 'claude:b', rootConvId: 'claude:b', status: 'idle', lastActivityAt: 12_000 }),
+    ]);
+    expect(resolveAutoFollow(first, bothIdle, 10_600)).toBe(first);
+    expect(resolveAutoFollow(first, bothIdle, 10_500 + AUTO_COOLDOWN_MS + 1).autoId).toBe('claude:b');
   });
 
   it('pinned mode never changes automatically', () => {
