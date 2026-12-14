@@ -388,7 +388,12 @@ describe('CodexTailer shell-first (PowerShell) sessions', () => {
     expect(deduped.filter((d) => d.toLowerCase() === normCodexSessions)).toHaveLength(1);
   });
 
-  it('discovers, hydrates, and incrementally polls Zstandard (.jsonl.zst) Codex rollouts', async () => {
+  const hasNativeZstd =
+    typeof (zlib as unknown as { zstdCompressSync?: unknown }).zstdCompressSync === 'function';
+
+  it.runIf(hasNativeZstd)(
+    'discovers, hydrates, and incrementally polls Zstandard (.jsonl.zst) Codex rollouts',
+    async () => {
     const sessionsDir = await makeTempDir();
     const ws = await makeTempDir();
     await fs.writeFile(path.join(ws, 'app.ts'), 'console.log(1);\n', 'utf8');
