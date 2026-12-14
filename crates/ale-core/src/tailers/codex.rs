@@ -1,0 +1,632 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde_json::Value;
+
+use crate::state::file_state::NormalizedToolEvent;
+use crate::state::path_utils::{
+    canonicalize_path, is_inside_workspace, is_shared_system_path, to_workspace_relative,
+};
+use crate::state::{CodexDiagnostics, StateEngine};
+
+use super::cmd_parser::{extract_workspace_file_actions, parse_apply_patch_actions};
+use super::zstd_reader::decompress_zst_capped;
+use super::{
+    home_dir, now_ms, read_first_head_line, read_range, WorkspaceAffinity,
+    ACTIVE_TRANSCRIPT_WINDOW_MS, MAX_POLL_CHUNK_BYTES, TAIL_HYDRATE_BYTES,
+};
+
+#[derive(Debug)]
+struct CodexCursor {
+    offset: u64,
+    partial: String,
+    is_zst: bool,
+    last_file_size: u64,
+    decompressed_offset: usize,
+    conv_id: String,
+    session_uuid: Option<String>,
+    model: Option<String>,
+    cwd: Option<String>,
+    affinity: WorkspaceAffinity,
+    seen_call_ids: HashSet<String>,
+}
+
+fn expand_home(raw: &str, home: &Path) -> PathBuf {
+    let t = raw.trim();
+    if t == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    PathBuf::from(t)
+}
+
+fn to_sessions_candidate(raw: &str, home: &Path) -> PathBuf {
+    let expanded = expand_home(raw, home);
+    let is_sessions = expanded
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("sessions"))
+        .unwrap_or(false);
+    if is_sessions {
+        expanded
+    } else {
+        expanded.join("sessions")
+    }
+}
+
+pub fn resolve_codex_session_dirs(custom_path: Option<&str>) -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut candidates = Vec::new();
+    if let Some(cp) = custom_path.filter(|s| !s.trim().is_empty()) {
+        candidates.push(to_sessions_candidate(cp, &home));
+    }
+    if let Ok(env_home) = std::env::var("CODEX_HOME") {
+        if !env_home.trim().is_empty() {
+            candidates.push(to_sessions_candidate(&env_home, &home));
+        }
+    }
+    candidates.push(home.join(".codex").join("sessions"));
+
+    let orca_accounts = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("orca")
+            .join("codex-accounts")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("orca")
+            .join("codex-accounts")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("orca")
+            .join("codex-accounts")
+    };
+
+    if let Ok(entries) = fs::read_dir(&orca_accounts) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                candidates.push(p.join("home").join("sessions"));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for c in candidates {
+        let canon = canonicalize_path(&c.to_string_lossy());
+        let key = if cfg!(windows) { canon.to_lowercase() } else { canon };
+        if seen.insert(key) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn recent_date_folders() -> Vec<PathBuf> {
+    let secs = (now_ms() / 1000) as i64;
+    let mut out = Vec::new();
+    for delta in [0i64, -1i64] {
+        let s = secs + delta * 86_400;
+        let z = s.div_euclid(86_400) + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        out.push(
+            PathBuf::from(format!("{year:04}"))
+                .join(format!("{m:02}"))
+                .join(format!("{d:02}")),
+        );
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+pub struct CodexTailer {
+    sessions_dir: Option<PathBuf>,
+    cursors: HashMap<PathBuf, CodexCursor>,
+    matched_convs: HashSet<String>,
+    pub diagnostics: CodexDiagnostics,
+}
+
+impl CodexTailer {
+    pub fn new(sessions_dir: Option<PathBuf>) -> Self {
+        Self {
+            sessions_dir,
+            cursors: HashMap::new(),
+            matched_convs: HashSet::new(),
+            diagnostics: CodexDiagnostics::default(),
+        }
+    }
+
+    pub fn discover(&mut self, custom_path: Option<&str>, seek_to_end: bool) {
+        let roots = match self.sessions_dir {
+            Some(ref dir) => vec![dir.clone()],
+            None => resolve_codex_session_dirs(custom_path),
+        };
+        let cutoff = now_ms() - ACTIVE_TRANSCRIPT_WINDOW_MS;
+        let folders = recent_date_folders();
+        let mut active = HashSet::new();
+        let mut dirs_scanned = 0usize;
+
+        for root in roots {
+            if !root.exists() {
+                continue;
+            }
+            dirs_scanned += 1;
+            for rel in &folders {
+                let day_dir = root.join(rel);
+                let Ok(entries) = fs::read_dir(&day_dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let fpath = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let is_zst = name.ends_with(".jsonl.zst");
+                    let is_jsonl = !is_zst && name.ends_with(".jsonl");
+                    if !is_zst && !is_jsonl {
+                        continue;
+                    }
+                    let Ok(meta) = fs::metadata(&fpath) else {
+                        continue;
+                    };
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if mtime_ms < cutoff {
+                        continue;
+                    }
+                    active.insert(fpath.clone());
+                    if !self.cursors.contains_key(&fpath) {
+                        let base_id = if is_zst {
+                            name.trim_end_matches(".jsonl.zst").to_string()
+                        } else {
+                            name.trim_end_matches(".jsonl").to_string()
+                        };
+                        let conv_id = format!("codex:{base_id}");
+                        let pre_matched = self.matched_convs.contains(&conv_id);
+                        let decomp_len = if is_zst && seek_to_end {
+                            decompress_zst_capped(&fpath).map(|b| b.len()).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.cursors.insert(
+                            fpath,
+                            CodexCursor {
+                                offset: if !is_zst && seek_to_end { meta.len() } else { 0 },
+                                partial: String::new(),
+                                is_zst,
+                                last_file_size: if seek_to_end { meta.len() } else { 0 },
+                                decompressed_offset: decomp_len,
+                                conv_id,
+                                session_uuid: None,
+                                model: None,
+                                cwd: None,
+                                affinity: if pre_matched {
+                                    WorkspaceAffinity::Match
+                                } else {
+                                    WorkspaceAffinity::Unknown
+                                },
+                                seen_call_ids: HashSet::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.cursors.retain(|p, _| active.contains(p));
+        self.diagnostics = CodexDiagnostics {
+            dirs_scanned,
+            active_files: active.len(),
+            matched_files: self.matched_convs.len(),
+        };
+    }
+
+    pub fn hydrate(&mut self, state: &mut StateEngine) {
+        self.matched_convs.clear();
+        for c in self.cursors.values_mut() {
+            c.affinity = WorkspaceAffinity::Unknown;
+        }
+        if state.workspace_root.is_none() || !state.settings.enabled_providers.codex {
+            return;
+        }
+        let custom = state.settings.custom_codex_path.clone();
+        self.discover(custom.as_deref(), true);
+
+        let ws_root = state.workspace_root.clone();
+        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
+        for path in paths {
+            let Some(cursor) = self.cursors.get_mut(&path) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if size == 0 {
+                continue;
+            }
+            let head_line = if cursor.is_zst {
+                let Some(decomp) = decompress_zst_capped(&path) else {
+                    continue;
+                };
+                cursor.decompressed_offset = decomp.len();
+                cursor.last_file_size = size;
+                let nl = decomp.iter().position(|&b| b == b'\n').unwrap_or(decomp.len());
+                String::from_utf8_lossy(&decomp[..nl]).trim().to_string()
+            } else {
+                read_first_head_line(&path, size)
+            };
+
+            if let Ok(v) = serde_json::from_str::<Value>(&head_line) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("session_meta") {
+                    if let Some(payload) = v.get("payload") {
+                        if let Some(id) = payload.get("id").and_then(|x| x.as_str()) {
+                            cursor.session_uuid = Some(id.to_string());
+                        }
+                        if let Some(cwd) = payload.get("cwd").and_then(|x| x.as_str()) {
+                            cursor.cwd = Some(cwd.to_string());
+                            if let Some(ref root) = ws_root {
+                                if is_inside_workspace(cwd, root) {
+                                    cursor.affinity = WorkspaceAffinity::Match;
+                                    self.matched_convs.insert(cursor.conv_id.clone());
+                                } else if !is_shared_system_path(cwd) {
+                                    cursor.affinity = WorkspaceAffinity::Other;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.diagnostics.matched_files = self.matched_convs.len();
+        state.codex_diagnostics = self.diagnostics.clone();
+        state.dirty.diagnostics = true;
+    }
+
+    pub fn poll(&mut self, state: &mut StateEngine) {
+        if !state.settings.enabled_providers.codex || self.cursors.is_empty() {
+            return;
+        }
+        let ws_root = state.workspace_root.clone();
+        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
+        for path in paths {
+            let Some(cursor) = self.cursors.get_mut(&path) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            let buf: Vec<u8> = if cursor.is_zst {
+                if size < cursor.last_file_size {
+                    cursor.decompressed_offset = 0;
+                    cursor.partial.clear();
+                }
+                if size == cursor.last_file_size {
+                    continue;
+                }
+                let Some(decomp) = decompress_zst_capped(&path) else {
+                    continue;
+                };
+                if decomp.len() <= cursor.decompressed_offset {
+                    cursor.last_file_size = size;
+                    continue;
+                }
+                let remaining = decomp.len() - cursor.decompressed_offset;
+                let mut end = cursor.decompressed_offset + remaining.min(MAX_POLL_CHUNK_BYTES);
+                if remaining > MAX_POLL_CHUNK_BYTES {
+                    if let Some(pos) = decomp[cursor.decompressed_offset..end]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                    {
+                        end = cursor.decompressed_offset + pos + 1;
+                    }
+                }
+                let slice = decomp[cursor.decompressed_offset..end].to_vec();
+                cursor.decompressed_offset = end;
+                if cursor.decompressed_offset >= decomp.len() {
+                    cursor.last_file_size = size;
+                }
+                slice
+            } else {
+                if size < cursor.offset {
+                    cursor.offset = 0;
+                    cursor.partial.clear();
+                }
+                if size == cursor.offset {
+                    continue;
+                }
+                let remaining = (size - cursor.offset) as usize;
+                let Ok(mut b) = read_range(&path, cursor.offset, remaining.min(MAX_POLL_CHUNK_BYTES)) else {
+                    continue;
+                };
+                if remaining > MAX_POLL_CHUNK_BYTES {
+                    if let Some(pos) = b.iter().rposition(|&c| c == b'\n') {
+                        b.truncate(pos + 1);
+                    }
+                }
+                cursor.offset += b.len() as u64;
+                b
+            };
+
+            let chunk = format!("{}{}", cursor.partial, String::from_utf8_lossy(&buf));
+            let mut lines: Vec<&str> = chunk.split('\n').collect();
+            cursor.partial = lines.pop().unwrap_or("").to_string();
+            for raw in lines {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                Self::process_line(cursor, &mut self.matched_convs, t, ws_root.as_deref(), state);
+            }
+        }
+        self.diagnostics.matched_files = self.matched_convs.len();
+        if state.codex_diagnostics.matched_files != self.diagnostics.matched_files
+            || state.codex_diagnostics.active_files != self.diagnostics.active_files
+            || state.codex_diagnostics.dirs_scanned != self.diagnostics.dirs_scanned
+        {
+            state.codex_diagnostics = self.diagnostics.clone();
+            state.dirty.diagnostics = true;
+        }
+        let _ = TAIL_HYDRATE_BYTES;
+    }
+
+    fn process_line(
+        cursor: &mut CodexCursor,
+        matched_convs: &mut HashSet<String>,
+        raw_json: &str,
+        ws_root: Option<&str>,
+        state: &mut StateEngine,
+    ) {
+        let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+            return;
+        };
+        let ltype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let payload = v.get("payload");
+        let ts = now_ms();
+
+        if ltype == "session_meta" {
+            if let Some(p) = payload {
+                if let Some(id) = p.get("id").and_then(|x| x.as_str()) {
+                    cursor.session_uuid = Some(id.to_string());
+                }
+                if let Some(cwd) = p.get("cwd").and_then(|x| x.as_str()) {
+                    cursor.cwd = Some(cwd.to_string());
+                    if let Some(root) = ws_root {
+                        if is_inside_workspace(cwd, root) {
+                            cursor.affinity = WorkspaceAffinity::Match;
+                            matched_convs.insert(cursor.conv_id.clone());
+                        } else if !is_shared_system_path(cwd) {
+                            cursor.affinity = WorkspaceAffinity::Other;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if ltype == "turn_context" {
+            if let Some(p) = payload {
+                if let Some(m) = p.get("model").and_then(|x| x.as_str()) {
+                    cursor.model = Some(m.to_string());
+                }
+                if let Some(cwd) = p.get("cwd").and_then(|x| x.as_str()) {
+                    cursor.cwd = Some(cwd.to_string());
+                    if let Some(root) = ws_root {
+                        if is_inside_workspace(cwd, root) {
+                            cursor.affinity = WorkspaceAffinity::Match;
+                            matched_convs.insert(cursor.conv_id.clone());
+                        } else if cursor.affinity == WorkspaceAffinity::Unknown && !is_shared_system_path(cwd) {
+                            cursor.affinity = WorkspaceAffinity::Other;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if ltype == "event_msg" {
+            if let Some(p) = payload {
+                let ptype = p.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if ptype == "agent_reasoning" && cursor.affinity == WorkspaceAffinity::Match {
+                    if let Some(txt) = p.get("text").and_then(|x| x.as_str()) {
+                        state.subagents.record_thinking(&cursor.conv_id, "codex", txt, ts);
+                        state.dirty.agents = true;
+                        state.dirty.timeline = true;
+                    }
+                } else if ptype == "token_count" && cursor.affinity == WorkspaceAffinity::Match {
+                    if let Some(u) = p.get("info").and_then(|i| i.get("last_token_usage")) {
+                        let input_total = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cached = u
+                            .get("cached_input_tokens")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0)
+                            .min(input_total);
+                        let out = u.get("output_tokens").and_then(|x| x.as_u64());
+                        let step_key = v
+                            .get("timestamp")
+                            .and_then(|x| x.as_str())
+                            .map(|s| format!("tok:{s}"));
+                        if state.subagents.record_turn_metrics(
+                            &cursor.conv_id,
+                            "codex",
+                            step_key.as_deref(),
+                            cursor.model.as_deref(),
+                            input_total.saturating_sub(cached),
+                            cached,
+                            input_total,
+                            out,
+                            ts,
+                        ) {
+                            state.dirty.agents = true;
+                            state.dirty.metrics = true;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if ltype == "response_item" {
+            let Some(p) = payload else { return };
+            let ptype = p.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if ptype != "function_call" && ptype != "custom_tool_call" {
+                return;
+            }
+            if let Some(cid) = p.get("call_id").and_then(|x| x.as_str()) {
+                if !cursor.seen_call_ids.insert(cid.to_string()) {
+                    return;
+                }
+            }
+            let Some(root) = ws_root else { return };
+            let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let raw_args = p.get("arguments").or_else(|| p.get("input"));
+            let parsed_args: Value = match raw_args {
+                Some(Value::Object(_)) => raw_args.cloned().unwrap(),
+                Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
+                _ => Value::Null,
+            };
+
+            if name == "apply_patch" {
+                if cursor.affinity != WorkspaceAffinity::Match {
+                    return;
+                }
+                let patch_txt = match &parsed_args {
+                    Value::String(s) => s.as_str(),
+                    Value::Object(m) => m
+                        .get("patch")
+                        .or_else(|| m.get("raw"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                for act in parse_apply_patch_actions(patch_txt) {
+                    let abs = Path::new(root).join(&act.file_path).to_string_lossy().into_owned();
+                    let rel = to_workspace_relative(&abs, root).unwrap_or(act.file_path);
+                    let ev = NormalizedToolEvent {
+                        kind: "tool_start".into(),
+                        tool_name: "apply_patch".into(),
+                        file_path: abs,
+                        rel_path: rel,
+                        action: act.action.to_string(),
+                        timestamp: ts,
+                        source: "transcript".into(),
+                        agent_id: Some(cursor.conv_id.clone()),
+                        agent_role: Some("Codex CLI".into()),
+                        agent_model: cursor.model.clone(),
+                        agent_color: None,
+                        provider: Some("codex".into()),
+                        root_conv_id: Some(cursor.conv_id.clone()),
+                    };
+                    state.ingest_event(&ev);
+                }
+                return;
+            }
+
+            if matches!(name, "exec_command" | "shell_command" | "shell") {
+                let workdir = parsed_args
+                    .get("workdir")
+                    .or_else(|| parsed_args.get("cwd"))
+                    .and_then(|x| x.as_str());
+                if let Some(wd) = workdir {
+                    if is_inside_workspace(wd, root) {
+                        cursor.affinity = WorkspaceAffinity::Match;
+                        matched_convs.insert(cursor.conv_id.clone());
+                    } else if !is_shared_system_path(wd) {
+                        return;
+                    }
+                } else if cursor.affinity != WorkspaceAffinity::Match {
+                    return;
+                }
+                let cmd_str = parsed_args
+                    .get("command")
+                    .or_else(|| parsed_args.get("cmd"))
+                    .or_else(|| parsed_args.get("script"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                for act in extract_workspace_file_actions(cmd_str, root, workdir) {
+                    let ev = NormalizedToolEvent {
+                        kind: "tool_start".into(),
+                        tool_name: name.to_string(),
+                        file_path: Path::new(root).join(&act.rel_path).to_string_lossy().into_owned(),
+                        rel_path: act.rel_path,
+                        action: act.action.to_string(),
+                        timestamp: ts,
+                        source: "transcript".into(),
+                        agent_id: Some(cursor.conv_id.clone()),
+                        agent_role: Some("Codex CLI".into()),
+                        agent_model: cursor.model.clone(),
+                        agent_color: None,
+                        provider: Some("codex".into()),
+                        root_conv_id: Some(cursor.conv_id.clone()),
+                    };
+                    state.ingest_event(&ev);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrates_large_session_meta_and_polls_powershell_command() {
+        let root = std::env::temp_dir().join(format!("ale-codex-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let sessions = root.join("sessions");
+        let day_dir = sessions.join(recent_date_folders()[0].clone());
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&day_dir).unwrap();
+        fs::write(ws.join("big.rs"), "fn main() {}\n").unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let rollout = day_dir.join("rollout-2026-12-14T12-00-00-c1.jsonl");
+        let l1 = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": "c1", "base_instructions": "B".repeat(18_000), "cwd": ws_str }
+        });
+        let l2 = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call-1",
+                "arguments": serde_json::json!({ "cmd": "Get-Content big.rs", "workdir": ws_str }).to_string()
+            }
+        });
+        fs::write(&rollout, format!("{l1}\n")).unwrap();
+
+        let mut tailer = CodexTailer::new(Some(sessions));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str);
+        tailer.hydrate(&mut state);
+        assert_eq!(tailer.diagnostics.matched_files, 1);
+
+        fs::write(&rollout, format!("{l1}\n{l2}\n")).unwrap();
+        tailer.poll(&mut state);
+        assert!(state.file_state.statuses_map().contains_key("big.rs"));
+        assert_eq!(state.subagents.get_agents().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

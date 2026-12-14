@@ -283,6 +283,7 @@ export type WorkspaceSnapshot = {
   timeline: TimelineEvent[];
   settings: PluginSettings;
   codexDiagnostics?: CodexDiagnostics;
+  coreUnavailable?: { binPath: string; error: string };
 };
 
 export type DeltaPanelEvent = {

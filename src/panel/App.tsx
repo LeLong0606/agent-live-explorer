@@ -107,6 +107,7 @@ export function App() {
   const [follow, setFollow] = useState<FollowState>(INITIAL_FOLLOW);
   const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
   const [codexDiagnostics, setCodexDiagnostics] = useState<WorkspaceSnapshot['codexDiagnostics']>();
+  const [coreUnavailable, setCoreUnavailable] = useState<WorkspaceSnapshot['coreUnavailable']>();
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
@@ -180,6 +181,7 @@ export function App() {
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
     setCodexDiagnostics(snap.codexDiagnostics);
+    setCoreUnavailable(snap.coreUnavailable);
     if (snap.settings) {
       setSettings({
         ...DEFAULT_PLUGIN_SETTINGS,
@@ -573,7 +575,17 @@ export function App() {
       />
 
       <PanelErrorBoundary resetKey={`${activeTab}:${workspaceRoot ?? ''}`}>
-      {activeTab === 'files' ? (
+      {coreUnavailable ? (
+        <div className="ag-error-banner" style={{ margin: 12 }}>
+          <div><strong>ale-core</strong> binary is unavailable</div>
+          <div style={{ fontSize: 11, opacity: 0.85, wordBreak: 'break-all' }}>
+            {coreUnavailable.binPath} ({coreUnavailable.error})
+          </div>
+          <button type="button" className="ag-btn" onClick={() => void handleRefreshTree()}>
+            Retry
+          </button>
+        </div>
+      ) : activeTab === 'files' ? (
         <div className="ag-files-tab ag-tab-panel">
           <LiveFileTree
             key={workspaceRoot ?? 'none'}

@@ -15,7 +15,7 @@ pub struct UnitRates {
     pub long_ctx_output_mult: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomRateOverride {
     pub input: f64,

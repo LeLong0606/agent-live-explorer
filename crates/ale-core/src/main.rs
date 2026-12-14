@@ -4,24 +4,39 @@ mod git;
 mod pricing;
 mod protocol;
 mod redact;
+mod state;
+mod tailers;
 mod tree;
 mod watch;
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-use crossbeam_channel::unbounded;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use crossbeam_channel::{tick, unbounded};
 use serde_json::json;
 
 use db::{query_cli, switch_data_dir, AgentInput, CommandInput, DbHandle, LogInput, UsageInput};
-use protocol::{send_response, spawn_writer, Outgoing, Request, Response};
+use protocol::{send_response, spawn_writer, Event, Outgoing, Request, Response};
+use state::file_state::NormalizedToolEvent;
+use state::{PluginSettings, StateEngine};
+use tailers::TailerHandle;
 use watch::WatchHandle;
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 fn handle_request(
     req: Request,
     out_tx: &crossbeam_channel::Sender<Outgoing>,
     watcher: &mut Option<WatchHandle>,
     db_handle: &mut Option<DbHandle>,
+    state: &Arc<Mutex<StateEngine>>,
+    tailer: &TailerHandle,
 ) -> Response {
     match req.cmd.as_str() {
         "ping" => Response::ok(req.id, json!({ "version": env!("CARGO_PKG_VERSION") })),
@@ -194,6 +209,94 @@ fn handle_request(
                 Err(e) => Response::err(req.id, e),
             }
         }
+        "set_workspace" => {
+            let workspace_root = req.args["workspaceRoot"].as_str().map(|s| s.to_string());
+            let workspace_name = req.args["workspaceName"].as_str().map(|s| s.to_string());
+            let project_key = req.args["projectKey"].as_str().unwrap_or("").to_string();
+            let Ok(mut st) = state.lock() else {
+                return Response::err(req.id, "State lock poisoned");
+            };
+            let session_id = st.set_workspace(
+                workspace_root,
+                workspace_name,
+                project_key,
+                db_handle.as_ref(),
+            );
+            let res = Response::ok(
+                req.id,
+                json!({
+                    "epoch": st.epoch,
+                    "seq": st.seq,
+                    "sessionId": session_id,
+                }),
+            );
+            drop(st);
+            tailer.hydrate();
+            res
+        }
+        "update_settings" => {
+            let val = if req.args.get("settings").is_some() {
+                req.args["settings"].clone()
+            } else {
+                req.args
+            };
+            match serde_json::from_value::<PluginSettings>(val) {
+                Ok(settings) => {
+                    let Ok(mut st) = state.lock() else {
+                        return Response::err(req.id, "State lock poisoned");
+                    };
+                    st.update_settings(settings);
+                    let seq = st.seq;
+                    drop(st);
+                    tailer.hydrate();
+                    Response::ok(req.id, json!({ "seq": seq }))
+                }
+                Err(e) => Response::err(req.id, format!("Invalid settings payload: {e}")),
+            }
+        }
+        "get_snapshot" => {
+            let Ok(mut st) = state.lock() else {
+                return Response::err(req.id, "State lock poisoned");
+            };
+            Response::ok(req.id, st.build_snapshot())
+        }
+        "ingest_event" => {
+            let val = if req.args.get("event").is_some() {
+                req.args["event"].clone()
+            } else {
+                req.args
+            };
+            match serde_json::from_value::<NormalizedToolEvent>(val) {
+                Ok(ev) => {
+                    let Ok(mut st) = state.lock() else {
+                        return Response::err(req.id, "State lock poisoned");
+                    };
+                    st.ingest_event(&ev);
+                    Response::ok(req.id, json!({ "seq": st.seq }))
+                }
+                Err(e) => Response::err(req.id, format!("Invalid event payload: {e}")),
+            }
+        }
+        "clear_completed_commands" => {
+            let Ok(mut st) = state.lock() else {
+                return Response::err(req.id, "State lock poisoned");
+            };
+            if st.commands.clear_completed() {
+                st.dirty.commands = true;
+            }
+            Response::ok(req.id, json!({ "ok": true }))
+        }
+        "revert_file" => {
+            let root = req.args["workspaceRoot"].as_str().unwrap_or("");
+            let rel = req.args["relPath"].as_str().unwrap_or("");
+            if root.is_empty() || rel.is_empty() {
+                return Response::ok(req.id, json!({ "reverted": false, "error": "Missing workspaceRoot or relPath" }));
+            }
+            match git::revert_file(&PathBuf::from(root), rel) {
+                Ok(()) => Response::ok(req.id, json!({ "reverted": true })),
+                Err(e) => Response::ok(req.id, json!({ "reverted": false, "error": e })),
+            }
+        }
         other => Response::err(req.id, format!("Unknown command: {other}")),
     }
 }
@@ -295,6 +398,33 @@ fn main() {
     let _writer = spawn_writer(out_rx);
     let mut watcher: Option<WatchHandle> = None;
     let mut db_handle: Option<DbHandle> = None;
+    let state = Arc::new(Mutex::new(StateEngine::default()));
+    let mut tailer = TailerHandle::start(Arc::clone(&state));
+
+    let (stop_tx, stop_rx) = unbounded::<()>();
+    let delta_state = Arc::clone(&state);
+    let delta_tx = out_tx.clone();
+    let delta_thread = std::thread::spawn(move || {
+        let ticker = tick(Duration::from_millis(100));
+        loop {
+            crossbeam_channel::select! {
+                recv(stop_rx) -> _ => break,
+                recv(ticker) -> _ => {
+                    if let Ok(mut st) = delta_state.lock() {
+                        st.tick(now_epoch_ms());
+                        if let Some(delta) = st.drain_delta() {
+                            if delta_tx.send(Outgoing::Event(Event {
+                                event: "state_delta".to_string(),
+                                data: delta,
+                            })).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     let stdin = io::stdin();
     for line_res in stdin.lock().lines() {
@@ -305,7 +435,7 @@ fn main() {
         }
         match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => {
-                let resp = handle_request(req, &out_tx, &mut watcher, &mut db_handle);
+                let resp = handle_request(req, &out_tx, &mut watcher, &mut db_handle, &state, &tailer);
                 send_response(&out_tx, resp);
             }
             Err(e) => {
@@ -314,6 +444,9 @@ fn main() {
         }
     }
 
+    tailer.shutdown();
+    let _ = stop_tx.send(());
+    let _ = delta_thread.join();
     drop(watcher);
     if let Some(mut db) = db_handle {
         db.shutdown();

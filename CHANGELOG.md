@@ -5,6 +5,16 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-14
+
+### Changed
+- Migrated 100% of backend processing into crates/ale-core (Rust): StateEngine (FileStateMachine, SubagentRegistry, CommandStore), all 3 agent tailers (Antigravity, Claude Code, Codex multi-root + pure-Rust ruzstd .jsonl.zst + 256 KB head-read), O(n) PowerShell/Bash/apply_patch parser, and coalesced (epoch, seq) state_delta push.
+- Shrunk src/worker/ to a 3-file thin Orca Host bridge (index.ts, core-client.ts, status-notifier.ts) and removed 16 legacy TypeScript worker/adapter files.
+- Added Swatinem/rust-cache and Linux musl cargo test to Release CI.
+
+### Added
+- Compact coreUnavailable error card with Retry button in the React UI when ale-core is missing.
+
 ## [0.8.6] - 2026-12-14
 
 ### Fixed

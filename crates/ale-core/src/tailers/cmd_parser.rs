@@ -1,0 +1,429 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::state::path_utils::to_workspace_relative;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyPatchFileAction {
+    pub file_path: String,
+    pub action: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFileAction {
+    pub rel_path: String,
+    pub action: &'static str,
+}
+
+pub fn parse_apply_patch_actions(patch_text: &str) -> Vec<ApplyPatchFileAction> {
+    if patch_text.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for raw in patch_text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = strip_prefix_ci(line, "*** Add File:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                results.push(ApplyPatchFileAction { file_path: p.to_string(), action: "creating" });
+            }
+        } else if let Some(rest) = strip_prefix_ci(line, "*** Update File:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                results.push(ApplyPatchFileAction { file_path: p.to_string(), action: "writing" });
+            }
+        } else if let Some(rest) = strip_prefix_ci(line, "*** Delete File:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                results.push(ApplyPatchFileAction { file_path: p.to_string(), action: "deleting" });
+            }
+        } else if let Some(rest) = strip_prefix_ci(line, "*** Move to:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                results.push(ApplyPatchFileAction { file_path: p.to_string(), action: "creating" });
+            }
+        }
+    }
+    results
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    redirect: bool,
+}
+
+fn tokenize_shell(input: &str) -> Vec<Vec<ShellToken>> {
+    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
+    let mut tokens: Vec<ShellToken> = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut redirect_next = false;
+
+    let push_token = |tokens: &mut Vec<ShellToken>, cur: &mut String, has: &mut bool, redir: &mut bool| {
+        if *has {
+            tokens.push(ShellToken { text: std::mem::take(cur), redirect: *redir });
+            *redir = false;
+        } else {
+            cur.clear();
+        }
+        *has = false;
+    };
+
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\'' {
+            has = true;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                cur.push_str(&input[start..i]);
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'"' {
+            has = true;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'`' && i + 1 < bytes.len() {
+                    cur.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'`' {
+                    i += 1;
+                }
+                cur.push_str(&input[start..i]);
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'`' && i + 1 < bytes.len() {
+            has = true;
+            cur.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if matches!(ch, b';' | b'|' | b'\n' | b'\r') {
+            push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
+            redirect_next = false;
+            if !tokens.is_empty() {
+                segments.push(std::mem::take(&mut tokens));
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'&' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
+                redirect_next = false;
+                if !tokens.is_empty() {
+                    segments.push(std::mem::take(&mut tokens));
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'>' {
+            if has && cur.len() == 1 && cur.as_bytes()[0].is_ascii_digit() {
+                cur.clear();
+                has = false;
+            } else {
+                push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
+            }
+            redirect_next = true;
+            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
+            i += 1;
+            continue;
+        }
+        has = true;
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'\'' | b'"' | b'`' | b';' | b'|' | b'\n' | b'\r' | b'&' | b'>')
+        {
+            i += 1;
+        }
+        cur.push_str(&input[start..i]);
+    }
+    push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
+    if !tokens.is_empty() {
+        segments.push(tokens);
+    }
+    segments
+}
+
+fn command_base_name(text: &str) -> String {
+    let norm = text.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm).to_lowercase();
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+fn classify_cmd(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "get-content" | "gc" | "cat" | "type" | "select-string" | "sls" | "rg" | "grep"
+        | "egrep" | "findstr" | "head" | "tail" | "more" | "less" | "bat" | "nl" | "wc"
+        | "get-filehash" => Some("reading"),
+        "set-content" | "sc" | "add-content" | "ac" | "out-file" | "tee" | "tee-object" => {
+            Some("writing")
+        }
+        "new-item" | "ni" | "touch" => Some("creating"),
+        "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" => Some("deleting"),
+        _ => None,
+    }
+}
+
+fn is_pattern_cmd(cmd: &str) -> bool {
+    matches!(cmd, "select-string" | "sls" | "rg" | "grep" | "egrep" | "findstr")
+}
+
+fn is_cd_cmd(cmd: &str) -> bool {
+    matches!(cmd, "cd" | "chdir" | "sl" | "set-location" | "pushd" | "push-location")
+}
+
+fn is_path_flag(flag: &str) -> bool {
+    matches!(flag, "path" | "literalpath" | "filepath" | "lp" | "pspath")
+}
+
+fn is_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "encoding"
+            | "filter"
+            | "include"
+            | "exclude"
+            | "value"
+            | "itemtype"
+            | "name"
+            | "depth"
+            | "tail"
+            | "totalcount"
+            | "first"
+            | "last"
+            | "stream"
+            | "delimiter"
+            | "width"
+            | "context"
+            | "pattern"
+            | "e"
+            | "g"
+            | "m"
+            | "glob"
+            | "type"
+            | "regexp"
+            | "max-count"
+    )
+}
+
+fn is_ignored_target(t: &str) -> bool {
+    matches!(t.to_lowercase().as_str(), "$null" | "nul" | "/dev/null" | "null")
+}
+
+pub fn extract_workspace_file_actions(
+    command: &str,
+    workspace_root: &str,
+    workdir: Option<&str>,
+) -> Vec<WorkspaceFileAction> {
+    if command.is_empty() || workspace_root.is_empty() {
+        return Vec::new();
+    }
+    let slice = if command.len() > 4096 {
+        let mut end = 4096;
+        while !command.is_char_boundary(end) {
+            end -= 1;
+        }
+        &command[..end]
+    } else {
+        command
+    };
+
+    let mut cur_dir = workdir.unwrap_or(workspace_root).to_string();
+    let mut results = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for seg in tokenize_shell(slice) {
+        if seg.is_empty() {
+            continue;
+        }
+        for tok in &seg {
+            if tok.redirect && !is_ignored_target(&tok.text) {
+                let candidate = resolve_candidate(&tok.text, &cur_dir);
+                if let Some(rel) = to_workspace_relative(&candidate, workspace_root) {
+                    if !rel.is_empty() && seen.insert(format!("writing:{rel}")) {
+                        results.push(WorkspaceFileAction { rel_path: rel, action: "writing" });
+                    }
+                }
+            }
+        }
+
+        let cmd = command_base_name(&seg[0].text);
+        if is_cd_cmd(&cmd) && seg.len() >= 2 && !seg[1].text.starts_with('-') {
+            cur_dir = resolve_candidate(&seg[1].text, &cur_dir);
+            continue;
+        }
+
+        // Unwrap `pwsh -Command "..."` / `bash -lc "..."`
+        if matches!(cmd.as_str(), "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh") {
+            for (idx, tok) in seg.iter().enumerate().skip(1) {
+                let lower = tok.text.to_lowercase();
+                if matches!(lower.as_str(), "-c" | "-command" | "-encodedcommand" | "-lc" | "/c") {
+                    if let Some(inner) = seg.get(idx + 1) {
+                        for sub in extract_workspace_file_actions(&inner.text, workspace_root, Some(&cur_dir)) {
+                            if seen.insert(format!("{}:{}", sub.action, sub.rel_path)) {
+                                results.push(sub);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let Some(action) = classify_cmd(&cmd) else {
+            continue;
+        };
+
+        let mut i = 1usize;
+        let mut skipped_pattern = !is_pattern_cmd(&cmd);
+        let mut expect_path = false;
+        while i < seg.len() {
+            let tok = &seg[i];
+            i += 1;
+            if tok.redirect {
+                continue;
+            }
+            let t = tok.text.as_str();
+            if expect_path {
+                expect_path = false;
+                if let Some(rel) = to_workspace_relative(&resolve_candidate(t, &cur_dir), workspace_root) {
+                    if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
+                        results.push(WorkspaceFileAction { rel_path: rel, action });
+                    }
+                }
+                continue;
+            }
+            if t.starts_with('-') && t.len() > 1 {
+                let flag = t.trim_start_matches('-').to_lowercase();
+                if let Some((k, v)) = flag.split_once(':') {
+                    if is_path_flag(k) {
+                        if let Some(rel) = to_workspace_relative(&resolve_candidate(v, &cur_dir), workspace_root) {
+                            if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
+                                results.push(WorkspaceFileAction { rel_path: rel, action });
+                            }
+                        }
+                    }
+                } else if is_path_flag(&flag) {
+                    expect_path = true;
+                } else if is_value_flag(&flag) {
+                    i += 1;
+                }
+                continue;
+            }
+            if !skipped_pattern {
+                skipped_pattern = true;
+                continue;
+            }
+            if is_ignored_target(t) {
+                continue;
+            }
+            if let Some(rel) = to_workspace_relative(&resolve_candidate(t, &cur_dir), workspace_root) {
+                if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
+                    results.push(WorkspaceFileAction { rel_path: rel, action });
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn resolve_candidate(raw: &str, base_dir: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        raw.to_string()
+    } else {
+        Path::new(base_dir).join(raw).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_apply_patch_directives() {
+        let patch = "*** Begin Patch\n*** Add File: src/new.ts\n*** Update File: src/app.ts\n*** Delete File: src/old.ts\n*** Move to: src/moved.ts\n*** End Patch";
+        let actions = parse_apply_patch_actions(patch);
+        assert_eq!(
+            actions,
+            vec![
+                ApplyPatchFileAction { file_path: "src/new.ts".into(), action: "creating" },
+                ApplyPatchFileAction { file_path: "src/app.ts".into(), action: "writing" },
+                ApplyPatchFileAction { file_path: "src/old.ts".into(), action: "deleting" },
+                ApplyPatchFileAction { file_path: "src/moved.ts".into(), action: "creating" },
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_powershell_and_redirection_actions() {
+        let dir = std::env::temp_dir().join(format!("ale-cmd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let ws = dir.to_string_lossy().into_owned();
+
+        let actions = extract_workspace_file_actions(
+            "Get-Content -Path 'src/main.rs'; Set-Content src/out.ts 'hi'; rg 'foo' src/lib.rs > src/log.txt",
+            &ws,
+            None,
+        );
+        assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/main.rs".into(), action: "reading" }));
+        assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/out.ts".into(), action: "writing" }));
+        assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/lib.rs".into(), action: "reading" }));
+        assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/log.txt".into(), action: "writing" }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

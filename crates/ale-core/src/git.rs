@@ -76,6 +76,27 @@ pub fn git_status(root: &Path) -> Result<BTreeMap<String, GitFileChange>, String
     Ok(map)
 }
 
+pub fn revert_file(root: &Path, rel_path: &str) -> Result<(), String> {
+    if rel_path.is_empty() || rel_path.contains("..") {
+        return Err("Invalid relative path".to_string());
+    }
+    let clean = rel_path.replace('\\', "/");
+    let out = std::process::Command::new("git")
+        .args(["checkout", "--", &clean])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("git checkout failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "git checkout failed".to_string()
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

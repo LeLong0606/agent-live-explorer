@@ -44,3 +44,52 @@ fn cli_query_on_missing_db_returns_empty_json() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["rows"], serde_json::json!([]));
 }
+
+#[test]
+fn set_workspace_ingest_event_and_get_snapshot_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_ale-core");
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ale-core");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":1,"cmd":"set_workspace","args":{{"workspaceRoot":"C:/repo","workspaceName":"repo","projectKey":"C:/repo"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":2,"cmd":"ingest_event","args":{{"kind":"tool_start","toolName":"read_file","filePath":"C:/repo/src/lib.rs","relPath":"src/lib.rs","action":"reading","timestamp":1700000000000,"source":"transcript","agentId":"ag-1","provider":"codex"}}}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"id":3,"cmd":"get_snapshot","args":{{}}}}"#).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut saw_snap = false;
+    for _ in 0..8 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if v.get("id").and_then(|x| x.as_u64()) == Some(3) {
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["data"]["epoch"], 1);
+            assert!(v["data"]["statuses"]["src/lib.rs"].is_object());
+            assert_eq!(v["data"]["agents"].as_array().unwrap().len(), 1);
+            saw_snap = true;
+            break;
+        }
+    }
+    assert!(saw_snap);
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}

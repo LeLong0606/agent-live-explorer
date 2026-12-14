@@ -1,0 +1,339 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde_json::Value;
+
+use crate::state::file_state::NormalizedToolEvent;
+use crate::state::path_utils::{is_inside_workspace, is_shared_system_path, to_workspace_relative};
+use crate::state::StateEngine;
+
+use super::cmd_parser::extract_workspace_file_actions;
+use super::{home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS, MAX_POLL_CHUNK_BYTES};
+
+#[derive(Debug)]
+struct ClaudeCursor {
+    offset: u64,
+    partial: String,
+    conv_id: String,
+    affinity: WorkspaceAffinity,
+    seen_tool_ids: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ClaudeTailer {
+    projects_dir: Option<PathBuf>,
+    cursors: HashMap<PathBuf, ClaudeCursor>,
+    matched_convs: HashSet<String>,
+}
+
+impl ClaudeTailer {
+    pub fn new(projects_dir: Option<PathBuf>) -> Self {
+        Self {
+            projects_dir,
+            cursors: HashMap::new(),
+            matched_convs: HashSet::new(),
+        }
+    }
+
+    fn resolve_projects_dir(&self) -> PathBuf {
+        if let Some(ref p) = self.projects_dir {
+            return p.clone();
+        }
+        home_dir().join(".claude").join("projects")
+    }
+
+    pub fn discover(&mut self, seek_to_end: bool) {
+        let root = self.resolve_projects_dir();
+        let Ok(proj_entries) = fs::read_dir(&root) else {
+            return;
+        };
+        let cutoff = now_ms() - ACTIVE_TRANSCRIPT_WINDOW_MS;
+        let mut active = HashSet::new();
+
+        for proj in proj_entries.flatten() {
+            let pdir = proj.path();
+            if !pdir.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&pdir) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let fpath = f.path();
+                if fpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&fpath) else {
+                    continue;
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if mtime_ms < cutoff {
+                    continue;
+                }
+                active.insert(fpath.clone());
+                if !self.cursors.contains_key(&fpath) {
+                    let stem = fpath
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let conv_id = format!("claude:{stem}");
+                    let pre_matched = self.matched_convs.contains(&conv_id);
+                    self.cursors.insert(
+                        fpath,
+                        ClaudeCursor {
+                            offset: if seek_to_end { meta.len() } else { 0 },
+                            partial: String::new(),
+                            conv_id,
+                            affinity: if pre_matched {
+                                WorkspaceAffinity::Match
+                            } else {
+                                WorkspaceAffinity::Unknown
+                            },
+                            seen_tool_ids: HashSet::new(),
+                        },
+                    );
+                }
+            }
+        }
+        self.cursors.retain(|p, _| active.contains(p));
+    }
+
+    pub fn hydrate(&mut self, state: &mut StateEngine) {
+        self.matched_convs.clear();
+        for c in self.cursors.values_mut() {
+            c.affinity = WorkspaceAffinity::Unknown;
+        }
+        if state.workspace_root.is_none() || !state.settings.enabled_providers.claude_code {
+            return;
+        }
+        self.discover(true);
+    }
+
+    pub fn poll(&mut self, state: &mut StateEngine) {
+        if !state.settings.enabled_providers.claude_code || self.cursors.is_empty() {
+            return;
+        }
+        let ws_root = state.workspace_root.clone();
+        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
+        for path in paths {
+            let Some(cursor) = self.cursors.get_mut(&path) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if size < cursor.offset {
+                cursor.offset = 0;
+                cursor.partial.clear();
+            }
+            if size == cursor.offset {
+                continue;
+            }
+            let remaining = (size - cursor.offset) as usize;
+            let to_read = remaining.min(MAX_POLL_CHUNK_BYTES);
+            let Ok(mut buf) = read_range(&path, cursor.offset, to_read) else {
+                continue;
+            };
+            if remaining > MAX_POLL_CHUNK_BYTES {
+                if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+                    buf.truncate(pos + 1);
+                }
+            }
+            cursor.offset += buf.len() as u64;
+            let chunk = format!("{}{}", cursor.partial, String::from_utf8_lossy(&buf));
+            let mut lines: Vec<&str> = chunk.split('\n').collect();
+            cursor.partial = lines.pop().unwrap_or("").to_string();
+
+            for raw in lines {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                Self::process_line(cursor, &mut self.matched_convs, t, ws_root.as_deref(), state);
+            }
+        }
+    }
+
+    fn process_line(
+        cursor: &mut ClaudeCursor,
+        matched_convs: &mut HashSet<String>,
+        raw_json: &str,
+        ws_root: Option<&str>,
+        state: &mut StateEngine,
+    ) {
+        let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+            return;
+        };
+        if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
+            if let Some(root) = ws_root {
+                if is_inside_workspace(cwd, root) {
+                    cursor.affinity = WorkspaceAffinity::Match;
+                    matched_convs.insert(cursor.conv_id.clone());
+                } else if cursor.affinity == WorkspaceAffinity::Unknown && !is_shared_system_path(cwd) {
+                    cursor.affinity = WorkspaceAffinity::Other;
+                }
+            }
+        }
+        if cursor.affinity != WorkspaceAffinity::Match {
+            return;
+        }
+        let Some(root) = ws_root else {
+            return;
+        };
+        let ts = now_ms();
+        let msg = v.get("message");
+        let model = msg.and_then(|m| m.get("model")).and_then(|x| x.as_str());
+
+        if let Some(usage) = msg.and_then(|m| m.get("usage")) {
+            let input_tok = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cache_read = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cache_write = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out_tok = usage.get("output_tokens").and_then(|x| x.as_u64());
+            let ctx = input_tok + cache_read + cache_write;
+            let step_key = v
+                .get("requestId")
+                .and_then(|x| x.as_str())
+                .map(|s| format!("req:{s}"));
+            if state.subagents.record_turn_metrics(
+                &cursor.conv_id,
+                "claude-code",
+                step_key.as_deref(),
+                model,
+                input_tok,
+                cache_read,
+                ctx,
+                out_tok,
+                ts,
+            ) {
+                state.dirty.agents = true;
+                state.dirty.metrics = true;
+            }
+        }
+
+        if let Some(blocks) = msg.and_then(|m| m.get("content")).and_then(|c| c.as_array()) {
+            for b in blocks {
+                let btype = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if btype == "thinking" {
+                    if let Some(txt) = b.get("thinking").and_then(|x| x.as_str()) {
+                        state.subagents.record_thinking(&cursor.conv_id, "claude-code", txt, ts);
+                        state.dirty.agents = true;
+                        state.dirty.timeline = true;
+                    }
+                    continue;
+                }
+                if btype != "tool_use" {
+                    continue;
+                }
+                if let Some(tid) = b.get("id").and_then(|x| x.as_str()) {
+                    if !cursor.seen_tool_ids.insert(tid.to_string()) {
+                        continue;
+                    }
+                }
+                let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let input = b.get("input");
+                if name == "Bash" {
+                    if let Some(cmd) = input.and_then(|i| i.get("command")).and_then(|x| x.as_str()) {
+                        for act in extract_workspace_file_actions(cmd, root, None) {
+                            let ev = NormalizedToolEvent {
+                                kind: "tool_start".into(),
+                                tool_name: "Bash".into(),
+                                file_path: Path::new(root).join(&act.rel_path).to_string_lossy().into_owned(),
+                                rel_path: act.rel_path,
+                                action: act.action.to_string(),
+                                timestamp: ts,
+                                source: "transcript".into(),
+                                agent_id: Some(cursor.conv_id.clone()),
+                                agent_role: Some("Claude Code".into()),
+                                agent_model: model.map(|s| s.to_string()),
+                                agent_color: None,
+                                provider: Some("claude-code".into()),
+                                root_conv_id: Some(cursor.conv_id.clone()),
+                            };
+                            state.ingest_event(&ev);
+                        }
+                    }
+                    continue;
+                }
+                let action = match name {
+                    "Read" | "Grep" | "Glob" => "reading",
+                    "Write" => "creating",
+                    "Edit" | "MultiEdit" => "writing",
+                    _ => continue,
+                };
+                if let Some(fp) = input
+                    .and_then(|i| i.get("file_path").or_else(|| i.get("path")))
+                    .and_then(|x| x.as_str())
+                {
+                    if let Some(rel) = to_workspace_relative(fp, root) {
+                        if !rel.is_empty() {
+                            let ev = NormalizedToolEvent {
+                                kind: "tool_start".into(),
+                                tool_name: name.to_string(),
+                                file_path: fp.to_string(),
+                                rel_path: rel,
+                                action: action.to_string(),
+                                timestamp: ts,
+                                source: "transcript".into(),
+                                agent_id: Some(cursor.conv_id.clone()),
+                                agent_role: Some("Claude Code".into()),
+                                agent_model: model.map(|s| s.to_string()),
+                                agent_color: None,
+                                provider: Some("claude-code".into()),
+                                root_conv_id: Some(cursor.conv_id.clone()),
+                            };
+                            state.ingest_event(&ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polls_claude_code_jsonl_and_records_metrics() {
+        let root = std::env::temp_dir().join(format!("ale-claude-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let proj = root.join("projects").join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let fp = ws.join("app.ts").to_string_lossy().into_owned();
+        let jsonl = proj.join("sess-1.jsonl");
+        let line = serde_json::json!({
+            "type": "assistant",
+            "cwd": ws_str,
+            "requestId": "req-1",
+            "message": {
+                "model": "claude-sonnet-4-5",
+                "usage": { "input_tokens": 500, "cache_read_input_tokens": 1000, "output_tokens": 80 },
+                "content": [{ "type": "tool_use", "id": "tu-1", "name": "Edit", "input": { "file_path": fp } }]
+            }
+        });
+        fs::write(&jsonl, format!("{line}\n")).unwrap();
+
+        let mut tailer = ClaudeTailer::new(Some(root.join("projects")));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str);
+        tailer.discover(false);
+        tailer.poll(&mut state);
+
+        assert!(state.file_state.statuses_map().contains_key("app.ts"));
+        assert_eq!(state.subagents.get_agents().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -27,8 +27,13 @@ export class CoreClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly eventHandlers = new Set<CoreEventHandler>();
+  private onRestart?: () => void | Promise<void>;
 
   constructor(private readonly pluginRoot: string) {}
+
+  setOnRestart(cb: () => void | Promise<void>): void {
+    this.onRestart = cb;
+  }
 
   isReady(): boolean {
     return this.ready && this.child !== null;
@@ -86,6 +91,9 @@ export class CoreClient {
           this.crashCount += 1;
           void this.spawnAndHandshake(binPath).then((restarted) => {
             this.ready = restarted;
+            if (restarted) {
+              void this.onRestart?.();
+            }
           });
         }
       });
