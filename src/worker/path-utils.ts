@@ -1,11 +1,24 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 /**
  * Normalizes a filesystem path to a canonical forward-slash form with
  * an uppercase Windows drive letter (e.g. `D:/Workspaces/sample-app/src/app.ts`).
+ * Also strips Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and converts
+ * Git-Bash style drive paths (`/c/Users/...`) to `C:/Users/...`.
  */
 export function normalizeWindowsPath(inputPath: string): string {
-  const resolved = path.win32.resolve(inputPath);
+  let raw = inputPath;
+  if (/^\\\\\?\\UNC\\/i.test(raw)) {
+    raw = `\\\\${raw.slice(8)}`;
+  } else if (/^(?:\\\\\?\\|\/\/\?\/)/.test(raw)) {
+    raw = raw.slice(4);
+  }
+  const gitBash = raw.match(/^\/([a-zA-Z])(?:\/(.*))?$/);
+  if (gitBash) {
+    raw = `${gitBash[1].toUpperCase()}:/${gitBash[2] ?? ''}`;
+  }
+  const resolved = path.win32.resolve(raw);
   const slashed = resolved.replace(/\\/g, '/');
   if (/^[a-z]:\//.test(slashed)) {
     return slashed[0].toUpperCase() + slashed.slice(1);
@@ -13,14 +26,63 @@ export function normalizeWindowsPath(inputPath: string): string {
   return slashed;
 }
 
+const CANON_CACHE_MAX = 512;
+const CANON_CACHE_TTL_MS = 30_000;
+const CANON_MAX_WALK_UP = 8;
+const canonCache = new Map<string, { value: string; at: number }>();
+
+export function clearCanonicalPathCache(): void {
+  canonCache.clear();
+}
+
+function resolveCanonical(norm: string): string {
+  let cur = norm;
+  const tail: string[] = [];
+  for (let i = 0; i <= CANON_MAX_WALK_UP; i += 1) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      const joined = tail.length > 0 ? path.win32.join(real, ...tail.slice().reverse()) : real;
+      return normalizeWindowsPath(joined);
+    } catch {
+      // Not resolvable (missing file/drive): retry with the parent directory
+    }
+    const parent = path.posix.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.posix.basename(cur));
+    cur = parent;
+  }
+  return norm;
+}
+
+/**
+ * Normalizes and resolves junctions/symlinks/8.3 short names to the real location (Windows only).
+ * Non-existent targets (new/deleted files) resolve through their nearest existing ancestor.
+ * Results are cached (bounded, short TTL) so hot polling loops do not hit the filesystem repeatedly.
+ * Never throws; falls back to the lexically normalized path.
+ */
+export function canonicalizePath(inputPath: string): string {
+  const norm = normalizeWindowsPath(inputPath);
+  if (process.platform !== 'win32') return norm;
+  const key = norm.toLowerCase();
+  const now = Date.now();
+  const hit = canonCache.get(key);
+  if (hit && now - hit.at < CANON_CACHE_TTL_MS) return hit.value;
+  const value = resolveCanonical(norm);
+  if (canonCache.size >= CANON_CACHE_MAX) {
+    const oldest = canonCache.keys().next().value;
+    if (oldest !== undefined) canonCache.delete(oldest);
+  }
+  canonCache.set(key, { value, at: now });
+  return value;
+}
 /**
  * Checks whether `targetPath` is strictly inside `workspaceRoot`.
  * Blocks `..` traversal, sibling prefix collisions (e.g. `F:/repo-other`), and cross-drive paths.
  */
 export function isInsideWorkspace(targetPath: string, workspaceRoot: string): boolean {
   if (!targetPath || !workspaceRoot) return false;
-  const normTarget = normalizeWindowsPath(targetPath);
-  const normRoot = normalizeWindowsPath(workspaceRoot);
+  const normTarget = canonicalizePath(targetPath);
+  const normRoot = canonicalizePath(workspaceRoot);
 
   const isWinPath = /^[A-Za-z]:\//.test(normRoot);
   const cmpTarget = process.platform === 'win32' || isWinPath ? normTarget.toLowerCase() : normTarget;
@@ -36,8 +98,8 @@ export function isInsideWorkspace(targetPath: string, workspaceRoot: string): bo
  */
 export function toWorkspaceRelative(targetPath: string, workspaceRoot: string): string | null {
   if (!isInsideWorkspace(targetPath, workspaceRoot)) return null;
-  const normTarget = normalizeWindowsPath(targetPath);
-  const normRoot = normalizeWindowsPath(workspaceRoot);
+  const normTarget = canonicalizePath(targetPath);
+  const normRoot = canonicalizePath(workspaceRoot);
   const prefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
   return normTarget.slice(prefix.length);
 }

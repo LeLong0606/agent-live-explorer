@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { JsonValue } from 'orca/worker';
 import type { FileActivityState, NormalizedToolEvent } from '../../shared/types.ts';
 import type { CommandStore } from '../command-store.ts';
-import { toWorkspaceRelative } from '../path-utils.ts';
+import { clearCanonicalPathCache, toWorkspaceRelative } from '../path-utils.ts';
 import type { SubagentRegistry } from '../subagent-registry.ts';
 import {
   ACTIVE_TRANSCRIPT_WINDOW_MS,
@@ -15,7 +15,7 @@ import {
   type WorkspaceAffinity,
 } from './jsonl-utils.ts';
 import {
-  extractWorkspacePathsFromCommand,
+  extractWorkspaceFileActions,
   mapToolCallToEvent,
   unwrapArgString,
 } from './orca-hook-adapter.ts';
@@ -169,6 +169,19 @@ function extractExitCodeFromOutput(output: string): number | undefined {
   return undefined;
 }
 
+/** Max bytes consumed per file per poll tick so bursts cannot stall the event loop. */
+const MAX_POLL_CHUNK_BYTES = 256 * 1024;
+
+function verbForAction(action: FileActivityState): string {
+  return action === 'reading'
+    ? 'Read'
+    : action === 'creating'
+      ? 'Created'
+      : action === 'deleting'
+        ? 'Deleted'
+        : 'Modified';
+}
+
 export type CodexTailerOptions = {
   sessionsDir?: string;
   pollIntervalMs?: number;
@@ -287,6 +300,7 @@ export class CodexTailer {
   }
 
   async hydrateForWorkspace(workspaceRoot: string | null): Promise<void> {
+    clearCanonicalPathCache();
     this.matchedConvIds.clear();
     for (const cursor of this.cursors.values()) {
       cursor.workspaceAffinity = 'unknown';
@@ -391,7 +405,13 @@ export class CodexTailer {
       }
       if (stat.size === cursor.offset) return;
 
-      const buf = await readRangeWithRetry(filePath, cursor.offset, stat.size - cursor.offset);
+      const remaining = stat.size - cursor.offset;
+      let buf = await readRangeWithRetry(filePath, cursor.offset, Math.min(remaining, MAX_POLL_CHUNK_BYTES));
+      if (remaining > MAX_POLL_CHUNK_BYTES) {
+        // Cut at the last full line so multi-byte characters are never split across ticks
+        const lastNl = buf.lastIndexOf(0x0a);
+        if (lastNl >= 0) buf = buf.subarray(0, lastNl + 1);
+      }
       cursor.offset += buf.length;
 
       const chunk = cursor.partialLine + buf.toString('utf8');
@@ -512,6 +532,38 @@ export class CodexTailer {
     if (this.matchedConvIds.has(cursor.convId) || this.subagentRegistry?.hasAgent(cursor.convId)) {
       cursor.workspaceAffinity = 'match';
     }
+
+    // Per-call workdir (Codex shell/exec_command): rescue sessions whose session cwd is elsewhere
+    // (e.g. user home) and isolate commands that run in a sibling worktree.
+    let callWorkdir: string | undefined;
+    let skipCall = false;
+    if (
+      root &&
+      parsed.type === 'response_item' &&
+      parsed.payload &&
+      (parsed.payload.type === 'function_call' || parsed.payload.type === 'custom_tool_call') &&
+      parsed.payload.name
+    ) {
+      const callArgs = parseCallArguments(parsed.payload.arguments ?? parsed.payload.input);
+      const rawWorkdir = unwrapArgString(callArgs.workdir) ?? unwrapArgString(callArgs.cwd);
+      if (rawWorkdir) {
+        const base = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
+        callWorkdir = /^[A-Za-z]:[\\\\/]/.test(rawWorkdir) || path.isAbsolute(rawWorkdir)
+          ? rawWorkdir
+          : /^[A-Za-z]:/.test(base)
+            ? path.win32.resolve(base, rawWorkdir)
+            : path.resolve(base, rawWorkdir);
+        if (isPathInsideWorkspace(callWorkdir, root)) {
+          if (cursor.workspaceAffinity !== 'match') {
+            cursor.workspaceAffinity = 'match';
+            this.matchedConvIds.add(cursor.convId);
+          }
+        } else {
+          skipCall = true;
+        }
+      }
+    }
+    if (skipCall) return;
     if (cursor.workspaceAffinity === 'other') return;
     if (cursor.workspaceAffinity === 'unknown' && this.hasAnyMatchedCursor()) return;
 
@@ -558,6 +610,13 @@ export class CodexTailer {
 
     const agent = this.subagentRegistry?.touchAgent(cursor.convId, cursor.model, 'codex');
     const lowerName = payload.name.toLowerCase();
+    // Effective directory: per-call workdir -> session cwd -> workspace root (each must be inside the workspace)
+    const effectiveCwd =
+      root && callWorkdir && isPathInsideWorkspace(callWorkdir, root)
+        ? callWorkdir
+        : root && cursor.cwd && isPathInsideWorkspace(cursor.cwd, root)
+          ? cursor.cwd
+          : (root ?? '');
     const rawArgs = payload.arguments ?? payload.input;
     const args = parseCallArguments(rawArgs);
 
@@ -568,7 +627,7 @@ export class CodexTailer {
           ? (unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? rawArgs)
           : (unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? '');
       const actions = parseApplyPatchActions(patchText);
-      const baseCwd = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
+      const baseCwd = effectiveCwd || root;
 
       for (const item of actions) {
         const isWinBase = /^[A-Za-z]:[\\/]/.test(baseCwd);
@@ -645,15 +704,21 @@ export class CodexTailer {
       });
 
       if (root && commandLine) {
-        const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
-        for (const relPath of readPaths) {
-          this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, 'Read', 'reading', 'codex');
+        const fileActions = extractWorkspaceFileActions(commandLine, root, { workdir: effectiveCwd });
+        for (const { relPath, action: fileAction } of fileActions) {
+          this.subagentRegistry?.recordFileTouch(
+            cursor.convId,
+            relPath,
+            verbForAction(fileAction),
+            fileAction,
+            'codex'
+          );
           this.onEvent({
             kind: 'tool_end',
             toolName: payload.name,
             filePath: path.resolve(root, relPath),
             relPath,
-            action: 'reading',
+            action: fileAction,
             timestamp: Date.now(),
             source: 'transcript',
             agentId: agent.id,

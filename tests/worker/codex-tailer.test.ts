@@ -220,3 +220,124 @@ describe('CodexTailer', () => {
     expect(errors).toHaveLength(0);
   });
 });
+
+describe('CodexTailer shell-first (PowerShell) sessions', () => {
+  async function writeRollout(lines: unknown[]): Promise<string> {
+    const dir = await makeTempDir();
+    const file = path.join(dir, 'rollout-2026-12-14T11-00-00-shell1.jsonl');
+    await fs.writeFile(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+    return file;
+  }
+
+  function execCall(callId: string, cmd: string, workdir: string) {
+    return {
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        name: 'exec_command',
+        call_id: callId,
+        arguments: JSON.stringify({ cmd, workdir }),
+      },
+    };
+  }
+
+  it('rescues a session started elsewhere via per-call workdir and reports real read/write/delete actions', async () => {
+    const ws = await makeTempDir();
+    await fs.mkdir(path.join(ws, 'src'), { recursive: true });
+    await fs.writeFile(path.join(ws, 'src', 'Order.cs'), '', 'utf8');
+    await fs.writeFile(path.join(ws, 'src', 'lib.rs'), '', 'utf8');
+    const elsewhere = await makeTempDir();
+
+    const file = await writeRollout([
+      { type: 'session_meta', payload: { id: 'shell1', cwd: elsewhere } },
+      execCall('c1', 'pwsh -NoProfile -Command "Get-Content src\\Order.cs"', ws),
+      execCall('c2', 'Set-Content src/lib.rs "x"; Remove-Item src/old.go', ws),
+    ]);
+
+    const events: NormalizedToolEvent[] = [];
+    const reg = new SubagentRegistry();
+    const tailer = new CodexTailer({
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: reg,
+      commandStore: new CommandStore(),
+      onEvent: (ev) => events.push(ev),
+    });
+    tailer.setActiveFileForTest(file, 0);
+    await tailer.poll();
+
+    const byPath = Object.fromEntries(events.map((e) => [e.relPath, e.action]));
+    expect(byPath['src/Order.cs']).toBe('reading');
+    expect(byPath['src/lib.rs']).toBe('writing');
+    expect(byPath['src/old.go']).toBe('deleting');
+    expect(events.every((e) => e.provider === 'codex')).toBe(true);
+  });
+
+  it('ignores commands whose workdir is a sibling worktree', async () => {
+    const ws = await makeTempDir();
+    const sibling = await makeTempDir();
+    await fs.writeFile(path.join(ws, 'a.ts'), '', 'utf8');
+    await fs.writeFile(path.join(sibling, 'a.ts'), '', 'utf8');
+
+    const file = await writeRollout([
+      { type: 'session_meta', payload: { id: 'shell1', cwd: ws } },
+      execCall('c1', 'Get-Content a.ts', sibling),
+      execCall('c2', 'Get-Content a.ts', ws),
+    ]);
+
+    const events: NormalizedToolEvent[] = [];
+    const tailer = new CodexTailer({
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: new SubagentRegistry(),
+      commandStore: new CommandStore(),
+      onEvent: (ev) => events.push(ev),
+    });
+    tailer.setActiveFileForTest(file, 0);
+    await tailer.poll();
+
+    expect(events).toHaveLength(1);
+    expect(events[0].filePath.replace(/\\/g, '/').toLowerCase()).toContain(
+      ws.replace(/\\/g, '/').toLowerCase()
+    );
+  });
+
+  it('does not leak unrelated sessions (no workdir inside the workspace)', async () => {
+    const ws = await makeTempDir();
+    const other = await makeTempDir();
+    await fs.writeFile(path.join(other, 'x.ts'), '', 'utf8');
+    const file = await writeRollout([
+      { type: 'session_meta', payload: { id: 'shell1', cwd: other } },
+      execCall('c1', 'Get-Content x.ts', other),
+    ]);
+    const events: NormalizedToolEvent[] = [];
+    const tailer = new CodexTailer({
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: new SubagentRegistry(),
+      onEvent: (ev) => events.push(ev),
+    });
+    tailer.setActiveFileForTest(file, 0);
+    await tailer.poll();
+    expect(events).toHaveLength(0);
+  });
+
+  it('consumes large files in bounded chunks without losing lines', async () => {
+    const ws = await makeTempDir();
+    await fs.writeFile(path.join(ws, 'a.ts'), '', 'utf8');
+    const lines: unknown[] = [{ type: 'session_meta', payload: { id: 'shell1', cwd: ws } }];
+    for (let i = 0; i < 3000; i += 1) {
+      lines.push({ type: 'event_msg', payload: { type: 'agent_reasoning', text: 'x'.repeat(200) } });
+    }
+    lines.push(execCall('c-last', 'Get-Content a.ts', ws));
+    const file = await writeRollout(lines);
+
+    const events: NormalizedToolEvent[] = [];
+    const tailer = new CodexTailer({
+      getWorkspaceRoot: () => ws,
+      subagentRegistry: new SubagentRegistry(),
+      commandStore: new CommandStore(),
+      onEvent: (ev) => events.push(ev),
+    });
+    tailer.setActiveFileForTest(file, 0);
+    for (let i = 0; i < 8; i += 1) await tailer.poll();
+    expect(events.some((e) => e.relPath === 'a.ts' && e.action === 'reading')).toBe(true);
+  });
+});

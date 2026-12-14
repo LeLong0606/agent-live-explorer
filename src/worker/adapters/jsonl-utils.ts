@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
-import { normalizeWindowsPath } from '../path-utils.ts';
+import { canonicalizePath, normalizeWindowsPath } from '../path-utils.ts';
 
 export const RETRYABLE_CODES = new Set(['EBUSY', 'EACCES']);
 export const ACTIVE_TRANSCRIPT_WINDOW_MS = 10 * 60 * 1000;
@@ -80,8 +80,8 @@ export function isPathInsideWorkspace(
   workspaceRoot: string | null
 ): boolean {
   if (!candidatePath || !workspaceRoot) return false;
-  const normCand = normalizeWindowsPath(candidatePath).replace(/\/+$/, '').toLowerCase();
-  const normRoot = normalizeWindowsPath(workspaceRoot).replace(/\/+$/, '').toLowerCase();
+  const normCand = canonicalizePath(candidatePath).replace(/\/+$/, '').toLowerCase();
+  const normRoot = canonicalizePath(workspaceRoot).replace(/\/+$/, '').toLowerCase();
   if (!normCand || !normRoot) return false;
   return normCand === normRoot || normCand.startsWith(`${normRoot}/`);
 }

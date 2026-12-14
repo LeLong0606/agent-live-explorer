@@ -181,24 +181,74 @@ var DEFAULT_PLUGIN_SETTINGS = {
 };
 
 // src/worker/adapters/claude-code-tailer.ts
-import fs3 from "node:fs/promises";
+import fs4 from "node:fs/promises";
 import os2 from "node:os";
 import path3 from "node:path";
 
 // src/worker/path-utils.ts
+import fs from "node:fs";
 import path from "node:path";
 function normalizeWindowsPath(inputPath) {
-  const resolved = path.win32.resolve(inputPath);
+  let raw = inputPath;
+  if (/^\\\\\?\\UNC\\/i.test(raw)) {
+    raw = `\\\\${raw.slice(8)}`;
+  } else if (/^(?:\\\\\?\\|\/\/\?\/)/.test(raw)) {
+    raw = raw.slice(4);
+  }
+  const gitBash = raw.match(/^\/([a-zA-Z])(?:\/(.*))?$/);
+  if (gitBash) {
+    raw = `${gitBash[1].toUpperCase()}:/${gitBash[2] ?? ""}`;
+  }
+  const resolved = path.win32.resolve(raw);
   const slashed = resolved.replace(/\\/g, "/");
   if (/^[a-z]:\//.test(slashed)) {
     return slashed[0].toUpperCase() + slashed.slice(1);
   }
   return slashed;
 }
+var CANON_CACHE_MAX = 512;
+var CANON_CACHE_TTL_MS = 3e4;
+var CANON_MAX_WALK_UP = 8;
+var canonCache = /* @__PURE__ */ new Map();
+function clearCanonicalPathCache() {
+  canonCache.clear();
+}
+function resolveCanonical(norm) {
+  let cur = norm;
+  const tail = [];
+  for (let i = 0; i <= CANON_MAX_WALK_UP; i += 1) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      const joined = tail.length > 0 ? path.win32.join(real, ...tail.slice().reverse()) : real;
+      return normalizeWindowsPath(joined);
+    } catch {
+    }
+    const parent = path.posix.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.posix.basename(cur));
+    cur = parent;
+  }
+  return norm;
+}
+function canonicalizePath(inputPath) {
+  const norm = normalizeWindowsPath(inputPath);
+  if (process.platform !== "win32") return norm;
+  const key = norm.toLowerCase();
+  const now = Date.now();
+  const hit = canonCache.get(key);
+  if (hit && now - hit.at < CANON_CACHE_TTL_MS) return hit.value;
+  const value = resolveCanonical(norm);
+  if (canonCache.size >= CANON_CACHE_MAX) {
+    const oldest = canonCache.keys().next().value;
+    if (oldest !== void 0) canonCache.delete(oldest);
+  }
+  canonCache.set(key, { value, at: now });
+  return value;
+}
 function isInsideWorkspace(targetPath, workspaceRoot) {
   if (!targetPath || !workspaceRoot) return false;
-  const normTarget = normalizeWindowsPath(targetPath);
-  const normRoot = normalizeWindowsPath(workspaceRoot);
+  const normTarget = canonicalizePath(targetPath);
+  const normRoot = canonicalizePath(workspaceRoot);
   const isWinPath = /^[A-Za-z]:\//.test(normRoot);
   const cmpTarget = process.platform === "win32" || isWinPath ? normTarget.toLowerCase() : normTarget;
   const cmpRoot = process.platform === "win32" || isWinPath ? normRoot.toLowerCase() : normRoot;
@@ -208,8 +258,8 @@ function isInsideWorkspace(targetPath, workspaceRoot) {
 }
 function toWorkspaceRelative(targetPath, workspaceRoot) {
   if (!isInsideWorkspace(targetPath, workspaceRoot)) return null;
-  const normTarget = normalizeWindowsPath(targetPath);
-  const normRoot = normalizeWindowsPath(workspaceRoot);
+  const normTarget = canonicalizePath(targetPath);
+  const normRoot = canonicalizePath(workspaceRoot);
   const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
   return normTarget.slice(prefix.length);
 }
@@ -266,7 +316,7 @@ function isSecretPath(relPath) {
 }
 
 // src/worker/adapters/jsonl-utils.ts
-import fs from "node:fs/promises";
+import fs2 from "node:fs/promises";
 import os from "node:os";
 var RETRYABLE_CODES = /* @__PURE__ */ new Set(["EBUSY", "EACCES"]);
 var ACTIVE_TRANSCRIPT_WINDOW_MS = 10 * 60 * 1e3;
@@ -279,7 +329,7 @@ async function readRangeWithRetry(filePath, offset, length, retries = 2) {
   while (true) {
     let handle = null;
     try {
-      handle = await fs.open(filePath, "r");
+      handle = await fs2.open(filePath, "r");
       const buf = Buffer.allocUnsafe(length);
       const { bytesRead } = await handle.read(buf, 0, length, offset);
       return buf.subarray(0, bytesRead);
@@ -303,7 +353,7 @@ async function readTextWithRetry(filePath, retries = 2) {
   let attempt = 0;
   while (true) {
     try {
-      return await fs.readFile(filePath, "utf8");
+      return await fs2.readFile(filePath, "utf8");
     } catch (err) {
       const code = err?.code;
       if (attempt < retries && code && RETRYABLE_CODES.has(code)) {
@@ -322,15 +372,115 @@ function isSharedSystemPath(rawPath) {
 }
 function isPathInsideWorkspace(candidatePath, workspaceRoot) {
   if (!candidatePath || !workspaceRoot) return false;
-  const normCand = normalizeWindowsPath(candidatePath).replace(/\/+$/, "").toLowerCase();
-  const normRoot = normalizeWindowsPath(workspaceRoot).replace(/\/+$/, "").toLowerCase();
+  const normCand = canonicalizePath(candidatePath).replace(/\/+$/, "").toLowerCase();
+  const normRoot = canonicalizePath(workspaceRoot).replace(/\/+$/, "").toLowerCase();
   if (!normCand || !normRoot) return false;
   return normCand === normRoot || normCand.startsWith(`${normRoot}/`);
 }
 
 // src/worker/adapters/orca-hook-adapter.ts
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import path2 from "node:path";
+
+// src/shared/languages.ts
+var EXT_TO_LANG = {
+  ".ts": "typescript",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".tsx": "tsx",
+  ".js": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".jsx": "jsx",
+  ".json": "json",
+  ".jsonc": "jsonc",
+  ".json5": "json5",
+  ".css": "css",
+  ".scss": "scss",
+  ".sass": "sass",
+  ".less": "less",
+  ".html": "html",
+  ".htm": "html",
+  ".md": "markdown",
+  ".mdx": "markdown",
+  ".py": "python",
+  ".go": "go",
+  ".rs": "rust",
+  ".yml": "yaml",
+  ".yaml": "yaml",
+  ".sh": "bash",
+  ".bash": "bash",
+  ".zsh": "bash",
+  ".fish": "fish",
+  ".ps1": "powershell",
+  ".bat": "bat",
+  ".cmd": "bat",
+  ".sql": "sql",
+  ".c": "c",
+  ".h": "c",
+  ".cpp": "cpp",
+  ".cc": "cpp",
+  ".hpp": "cpp",
+  ".cs": "csharp",
+  ".java": "java",
+  ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".swift": "swift",
+  ".dart": "dart",
+  ".php": "php",
+  ".rb": "ruby",
+  ".vue": "vue",
+  ".svelte": "svelte",
+  ".astro": "astro",
+  ".xml": "xml",
+  ".svg": "xml",
+  ".toml": "toml",
+  ".ini": "ini",
+  ".cfg": "ini",
+  ".zig": "zig",
+  ".lua": "lua",
+  ".graphql": "graphql",
+  ".gql": "graphql",
+  ".prisma": "prisma",
+  ".proto": "proto",
+  ".tf": "terraform",
+  ".hcl": "hcl",
+  ".r": "r",
+  ".scala": "scala",
+  ".ex": "elixir",
+  ".exs": "elixir",
+  ".erl": "erlang",
+  ".clj": "clojure",
+  ".hs": "haskell",
+  ".ml": "ocaml",
+  ".pl": "perl",
+  ".diff": "diff",
+  ".patch": "diff",
+  ".csv": "csv"
+};
+var NAME_TO_LANG = {
+  dockerfile: "docker",
+  makefile: "make",
+  "cmakelists.txt": "cmake",
+  ".gitignore": "ini",
+  ".dockerignore": "ini",
+  ".env": "dotenv"
+};
+var SUPPORTED_LANGUAGES = Array.from(
+  /* @__PURE__ */ new Set([...Object.values(EXT_TO_LANG), ...Object.values(NAME_TO_LANG)])
+);
+function detectLanguage(relPath) {
+  const normalized = relPath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+  const byName = NAME_TO_LANG[base];
+  if (byName) return byName;
+  if (base.startsWith(".env.")) return "dotenv";
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return "text";
+  return EXT_TO_LANG[base.slice(dot)] ?? "text";
+}
+
+// src/worker/adapters/orca-hook-adapter.ts
 var READ_TOOLS = /* @__PURE__ */ new Set([
   "read_file",
   "read",
@@ -409,33 +559,308 @@ function mapToolCallToEvent(kind, toolName, input, workspaceRoot, source) {
     previewContent: extractStringField(args, ["Content", "content"])
   };
 }
-var FILE_TOKEN_REGEX = /"([^"]+)"|'([^']+)'|([A-Za-z0-9_.\-\\/:~]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|css|scss|html|htm|md|py|rpy|txt|yml|yaml|toml|sql|sh|ps1))/gi;
-function extractWorkspacePathsFromCommand(commandLine, workspaceRoot, maxPaths = 12) {
-  if (!commandLine || !workspaceRoot) return [];
-  const found = /* @__PURE__ */ new Set();
-  const matches = commandLine.matchAll(FILE_TOKEN_REGEX);
-  for (const m of matches) {
-    const raw = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (!raw || raw.includes("*") || raw.includes("?")) continue;
-    if (/^https?:\/\//i.test(raw)) continue;
-    const cleaned = raw.replace(/^["']+|["']+$/g, "").replace(/[;,)\]:]+$/g, "").replace(/\\+/g, "/");
-    if (!cleaned || !cleaned.includes("/") && !/\.[a-z0-9]{1,5}$/i.test(cleaned)) {
+var MAX_COMMAND_CHARS = 4096;
+var MAX_TOKEN_CHARS = 260;
+var MAX_STAT_CALLS = 16;
+var MAX_UNWRAP_DEPTH = 2;
+var READ_CMDS = /* @__PURE__ */ new Set([
+  "get-content",
+  "gc",
+  "cat",
+  "type",
+  "select-string",
+  "sls",
+  "rg",
+  "grep",
+  "egrep",
+  "findstr",
+  "head",
+  "tail",
+  "more",
+  "less",
+  "bat",
+  "nl",
+  "wc",
+  "get-filehash"
+]);
+var WRITE_CMDS = /* @__PURE__ */ new Set(["set-content", "sc", "add-content", "ac", "out-file", "tee", "tee-object"]);
+var CREATE_CMDS = /* @__PURE__ */ new Set(["new-item", "ni", "touch"]);
+var DELETE_CMDS = /* @__PURE__ */ new Set(["remove-item", "ri", "rm", "del", "erase", "rd"]);
+var PATTERN_CMDS = /* @__PURE__ */ new Set(["select-string", "sls", "rg", "grep", "egrep", "findstr"]);
+var CD_CMDS = /* @__PURE__ */ new Set(["cd", "chdir", "sl", "set-location", "pushd", "push-location"]);
+var WRAPPER_CMDS = /* @__PURE__ */ new Set(["pwsh", "powershell", "cmd", "bash", "sh", "zsh"]);
+var PATH_FLAGS = /* @__PURE__ */ new Set(["path", "literalpath", "filepath", "lp", "pspath"]);
+var FIRST_POSITIONAL_ONLY = /* @__PURE__ */ new Set(["set-content", "sc", "add-content", "ac", "out-file", "new-item", "ni"]);
+var VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "encoding",
+  "filter",
+  "include",
+  "exclude",
+  "value",
+  "itemtype",
+  "name",
+  "depth",
+  "tail",
+  "totalcount",
+  "first",
+  "last",
+  "stream",
+  "delimiter",
+  "width",
+  "context",
+  "pattern",
+  "e",
+  "g",
+  "m",
+  "glob",
+  "type",
+  "regexp",
+  "max-count"
+]);
+var IGNORED_TARGETS = /* @__PURE__ */ new Set(["$null", "nul", "/dev/null", "null"]);
+function commandBaseName(text) {
+  const base = text.replace(/\\/g, "/").split("/").pop() ?? text;
+  return base.toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+}
+function tokenizeShell(input) {
+  const segments = [];
+  let tokens = [];
+  let cur = "";
+  let has = false;
+  let redirectNext = false;
+  const pushToken = () => {
+    if (has) {
+      tokens.push({ text: cur, ...redirectNext ? { redirect: true } : {} });
+      redirectNext = false;
+    }
+    cur = "";
+    has = false;
+  };
+  const endSegment = () => {
+    pushToken();
+    redirectNext = false;
+    if (tokens.length > 0) segments.push(tokens);
+    tokens = [];
+  };
+  const n = input.length;
+  let i = 0;
+  while (i < n) {
+    const ch = input[i];
+    if (ch === "'") {
+      has = true;
+      i += 1;
+      while (i < n) {
+        if (input[i] === "'") {
+          if (input[i + 1] === "'") {
+            cur += "'";
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        cur += input[i];
+        i += 1;
+      }
+      i += 1;
       continue;
     }
-    const isWinAbs = /^[A-Za-z]:\//.test(cleaned);
-    const abs = isWinAbs || path2.isAbsolute(cleaned) ? cleaned : path2.resolve(workspaceRoot, cleaned);
-    const rel = toWorkspaceRelative(abs, workspaceRoot);
-    if (!rel) continue;
-    try {
-      const stat4 = fs2.statSync(abs);
-      if (stat4.isFile()) {
-        found.add(rel);
-        if (found.size >= maxPaths) break;
+    if (ch === '"') {
+      has = true;
+      i += 1;
+      while (i < n && input[i] !== '"') {
+        if (input[i] === "`" && i + 1 < n) {
+          cur += input[i + 1];
+          i += 2;
+          continue;
+        }
+        cur += input[i];
+        i += 1;
       }
-    } catch {
+      i += 1;
+      continue;
+    }
+    if (ch === "`" && i + 1 < n) {
+      has = true;
+      cur += input[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n" || ch === "\r") {
+      endSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === "&") {
+      if (input[i + 1] === "&") {
+        endSegment();
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === ">") {
+      if (has && /^\d$/.test(cur)) {
+        cur = "";
+        has = false;
+      } else {
+        pushToken();
+      }
+      i += input[i + 1] === ">" ? 2 : 1;
+      if (input[i] === "&") {
+        i += 1;
+        while (i < n && /\d/.test(input[i])) i += 1;
+        continue;
+      }
+      redirectNext = true;
+      continue;
+    }
+    if (ch === " " || ch === "	" || ch === ",") {
+      pushToken();
+      i += 1;
+      continue;
+    }
+    has = true;
+    cur += ch;
+    i += 1;
+  }
+  endSegment();
+  return segments;
+}
+function unwrapShellCommand(commandLine, depth = 0) {
+  if (depth >= MAX_UNWRAP_DEPTH) return commandLine;
+  const first = tokenizeShell(commandLine)[0];
+  if (!first || first.length < 2) return commandLine;
+  const name = commandBaseName(first[0].text);
+  if (!WRAPPER_CMDS.has(name)) return commandLine;
+  for (let idx = 1; idx < first.length; idx += 1) {
+    const flag = first[idx].text.toLowerCase();
+    const isCmdFlag = name === "cmd" ? flag === "/c" || flag === "/k" : name === "pwsh" || name === "powershell" ? flag === "-command" || flag === "-c" || flag === "-commandwithargs" : flag === "-c" || flag === "-lc" || flag === "-ic";
+    if (isCmdFlag && idx + 1 < first.length) {
+      const inner = first.slice(idx + 1).map((tk) => tk.text).join(" ");
+      return unwrapShellCommand(inner, depth + 1);
     }
   }
-  return Array.from(found);
+  return commandLine;
+}
+function looksLikeFileName(rel) {
+  const base = rel.slice(rel.lastIndexOf("/") + 1);
+  return detectLanguage(rel) !== "text" || /\.[A-Za-z0-9]{1,8}$/.test(base);
+}
+function extractWorkspaceFileActions(commandLine, workspaceRoot, options = {}) {
+  if (!commandLine || !workspaceRoot) return [];
+  const maxPaths = options.maxPaths ?? 12;
+  const text = unwrapShellCommand(commandLine.slice(0, MAX_COMMAND_CHARS));
+  let cwd = options.workdir || workspaceRoot;
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  let statCalls = 0;
+  const resolveAbs = (raw) => {
+    const cleaned = raw.replace(/\\+/g, "/");
+    if (/^[A-Za-z]:\//.test(cleaned) || path2.isAbsolute(cleaned)) return cleaned;
+    return /^[A-Za-z]:/.test(cwd) ? path2.win32.resolve(cwd, cleaned) : path2.resolve(cwd, cleaned);
+  };
+  const consider = (rawToken, action, strict) => {
+    if (out.length >= maxPaths) return;
+    const raw = rawToken.trim().replace(/[;,)\]]+$/g, "");
+    if (!raw || raw.length > MAX_TOKEN_CHARS) return;
+    if (/[*?$|<>]/.test(raw) || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return;
+    if (IGNORED_TARGETS.has(raw.toLowerCase())) return;
+    const abs = resolveAbs(raw);
+    const rel = toWorkspaceRelative(abs, workspaceRoot);
+    if (!rel) return;
+    let exists = false;
+    let isFile = false;
+    let isDir = false;
+    if (statCalls < MAX_STAT_CALLS) {
+      statCalls += 1;
+      try {
+        const st = fs3.statSync(abs);
+        exists = true;
+        isFile = st.isFile();
+        isDir = st.isDirectory();
+      } catch {
+      }
+    }
+    if (isDir) return;
+    if (strict) {
+      if (!isFile) return;
+    } else if (!isFile && !(action !== "reading" && looksLikeFileName(rel))) {
+      return;
+    }
+    const effective = !exists && action === "writing" ? "creating" : action;
+    const key = `${effective}|${rel}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ relPath: rel, action: effective });
+  };
+  for (const segment of tokenizeShell(text)) {
+    for (const tk of segment) {
+      if (tk.redirect) consider(tk.text, "writing", false);
+    }
+    const args = segment.filter((tk) => !tk.redirect);
+    if (args.length === 0) continue;
+    const cmd = commandBaseName(args[0].text);
+    const rest = args.slice(1);
+    if (CD_CMDS.has(cmd)) {
+      const target = rest.find((tk) => !/^[-/]/.test(tk.text));
+      if (target) cwd = resolveAbs(target.text);
+      continue;
+    }
+    const action = READ_CMDS.has(cmd) ? "reading" : WRITE_CMDS.has(cmd) ? "writing" : CREATE_CMDS.has(cmd) ? "creating" : DELETE_CMDS.has(cmd) ? "deleting" : null;
+    if (action === null) {
+      if (/[\\/]/.test(args[0].text)) consider(args[0].text, "reading", true);
+      for (const tk of rest) {
+        if (/^-/.test(tk.text)) continue;
+        consider(tk.text, "reading", true);
+      }
+      continue;
+    }
+    let patternPending = PATTERN_CMDS.has(cmd);
+    let positionalsTaken = 0;
+    let inPathList = false;
+    for (let idx = 0; idx < rest.length; idx += 1) {
+      const text1 = rest[idx].text;
+      const flagMatch = text1.match(/^--?([A-Za-z][\w-]*)(?:[:=](.*))?$/);
+      if (flagMatch) {
+        const flag = flagMatch[1].toLowerCase();
+        inPathList = false;
+        if (PATH_FLAGS.has(flag)) {
+          if (flagMatch[2]) {
+            consider(flagMatch[2], action, false);
+          } else {
+            inPathList = true;
+          }
+        } else if (flag === "pattern" || flag === "e" || flag === "regexp") {
+          patternPending = false;
+          if (!flagMatch[2]) idx += 1;
+        } else if (VALUE_FLAGS.has(flag) && !flagMatch[2]) {
+          idx += 1;
+        }
+        continue;
+      }
+      if (/^\/[A-Za-z0-9]{1,2}$/.test(text1)) continue;
+      if (inPathList) {
+        consider(text1, action, false);
+        continue;
+      }
+      if (patternPending) {
+        patternPending = false;
+        continue;
+      }
+      if (FIRST_POSITIONAL_ONLY.has(cmd) && positionalsTaken >= 1) continue;
+      positionalsTaken += 1;
+      consider(text1, action, action === "reading");
+    }
+  }
+  return out;
+}
+function extractWorkspacePathsFromCommand(commandLine, workspaceRoot, maxPaths = 12) {
+  const rels = /* @__PURE__ */ new Set();
+  for (const item of extractWorkspaceFileActions(commandLine, workspaceRoot, { maxPaths })) {
+    rels.add(item.relPath);
+  }
+  return Array.from(rels);
 }
 var OrcaHookAdapter = class {
   constructor(orca, getWorkspaceRoot, onEvent, isProviderEnabled = () => true) {
@@ -578,7 +1003,7 @@ var ClaudeCodeTailer = class {
     if (this.stopped || !this.isEnabled()) return;
     let projectDirs;
     try {
-      projectDirs = await fs3.readdir(this.projectsDir, { withFileTypes: true });
+      projectDirs = await fs4.readdir(this.projectsDir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -586,7 +1011,7 @@ var ClaudeCodeTailer = class {
     const activeSet = /* @__PURE__ */ new Set();
     const trackCandidate = async (filePath, isSubagentFile, parentSessionId) => {
       try {
-        const stat4 = await fs3.stat(filePath);
+        const stat4 = await fs4.stat(filePath);
         if (stat4.mtimeMs < cutoff) return;
         activeSet.add(filePath);
         if (!this.cursors.has(filePath)) {
@@ -614,7 +1039,7 @@ var ClaudeCodeTailer = class {
       const projPath = path3.join(this.projectsDir, projEntry.name);
       let entries;
       try {
-        entries = await fs3.readdir(projPath, { withFileTypes: true });
+        entries = await fs4.readdir(projPath, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -624,7 +1049,7 @@ var ClaudeCodeTailer = class {
         } else if (entry.isDirectory()) {
           const subDir = path3.join(projPath, entry.name, "subagents");
           try {
-            const subFiles = await fs3.readdir(subDir, { withFileTypes: true });
+            const subFiles = await fs4.readdir(subDir, { withFileTypes: true });
             for (const sf of subFiles) {
               if (sf.isFile() && sf.name.endsWith(".jsonl")) {
                 await trackCandidate(path3.join(subDir, sf.name), true, entry.name);
@@ -651,7 +1076,7 @@ var ClaudeCodeTailer = class {
     await this.discoverActiveTranscripts(true);
     for (const [filePath, cursor] of this.cursors.entries()) {
       try {
-        const stat4 = await fs3.stat(filePath);
+        const stat4 = await fs4.stat(filePath);
         if (stat4.size === 0) continue;
         const readLen = Math.min(stat4.size, TAIL_HYDRATE_BYTES);
         const startOffset = stat4.size - readLen;
@@ -700,7 +1125,7 @@ var ClaudeCodeTailer = class {
   }
   async pollSingleFile(filePath, cursor) {
     try {
-      const stat4 = await fs3.stat(filePath);
+      const stat4 = await fs4.stat(filePath);
       if (stat4.size < cursor.offset) {
         cursor.offset = 0;
         cursor.partialLine = "";
@@ -928,7 +1353,7 @@ var ClaudeCodeTailer = class {
 };
 
 // src/worker/adapters/codex-tailer.ts
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import os3 from "node:os";
 import path4 from "node:path";
 function parseApplyPatchActions(patchText) {
@@ -1015,6 +1440,10 @@ function extractExitCodeFromOutput(output) {
   }
   return void 0;
 }
+var MAX_POLL_CHUNK_BYTES = 256 * 1024;
+function verbForAction(action) {
+  return action === "reading" ? "Read" : action === "creating" ? "Created" : action === "deleting" ? "Deleted" : "Modified";
+}
 var CodexTailer = class {
   sessionsDir;
   pollIntervalMs;
@@ -1062,7 +1491,7 @@ var CodexTailer = class {
   async discoverActiveTranscripts(seekToEnd) {
     if (this.stopped || !this.isEnabled()) return;
     try {
-      await fs4.access(this.sessionsDir);
+      await fs5.access(this.sessionsDir);
     } catch {
       return;
     }
@@ -1074,7 +1503,7 @@ var CodexTailer = class {
       const dayDir = path4.join(this.sessionsDir, relDay);
       let entries;
       try {
-        entries = await fs4.readdir(dayDir, { withFileTypes: true });
+        entries = await fs5.readdir(dayDir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -1082,7 +1511,7 @@ var CodexTailer = class {
         if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
         const filePath = path4.join(dayDir, entry.name);
         try {
-          const stat4 = await fs4.stat(filePath);
+          const stat4 = await fs5.stat(filePath);
           if (stat4.mtimeMs < cutoff) continue;
           activeSet.add(filePath);
           if (!this.cursors.has(filePath)) {
@@ -1109,6 +1538,7 @@ var CodexTailer = class {
     }
   }
   async hydrateForWorkspace(workspaceRoot) {
+    clearCanonicalPathCache();
     this.matchedConvIds.clear();
     for (const cursor of this.cursors.values()) {
       cursor.workspaceAffinity = "unknown";
@@ -1118,7 +1548,7 @@ var CodexTailer = class {
     await this.discoverActiveTranscripts(true);
     for (const [filePath, cursor] of this.cursors.entries()) {
       try {
-        const stat4 = await fs4.stat(filePath);
+        const stat4 = await fs5.stat(filePath);
         if (stat4.size === 0) continue;
         const headBuf = await readRangeWithRetry(filePath, 0, Math.min(stat4.size, 4096));
         const headLines = headBuf.toString("utf8").split("\n");
@@ -1190,13 +1620,18 @@ var CodexTailer = class {
   }
   async pollSingleFile(filePath, cursor) {
     try {
-      const stat4 = await fs4.stat(filePath);
+      const stat4 = await fs5.stat(filePath);
       if (stat4.size < cursor.offset) {
         cursor.offset = 0;
         cursor.partialLine = "";
       }
       if (stat4.size === cursor.offset) return;
-      const buf = await readRangeWithRetry(filePath, cursor.offset, stat4.size - cursor.offset);
+      const remaining = stat4.size - cursor.offset;
+      let buf = await readRangeWithRetry(filePath, cursor.offset, Math.min(remaining, MAX_POLL_CHUNK_BYTES));
+      if (remaining > MAX_POLL_CHUNK_BYTES) {
+        const lastNl = buf.lastIndexOf(10);
+        if (lastNl >= 0) buf = buf.subarray(0, lastNl + 1);
+      }
       cursor.offset += buf.length;
       const chunk = cursor.partialLine + buf.toString("utf8");
       const lines = chunk.split("\n");
@@ -1291,6 +1726,25 @@ var CodexTailer = class {
     if (this.matchedConvIds.has(cursor.convId) || this.subagentRegistry?.hasAgent(cursor.convId)) {
       cursor.workspaceAffinity = "match";
     }
+    let callWorkdir;
+    let skipCall = false;
+    if (root && parsed.type === "response_item" && parsed.payload && (parsed.payload.type === "function_call" || parsed.payload.type === "custom_tool_call") && parsed.payload.name) {
+      const callArgs = parseCallArguments(parsed.payload.arguments ?? parsed.payload.input);
+      const rawWorkdir = unwrapArgString(callArgs.workdir) ?? unwrapArgString(callArgs.cwd);
+      if (rawWorkdir) {
+        const base = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
+        callWorkdir = /^[A-Za-z]:[\\\\/]/.test(rawWorkdir) || path4.isAbsolute(rawWorkdir) ? rawWorkdir : /^[A-Za-z]:/.test(base) ? path4.win32.resolve(base, rawWorkdir) : path4.resolve(base, rawWorkdir);
+        if (isPathInsideWorkspace(callWorkdir, root)) {
+          if (cursor.workspaceAffinity !== "match") {
+            cursor.workspaceAffinity = "match";
+            this.matchedConvIds.add(cursor.convId);
+          }
+        } else {
+          skipCall = true;
+        }
+      }
+    }
+    if (skipCall) return;
     if (cursor.workspaceAffinity === "other") return;
     if (cursor.workspaceAffinity === "unknown" && this.hasAnyMatchedCursor()) return;
     if (parsed.type === "event_msg" && parsed.payload) {
@@ -1328,13 +1782,14 @@ var CodexTailer = class {
     }
     const agent = this.subagentRegistry?.touchAgent(cursor.convId, cursor.model, "codex");
     const lowerName = payload.name.toLowerCase();
+    const effectiveCwd = root && callWorkdir && isPathInsideWorkspace(callWorkdir, root) ? callWorkdir : root && cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root ?? "";
     const rawArgs = payload.arguments ?? payload.input;
     const args = parseCallArguments(rawArgs);
     if (lowerName === "apply_patch") {
       if (!root) return;
       const patchText = typeof rawArgs === "string" ? unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? rawArgs : unwrapArgString(args.patch) ?? unwrapArgString(args.input) ?? "";
       const actions = parseApplyPatchActions(patchText);
-      const baseCwd = cursor.cwd && isPathInsideWorkspace(cursor.cwd, root) ? cursor.cwd : root;
+      const baseCwd = effectiveCwd || root;
       for (const item of actions) {
         const isWinBase = /^[A-Za-z]:[\\/]/.test(baseCwd);
         const absPath = isWinBase ? path4.win32.isAbsolute(item.filePath) ? item.filePath : path4.win32.resolve(baseCwd, item.filePath) : path4.isAbsolute(item.filePath) ? item.filePath : path4.resolve(baseCwd, item.filePath);
@@ -1385,15 +1840,21 @@ var CodexTailer = class {
         ...commandLine ? { detail: commandLine } : {}
       });
       if (root && commandLine) {
-        const readPaths = extractWorkspacePathsFromCommand(commandLine, root);
-        for (const relPath of readPaths) {
-          this.subagentRegistry?.recordFileTouch(cursor.convId, relPath, "Read", "reading", "codex");
+        const fileActions = extractWorkspaceFileActions(commandLine, root, { workdir: effectiveCwd });
+        for (const { relPath, action: fileAction } of fileActions) {
+          this.subagentRegistry?.recordFileTouch(
+            cursor.convId,
+            relPath,
+            verbForAction(fileAction),
+            fileAction,
+            "codex"
+          );
           this.onEvent({
             kind: "tool_end",
             toolName: payload.name,
             filePath: path4.resolve(root, relPath),
             relPath,
-            action: "reading",
+            action: fileAction,
             timestamp: Date.now(),
             source: "transcript",
             agentId: agent.id,
@@ -3137,7 +3598,7 @@ function watch(paths, options = {}) {
 var esm_default = { watch, FSWatcher };
 
 // src/worker/workspace-tree.ts
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import path5 from "node:path";
 var IGNORED_DIR_NAMES = /* @__PURE__ */ new Set([
   ".git",
@@ -3179,9 +3640,9 @@ async function loadRootGitignoreDirs(workspaceRoot) {
   const ignored = /* @__PURE__ */ new Set();
   const gitignorePath = path5.join(workspaceRoot, ".gitignore");
   try {
-    const stat4 = await fs5.stat(gitignorePath);
+    const stat4 = await fs6.stat(gitignorePath);
     if (!stat4.isFile() || stat4.size > MAX_GITIGNORE_BYTES) return ignored;
-    const raw = await fs5.readFile(gitignorePath, "utf8");
+    const raw = await fs6.readFile(gitignorePath, "utf8");
     for (const rawLine of raw.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith("#") || line.startsWith("!")) continue;
@@ -3216,7 +3677,7 @@ async function readDirectoryChildren(workspaceRoot, relDir) {
   if (rel.startsWith("..") || path5.isAbsolute(rel)) {
     throw new Error("Path outside workspace");
   }
-  const entries = await fs5.readdir(absDir, { withFileTypes: true });
+  const entries = await fs6.readdir(absDir, { withFileTypes: true });
   const gitignoreDirs = await loadRootGitignoreDirs(rootAbs);
   const depth = normalized ? normalized.split("/").length : 0;
   const nodes = [];
@@ -3405,7 +3866,7 @@ var FsFallbackAdapter = class {
 };
 
 // src/worker/adapters/transcript-tailer.ts
-import fs6 from "node:fs/promises";
+import fs7 from "node:fs/promises";
 import os4 from "node:os";
 import path7 from "node:path";
 var FULL_STEP_TAIL_BYTES = 256 * 1024;
@@ -3505,7 +3966,7 @@ var TranscriptTailer = class {
   async discoverActiveTranscripts(seekToEnd) {
     if (this.stopped || !this.isEnabled()) return;
     try {
-      const entries = await fs6.readdir(this.brainDir, { withFileTypes: true });
+      const entries = await fs7.readdir(this.brainDir, { withFileTypes: true });
       const cutoff = Date.now() - ACTIVE_TRANSCRIPT_WINDOW_MS;
       const activeSet = /* @__PURE__ */ new Set();
       for (const entry of entries) {
@@ -3518,7 +3979,7 @@ var TranscriptTailer = class {
           "transcript.jsonl"
         );
         try {
-          const stat4 = await fs6.stat(candidate);
+          const stat4 = await fs7.stat(candidate);
           if (stat4.mtimeMs >= cutoff) {
             activeSet.add(candidate);
             if (!this.cursors.has(candidate)) {
@@ -3557,7 +4018,7 @@ var TranscriptTailer = class {
     await this.discoverActiveTranscripts(true);
     for (const [transcriptPath, cursor] of this.cursors.entries()) {
       try {
-        const stat4 = await fs6.stat(transcriptPath);
+        const stat4 = await fs7.stat(transcriptPath);
         if (stat4.size === 0) continue;
         const readLen = Math.min(stat4.size, TAIL_HYDRATE_BYTES);
         const startOffset = stat4.size - readLen;
@@ -3630,7 +4091,7 @@ var TranscriptTailer = class {
   }
   async pollSingleFile(transcriptPath, cursor) {
     try {
-      const stat4 = await fs6.stat(transcriptPath);
+      const stat4 = await fs7.stat(transcriptPath);
       if (stat4.size < cursor.offset) {
         cursor.offset = 0;
         cursor.partialLine = "";
@@ -3836,7 +4297,7 @@ var TranscriptTailer = class {
   async readFullStep(transcriptPath, stepIndex) {
     const fullPath = path7.join(path7.dirname(transcriptPath), "transcript_full.jsonl");
     try {
-      const stat4 = await fs6.stat(fullPath);
+      const stat4 = await fs7.stat(fullPath);
       if (stat4.size > FULL_STEP_TAIL_BYTES) {
         const tailBuf = await readRangeWithRetry(
           fullPath,
@@ -4001,7 +4462,7 @@ var CommandStore = class {
 
 // src/worker/core-client.ts
 import { spawn } from "node:child_process";
-import fs7 from "node:fs";
+import fs8 from "node:fs";
 import path8 from "node:path";
 import readline from "node:readline";
 function resolveCoreBinaryPath(pluginRoot) {
@@ -4034,7 +4495,7 @@ var CoreClient = class {
   async start() {
     this.stopping = false;
     const binPath = resolveCoreBinaryPath(this.pluginRoot);
-    if (!fs7.existsSync(binPath)) {
+    if (!fs8.existsSync(binPath)) {
       this.ready = false;
       return false;
     }
@@ -4176,7 +4637,7 @@ var CoreClient = class {
 };
 
 // src/worker/data-dir.ts
-import fs8 from "node:fs";
+import fs9 from "node:fs";
 import os5 from "node:os";
 import path9 from "node:path";
 var APP_FOLDER = "agent-live-explorer";
@@ -4197,7 +4658,7 @@ function getLegacyDataDir(platform = process.platform, env = process.env, homeDi
 }
 function readDataDirPointer(defaultDir = getDefaultDataDir()) {
   try {
-    const raw = fs8.readFileSync(path9.join(defaultDir, POINTER_FILE), "utf8");
+    const raw = fs9.readFileSync(path9.join(defaultDir, POINTER_FILE), "utf8");
     const parsed = JSON.parse(raw);
     if (typeof parsed.dataDir === "string" && parsed.dataDir.trim().length > 0) {
       return parsed.dataDir.trim();
@@ -4208,8 +4669,8 @@ function readDataDirPointer(defaultDir = getDefaultDataDir()) {
 }
 function writeDataDirPointer(targetDir, defaultDir = getDefaultDataDir()) {
   try {
-    fs8.mkdirSync(defaultDir, { recursive: true });
-    fs8.writeFileSync(
+    fs9.mkdirSync(defaultDir, { recursive: true });
+    fs9.writeFileSync(
       path9.join(defaultDir, POINTER_FILE),
       JSON.stringify({ dataDir: targetDir }, null, 2),
       "utf8"
@@ -4227,10 +4688,10 @@ function resolveInitialDataDir(storageDataDir, defaultDir = getDefaultDataDir(),
   }
   const newDb = path9.join(defaultDir, "ale.db");
   const legacyDb = path9.join(legacyDir, "ale.db");
-  if (!fs8.existsSync(newDb) && fs8.existsSync(legacyDb)) {
+  if (!fs9.existsSync(newDb) && fs9.existsSync(legacyDb)) {
     try {
-      fs8.mkdirSync(defaultDir, { recursive: true });
-      fs8.copyFileSync(legacyDb, newDb);
+      fs9.mkdirSync(defaultDir, { recursive: true });
+      fs9.copyFileSync(legacyDb, newDb);
     } catch {
       return legacyDir;
     }
@@ -4251,7 +4712,7 @@ function detectSyncFolderWarning(dirPath) {
 
 // src/worker/diff-engine.ts
 import { execFile } from "node:child_process";
-import fs9 from "node:fs/promises";
+import fs10 from "node:fs/promises";
 import path10 from "node:path";
 import { promisify } from "node:util";
 
@@ -4808,104 +5269,6 @@ arrayDiff.join = arrayDiff.removeEmpty = function(value) {
   return value;
 };
 
-// src/shared/languages.ts
-var EXT_TO_LANG = {
-  ".ts": "typescript",
-  ".mts": "typescript",
-  ".cts": "typescript",
-  ".tsx": "tsx",
-  ".js": "javascript",
-  ".mjs": "javascript",
-  ".cjs": "javascript",
-  ".jsx": "jsx",
-  ".json": "json",
-  ".jsonc": "jsonc",
-  ".json5": "json5",
-  ".css": "css",
-  ".scss": "scss",
-  ".sass": "sass",
-  ".less": "less",
-  ".html": "html",
-  ".htm": "html",
-  ".md": "markdown",
-  ".mdx": "markdown",
-  ".py": "python",
-  ".go": "go",
-  ".rs": "rust",
-  ".yml": "yaml",
-  ".yaml": "yaml",
-  ".sh": "bash",
-  ".bash": "bash",
-  ".zsh": "bash",
-  ".fish": "fish",
-  ".ps1": "powershell",
-  ".bat": "bat",
-  ".cmd": "bat",
-  ".sql": "sql",
-  ".c": "c",
-  ".h": "c",
-  ".cpp": "cpp",
-  ".cc": "cpp",
-  ".hpp": "cpp",
-  ".cs": "csharp",
-  ".java": "java",
-  ".kt": "kotlin",
-  ".kts": "kotlin",
-  ".swift": "swift",
-  ".dart": "dart",
-  ".php": "php",
-  ".rb": "ruby",
-  ".vue": "vue",
-  ".svelte": "svelte",
-  ".astro": "astro",
-  ".xml": "xml",
-  ".svg": "xml",
-  ".toml": "toml",
-  ".ini": "ini",
-  ".cfg": "ini",
-  ".zig": "zig",
-  ".lua": "lua",
-  ".graphql": "graphql",
-  ".gql": "graphql",
-  ".prisma": "prisma",
-  ".proto": "proto",
-  ".tf": "terraform",
-  ".hcl": "hcl",
-  ".r": "r",
-  ".scala": "scala",
-  ".ex": "elixir",
-  ".exs": "elixir",
-  ".erl": "erlang",
-  ".clj": "clojure",
-  ".hs": "haskell",
-  ".ml": "ocaml",
-  ".pl": "perl",
-  ".diff": "diff",
-  ".patch": "diff",
-  ".csv": "csv"
-};
-var NAME_TO_LANG = {
-  dockerfile: "docker",
-  makefile: "make",
-  "cmakelists.txt": "cmake",
-  ".gitignore": "ini",
-  ".dockerignore": "ini",
-  ".env": "dotenv"
-};
-var SUPPORTED_LANGUAGES = Array.from(
-  /* @__PURE__ */ new Set([...Object.values(EXT_TO_LANG), ...Object.values(NAME_TO_LANG)])
-);
-function detectLanguage(relPath) {
-  const normalized = relPath.replace(/\\/g, "/");
-  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
-  const byName = NAME_TO_LANG[base];
-  if (byName) return byName;
-  if (base.startsWith(".env.")) return "dotenv";
-  const dot = base.lastIndexOf(".");
-  if (dot < 0) return "text";
-  return EXT_TO_LANG[base.slice(dot)] ?? "text";
-}
-
 // src/worker/diff-engine.ts
 var execFileAsync = promisify(execFile);
 var MAX_DIFF_FILE_BYTES = 500 * 1024;
@@ -5006,9 +5369,9 @@ var DiffEngine = class {
     if (this.cache.has(relPath)) return;
     const absPath = path10.join(workspaceRoot, relPath);
     try {
-      const stat4 = await fs9.stat(absPath);
+      const stat4 = await fs10.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) return;
-      const buf = await fs9.readFile(absPath);
+      const buf = await fs10.readFile(absPath);
       if (isBinaryBuffer(buf)) return;
       this.setCache(relPath, buf.toString("utf8"));
     } catch {
@@ -5057,7 +5420,7 @@ var DiffEngine = class {
     const absPath = path10.join(workspaceRoot, relPath);
     let buf;
     try {
-      const stat4 = await fs9.stat(absPath);
+      const stat4 = await fs10.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) {
         return {
           relPath,
@@ -5073,7 +5436,7 @@ var DiffEngine = class {
           language
         };
       }
-      buf = await fs9.readFile(absPath);
+      buf = await fs10.readFile(absPath);
     } catch (err) {
       return {
         relPath,
