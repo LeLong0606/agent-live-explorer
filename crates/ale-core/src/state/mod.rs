@@ -148,6 +148,7 @@ impl StateEngine {
         self.file_state.clear();
         self.subagents.clear();
         self.commands.clear();
+        self.codex_diagnostics = CodexDiagnostics::default();
         self.dirty.clear();
 
         let mut restored_session = None;
@@ -167,10 +168,12 @@ impl StateEngine {
             }
         }
 
+        self.dirty.files = true;
         self.dirty.agents = true;
         self.dirty.commands = true;
         self.dirty.timeline = true;
         self.dirty.metrics = true;
+        self.dirty.diagnostics = true;
         restored_session
     }
 

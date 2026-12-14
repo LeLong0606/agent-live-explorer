@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -126,6 +127,26 @@ pub fn read_dir_one_level(root: &Path, rel: &str) -> Result<Vec<TreeNode>, Strin
     Ok(nodes)
 }
 
+pub fn read_dirs(root: &Path, dirs: &[String]) -> Result<HashMap<String, Vec<TreeNode>>, String> {
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for raw in dirs {
+        let norm = raw.replace('\\', "/").trim_matches('/').to_string();
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        ordered.push(norm);
+    }
+    ordered.sort_by_key(|p| p.matches('/').count());
+    let mut out = HashMap::new();
+    for rel in ordered {
+        if let Ok(nodes) = read_dir_one_level(root, &rel) {
+            out.insert(rel, nodes);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +165,11 @@ mod tests {
         let names: Vec<_> = top.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["src", "README.md"]);
         assert!(read_dir_one_level(&dir, "../").is_err());
+
+        let batch = read_dirs(&dir, &["src".into(), "src\\sub".into(), "../bad".into()]).unwrap();
+        assert_eq!(batch.get("src").map(|v| v.len()), Some(2));
+        assert!(batch.contains_key("src/sub"));
+        assert!(!batch.contains_key("../bad"));
 
         let _ = fs::remove_dir_all(&dir);
     }

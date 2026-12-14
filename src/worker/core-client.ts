@@ -15,6 +15,8 @@ export function resolveCoreBinaryPath(pluginRoot: string): string {
   const override = process.env.ALE_CORE_PATH;
   if (override && override.trim().length > 0) return override;
   const binName = process.platform === 'win32' ? 'ale-core.exe' : 'ale-core';
+  const distBin = path.join(pluginRoot, 'dist', 'bin', binName);
+  if (fs.existsSync(distBin)) return distBin;
   return path.join(pluginRoot, 'bin', binName);
 }
 

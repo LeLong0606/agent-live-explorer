@@ -113,5 +113,22 @@ describe('conversation switcher logic', () => {
     expect(view.timeline.map((t) => t.id)).toEqual(['2']);
     expect(Object.keys(view.statuses).sort()).toEqual(['b.ts', 'fs.ts']);
     expect(view.tokenMetrics.contextTokens).toBe(9000);
+
+    // Auto mode (fileFilterRoot = null) keeps all workspace files visible
+    const autoFileView = filterForConversation(
+      'claude:b',
+      {
+        agents,
+        commands: [],
+        timeline: [],
+        statuses: { 'a.ts': mk('a.ts', 'claude:a'), 'b.ts': mk('b.ts', 'claude:b'), 'fs.ts': mk('fs.ts') },
+        fileStatuses: [mk('a.ts', 'claude:a'), mk('b.ts', 'claude:b'), mk('fs.ts')],
+        pinnedFiles: [mk('a.ts', 'claude:a'), mk('b.ts', 'claude:b'), mk('fs.ts')],
+        tokenMetrics: EMPTY_METRICS,
+      },
+      null
+    );
+    expect(Object.keys(autoFileView.statuses).sort()).toEqual(['a.ts', 'b.ts', 'fs.ts']);
+    expect(autoFileView.pinnedFiles).toHaveLength(3);
   });
 });

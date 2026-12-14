@@ -116,6 +116,7 @@ export function App() {
 
   const conversations = useMemo(() => buildConversations(allAgents), [allAgents]);
   const activeRootId = activeRootOf(follow);
+  const fileFilterRoot = follow.mode === 'auto' ? null : activeRootId;
   const {
     agents,
     commands,
@@ -125,17 +126,22 @@ export function App() {
     tokenMetrics,
   } = useMemo(
     () =>
-      filterForConversation(activeRootId, {
-        agents: allAgents,
-        commands: allCommands,
-        timeline: allTimeline,
-        statuses: rawStatuses,
-        fileStatuses,
-        pinnedFiles: rawPinnedFiles,
-        tokenMetrics: globalMetrics,
-      }),
+      filterForConversation(
+        activeRootId,
+        {
+          agents: allAgents,
+          commands: allCommands,
+          timeline: allTimeline,
+          statuses: rawStatuses,
+          fileStatuses,
+          pinnedFiles: rawPinnedFiles,
+          tokenMetrics: globalMetrics,
+        },
+        fileFilterRoot
+      ),
     [
       activeRootId,
+      fileFilterRoot,
       allAgents,
       allCommands,
       allTimeline,
@@ -201,8 +207,8 @@ export function App() {
 
   const treeRef = useRef(tree);
   treeRef.current = tree;
-  const statusesRef = useRef(statuses);
-  statusesRef.current = statuses;
+  const rawStatusesRef = useRef(rawStatuses);
+  rawStatusesRef.current = rawStatuses;
   const gitChangesRef = useRef(gitChanges);
   gitChangesRef.current = gitChanges;
   const [reloadTick, setReloadTick] = useState(0);
@@ -216,17 +222,55 @@ export function App() {
     async (relPath: string) => {
       try {
         const res = await transport.expandDir(relPath);
-        if (res.error) return;
+        if (res.error) {
+          setTreeError(`Expand ${relPath}: ${res.error}`);
+          return;
+        }
         const pinned = new Set([
-          ...Object.keys(statusesRef.current),
+          ...Object.keys(rawStatusesRef.current),
           ...Object.keys(gitChangesRef.current),
         ]);
         setTree((prev) => applyDirChildren(prev, relPath, res.children, pinned));
-      } catch {
-        // Leave the directory unloaded; the user can collapse and expand again.
+      } catch (err) {
+        setTreeError(err instanceof Error ? err.message : `Failed to expand ${relPath}`);
       }
     },
     [transport]
+  );
+
+  const handleExpandDirs = useCallback(
+    async (relPaths: string[]) => {
+      if (relPaths.length === 0) return;
+      try {
+        const res = await transport.expandDirs(relPaths);
+        const map = res?.dirs ?? {};
+        const entries = Object.entries(map);
+        if (entries.length > 0) {
+          entries.sort(([a], [b]) => a.split('/').length - b.split('/').length);
+          const pinned = new Set([
+            ...Object.keys(rawStatusesRef.current),
+            ...Object.keys(gitChangesRef.current),
+          ]);
+          setTree((prev) => {
+            let next = prev;
+            for (const [dirRel, children] of entries) {
+              next = applyDirChildren(next, dirRel, children, pinned);
+            }
+            return next;
+          });
+        }
+        const missing = relPaths.filter((d) => !Object.prototype.hasOwnProperty.call(map, d));
+        if (missing.length > 0) {
+          await Promise.all(missing.map((d) => handleExpandDir(d)));
+        }
+        if (res?.error && entries.length === 0 && missing.length === 0) {
+          setTreeError(res.error);
+        }
+      } catch {
+        await Promise.all(relPaths.map((d) => handleExpandDir(d)));
+      }
+    },
+    [transport, handleExpandDir]
   );
 
   const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -236,17 +280,18 @@ export function App() {
     if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
     reloadTimerRef.current = setTimeout(() => {
       reloadTimerRef.current = null;
-      for (const relPath of collectLoadedDirs(treeRef.current)) {
-        void handleExpandDir(relPath);
+      const dirs = collectLoadedDirs(treeRef.current);
+      if (dirs.length > 0) {
+        void handleExpandDirs(dirs);
       }
-    }, 1500);
+    }, 300);
     return () => {
       if (reloadTimerRef.current) {
         clearTimeout(reloadTimerRef.current);
         reloadTimerRef.current = null;
       }
     };
-  }, [reloadTick, handleExpandDir]);
+  }, [reloadTick, handleExpandDirs]);
 
   useEffect(() => {
     let cancelled = false;
@@ -293,16 +338,17 @@ export function App() {
     void loadInitialSnapshot(0);
 
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
-      setStatuses(delta.statuses);
-      setFileStatuses(delta.fileStatuses);
+      setCoreUnavailable(undefined);
+      if (delta.statuses) setStatuses(delta.statuses);
+      if (delta.fileStatuses !== undefined) setFileStatuses(delta.fileStatuses);
       if (delta.gitChanges) setGitChanges(delta.gitChanges);
-      setPinnedFiles(delta.pinnedFiles);
+      if (delta.pinnedFiles) setPinnedFiles(delta.pinnedFiles);
       if (delta.agents) setAgents(delta.agents);
       if (delta.commands) setCommands(delta.commands);
       if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
       if (delta.timeline) setTimeline(delta.timeline);
       if (delta.codexDiagnostics) setCodexDiagnostics(delta.codexDiagnostics);
-      setLastModifiedFile(delta.lastModifiedFile);
+      if (delta.lastModifiedFile !== undefined) setLastModifiedFile(delta.lastModifiedFile);
       if (delta.treeMeta) {
         setTreeMeta(delta.treeMeta);
       }
@@ -339,7 +385,7 @@ export function App() {
       const curSettings = settingsRef.current;
       if (curSettings.soundEnabled) {
         // Sound cue on guarded file write
-        for (const [relPath, entry] of Object.entries(delta.statuses)) {
+        for (const [relPath, entry] of Object.entries(delta.statuses ?? {})) {
           if (
             entry.isGuarded &&
             (entry.state === 'writing' || entry.state === 'creating' || entry.state === 'deleting')
@@ -353,29 +399,33 @@ export function App() {
         }
 
         // Sound cue on context threshold cross (model-aware)
-        const ctxTok = delta.tokenMetrics?.contextTokens ?? 0;
-        const ctxEval = evaluateContextUsage(
-          ctxTok,
-          delta.tokenMetrics?.activeModel,
-          curSettings
-        );
-        if (ctxTok < ctxEval.compactTokens * 0.7) {
-          contextChimedRef.current = false;
-        } else if (!contextChimedRef.current && ctxEval.level === 'high') {
-          contextChimedRef.current = true;
-          playChime('warn');
+        if (delta.tokenMetrics) {
+          const ctxTok = delta.tokenMetrics.contextTokens ?? 0;
+          const ctxEval = evaluateContextUsage(
+            ctxTok,
+            delta.tokenMetrics.activeModel,
+            curSettings
+          );
+          if (ctxTok < ctxEval.compactTokens * 0.7) {
+            contextChimedRef.current = false;
+          } else if (!contextChimedRef.current && ctxEval.level === 'high') {
+            contextChimedRef.current = true;
+            playChime('warn');
+          }
         }
 
         // Sound cue when long-running agent transitions from working to idle
-        const anyWorking = (delta.agents ?? []).some((a) => a.status === 'working');
-        const now = Date.now();
-        if (anyWorking) {
-          if (workingSinceRef.current === null) workingSinceRef.current = now;
-        } else if (workingSinceRef.current !== null) {
-          const elapsedSec = (now - workingSinceRef.current) / 1000;
-          workingSinceRef.current = null;
-          if (elapsedSec >= curSettings.longRunThresholdSec) {
-            playChime('done');
+        if (delta.agents) {
+          const anyWorking = delta.agents.some((a) => a.status === 'working');
+          const now = Date.now();
+          if (anyWorking) {
+            if (workingSinceRef.current === null) workingSinceRef.current = now;
+          } else if (workingSinceRef.current !== null) {
+            const elapsedSec = (now - workingSinceRef.current) / 1000;
+            workingSinceRef.current = null;
+            if (elapsedSec >= curSettings.longRunThresholdSec) {
+              playChime('done');
+            }
           }
         }
       }
@@ -581,7 +631,13 @@ export function App() {
           <div style={{ fontSize: 11, opacity: 0.85, wordBreak: 'break-all' }}>
             {coreUnavailable.binPath} ({coreUnavailable.error})
           </div>
-          <button type="button" className="ag-btn" onClick={() => void handleRefreshTree()}>
+          <button
+            type="button"
+            className="ag-btn"
+            onClick={() => {
+              void transport.getSnapshot().then(applySnapshot).catch(() => {});
+            }}
+          >
             Retry
           </button>
         </div>
@@ -602,6 +658,7 @@ export function App() {
             onInspectInAgents={handleInspectInAgents}
             onRefreshTree={() => void handleRefreshTree()}
             onExpandDir={handleExpandDir}
+            onExpandDirs={handleExpandDirs}
           />
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}

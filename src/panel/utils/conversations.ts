@@ -148,27 +148,26 @@ export function filterForConversation(
     fileStatuses?: FileStatusEntry[];
     pinnedFiles: FileStatusEntry[];
     tokenMetrics: TokenMetrics;
-  }
+  },
+  fileFilterRoot: string | null = activeRoot
 ): ConversationView {
-  if (!activeRoot) {
-    return {
-      agents: input.agents,
-      commands: input.commands,
-      timeline: input.timeline,
-      statuses: input.statuses,
-      pinnedFiles: input.pinnedFiles,
-      tokenMetrics: input.tokenMetrics,
-    };
-  }
-
-  const agents = input.agents.filter((a) => rootOfAgent(a) === activeRoot);
-  const commands = input.commands.filter((c) => c.rootConvId === activeRoot);
-  const timeline = input.timeline.filter((t) => t.rootConvId === activeRoot);
+  const agents = activeRoot
+    ? input.agents.filter((a) => rootOfAgent(a) === activeRoot)
+    : input.agents;
+  const commands = activeRoot
+    ? input.commands.filter((c) => c.rootConvId === activeRoot)
+    : input.commands;
+  const timeline = activeRoot
+    ? input.timeline.filter((t) => t.rootConvId === activeRoot)
+    : input.timeline;
+  const tokenMetrics = activeRoot ? computeTokenMetrics(agents) : input.tokenMetrics;
 
   let statuses = input.statuses;
   let pinnedFiles = input.pinnedFiles;
-  if (input.fileStatuses) {
-    const visible = input.fileStatuses.filter((e) => !e.rootConvId || e.rootConvId === activeRoot);
+  if (fileFilterRoot && input.fileStatuses) {
+    const visible = input.fileStatuses.filter(
+      (e) => !e.rootConvId || e.rootConvId === fileFilterRoot
+    );
     statuses = {};
     for (const e of visible) {
       const prev = statuses[e.relPath];
@@ -179,7 +178,7 @@ export function filterForConversation(
         const d = PINNED_PRIORITY[b.state] - PINNED_PRIORITY[a.state];
         return d !== 0 ? d : b.updatedAt - a.updatedAt;
       })
-      .slice(0, 8);
+      .slice(0, 30);
   }
 
   return {
@@ -188,6 +187,6 @@ export function filterForConversation(
     timeline,
     statuses,
     pinnedFiles,
-    tokenMetrics: computeTokenMetrics(agents),
+    tokenMetrics,
   };
 }

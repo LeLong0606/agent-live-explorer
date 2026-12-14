@@ -90,12 +90,14 @@ async function main() {
 
   if (binary) {
     const outBinName = targetMeta ? targetMeta.binName : path.basename(binary);
-    const binDestDir = path.join(stageDir, 'bin');
-    await fs.mkdir(binDestDir, { recursive: true });
-    const binDest = path.join(binDestDir, outBinName);
-    await fs.copyFile(path.resolve(rootDir, binary), binDest);
-    if (process.platform !== 'win32' && (!targetMeta || !targetMeta.isWin)) {
-      await fs.chmod(binDest, 0o755);
+    for (const relDir of ['bin', path.join('dist', 'bin')]) {
+      const binDestDir = path.join(stageDir, relDir);
+      await fs.mkdir(binDestDir, { recursive: true });
+      const binDest = path.join(binDestDir, outBinName);
+      await fs.copyFile(path.resolve(rootDir, binary), binDest);
+      if (process.platform !== 'win32' && (!targetMeta || !targetMeta.isWin)) {
+        await fs.chmod(binDest, 0o755);
+      }
     }
   }
 

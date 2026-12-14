@@ -3,10 +3,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
 import type { JsonValue } from 'orca/host';
+import { detectLanguage } from '../shared/languages.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
   type AgentInfo,
   type DeltaPanelEvent,
+  type DiffPayload,
   type GitFileChange,
   type PluginSettings,
   type TokenMetrics,
@@ -78,6 +80,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const syncCoreContext = async () => {
     if (!coreClient.isReady()) return;
+    coreEpoch = 0;
+    coreLastSeq = 0;
     try {
       await coreClient.request('db_init', { dataDir: activeDataDir });
       await coreClient.request('update_settings', { settings });
@@ -155,6 +159,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const buildSnapshot = async (): Promise<WorkspaceSnapshot> => {
     if (!coreClient.isReady()) {
+      const restarted = await coreClient.start();
+      if (restarted) {
+        await syncCoreContext();
+        await resolveWorkspace();
+      }
+    }
+    if (!coreClient.isReady()) {
       return {
         workspaceRoot,
         workspaceName,
@@ -218,16 +229,115 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return { tree, treeMeta };
     }),
     orca.panels.handle('expandDir', async (input) => {
-      if (!workspaceRoot || !coreClient.isReady()) return { relPath: input.relPath, children: [] };
-      const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
-        root: workspaceRoot,
-        rel: input.relPath,
-      });
-      return { relPath: input.relPath, children: res?.nodes ?? [] };
+      const relPath =
+        typeof input === 'string'
+          ? input
+          : input && typeof input === 'object' && 'relPath' in input
+            ? String((input as { relPath?: string }).relPath ?? '')
+            : '';
+      if (!coreClient.isReady()) {
+        await coreClient.start();
+        await syncCoreContext();
+      }
+      if (!workspaceRoot || !coreClient.isReady()) {
+        const msg = !workspaceRoot ? 'No workspaceRoot' : 'ale-core not ready';
+        orca.log(`[agent-live-explorer] expandDir skipped (${relPath}): ${msg}`);
+        return { relPath, children: [], error: msg };
+      }
+      try {
+        const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
+          root: workspaceRoot,
+          rel: relPath,
+        });
+        return { relPath, children: res?.nodes ?? [] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        orca.log(`[agent-live-explorer] expandDir failed (${relPath}): ${msg}`);
+        return { relPath, children: [], error: msg };
+      }
     }),
-    orca.panels.handle('getFileDiff', (input) =>
-      coreClient.request('file_diff', { root: workspaceRoot ?? '', rel: input.relPath })
-    ),
+    orca.panels.handle('expandDirs', async (input) => {
+      const dirs = Array.isArray(input)
+        ? input
+        : input && typeof input === 'object' && 'dirs' in input && Array.isArray(input.dirs)
+          ? input.dirs
+          : [];
+      if (!coreClient.isReady()) {
+        await coreClient.start();
+        await syncCoreContext();
+      }
+      if (!workspaceRoot || !coreClient.isReady()) {
+        const msg = !workspaceRoot ? 'No workspaceRoot' : 'ale-core not ready';
+        orca.log(`[agent-live-explorer] expandDirs skipped (${dirs.length} dirs): ${msg}`);
+        return { dirs: {}, error: msg };
+      }
+      try {
+        const res = await coreClient.request<{ dirs?: Record<string, TreeNode[]> }>('read_dirs', {
+          root: workspaceRoot,
+          dirs,
+        });
+        return { dirs: res?.dirs ?? {} };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        orca.log(`[agent-live-explorer] expandDirs failed: ${msg}`);
+        return { dirs: {}, error: msg };
+      }
+    }),
+    orca.panels.handle('getFileDiff', async (input): Promise<DiffPayload> => {
+      const lang = detectLanguage(input.relPath);
+      if (!workspaceRoot || !coreClient.isReady()) {
+        return {
+          relPath: input.relPath,
+          state: 'idle',
+          added: 0,
+          removed: 0,
+          hunks: [],
+          isBinary: false,
+          isTooLarge: false,
+          isMasked: false,
+          isGuarded: false,
+          language: lang,
+          error: 'Core unavailable',
+        };
+      }
+      try {
+        const res = await coreClient.request<{
+          isTooLarge?: boolean;
+          isBinary?: boolean;
+          added?: number;
+          removed?: number;
+          hunks?: unknown[];
+          fullContent?: string;
+        }>('file_diff', { root: workspaceRoot, rel: input.relPath });
+        return {
+          relPath: input.relPath,
+          state: 'idle',
+          added: res.added ?? 0,
+          removed: res.removed ?? 0,
+          hunks: (res.hunks ?? []) as never[],
+          ...(input.mode === 'full' && res.fullContent !== undefined ? { fullContent: res.fullContent } : {}),
+          isBinary: Boolean(res.isBinary),
+          isTooLarge: Boolean(res.isTooLarge),
+          isMasked: false,
+          isGuarded: false,
+          language: lang,
+        };
+      } catch (err) {
+        return {
+          relPath: input.relPath,
+          state: 'idle',
+          added: 0,
+          removed: 0,
+          hunks: [],
+          isBinary: false,
+          isTooLarge: false,
+          isMasked: false,
+          isGuarded: false,
+          language: lang,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
     orca.panels.handle('revealMaskedFile', () => ({ ok: true })),
     orca.panels.handle('updateSettings', async (partial) => {
       settings = {
@@ -308,22 +418,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if ((event === 'fs' || event === 'rescan') && workspaceRoot) {
       if (gitTimer) clearTimeout(gitTimer);
       gitTimer = setTimeout(() => {
-        void Promise.all([refreshTree(), refreshGit()]).then(() => {
+        void refreshTree().then(() => {
           orca.panels.post('state:delta', {
-            statuses: {},
-            pinnedFiles: [],
-            lastModifiedFile: lastFile,
-            agents: lastAgents,
-            commands: [],
-            tokenMetrics: lastMetrics,
-            timeline: [],
-            gitChanges,
             treeChanged: true,
             tree,
             treeMeta,
-          });
+          } as unknown as DeltaPanelEvent);
         });
-      }, 250);
+        void refreshGit().then(() => {
+          orca.panels.post('state:delta', {
+            gitChanges,
+          } as unknown as DeltaPanelEvent);
+        });
+      }, 120);
     }
   });
 

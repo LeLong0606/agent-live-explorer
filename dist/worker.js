@@ -5,6 +5,104 @@ import os from "node:os";
 import path2 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/shared/languages.ts
+var EXT_TO_LANG = {
+  ".ts": "typescript",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".tsx": "tsx",
+  ".js": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".jsx": "jsx",
+  ".json": "json",
+  ".jsonc": "jsonc",
+  ".json5": "json5",
+  ".css": "css",
+  ".scss": "scss",
+  ".sass": "sass",
+  ".less": "less",
+  ".html": "html",
+  ".htm": "html",
+  ".md": "markdown",
+  ".mdx": "markdown",
+  ".py": "python",
+  ".go": "go",
+  ".rs": "rust",
+  ".yml": "yaml",
+  ".yaml": "yaml",
+  ".sh": "bash",
+  ".bash": "bash",
+  ".zsh": "bash",
+  ".fish": "fish",
+  ".ps1": "powershell",
+  ".bat": "bat",
+  ".cmd": "bat",
+  ".sql": "sql",
+  ".c": "c",
+  ".h": "c",
+  ".cpp": "cpp",
+  ".cc": "cpp",
+  ".hpp": "cpp",
+  ".cs": "csharp",
+  ".java": "java",
+  ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".swift": "swift",
+  ".dart": "dart",
+  ".php": "php",
+  ".rb": "ruby",
+  ".vue": "vue",
+  ".svelte": "svelte",
+  ".astro": "astro",
+  ".xml": "xml",
+  ".svg": "xml",
+  ".toml": "toml",
+  ".ini": "ini",
+  ".cfg": "ini",
+  ".zig": "zig",
+  ".lua": "lua",
+  ".graphql": "graphql",
+  ".gql": "graphql",
+  ".prisma": "prisma",
+  ".proto": "proto",
+  ".tf": "terraform",
+  ".hcl": "hcl",
+  ".r": "r",
+  ".scala": "scala",
+  ".ex": "elixir",
+  ".exs": "elixir",
+  ".erl": "erlang",
+  ".clj": "clojure",
+  ".hs": "haskell",
+  ".ml": "ocaml",
+  ".pl": "perl",
+  ".diff": "diff",
+  ".patch": "diff",
+  ".csv": "csv"
+};
+var NAME_TO_LANG = {
+  dockerfile: "docker",
+  makefile: "make",
+  "cmakelists.txt": "cmake",
+  ".gitignore": "ini",
+  ".dockerignore": "ini",
+  ".env": "dotenv"
+};
+var SUPPORTED_LANGUAGES = Array.from(
+  /* @__PURE__ */ new Set([...Object.values(EXT_TO_LANG), ...Object.values(NAME_TO_LANG)])
+);
+function detectLanguage(relPath) {
+  const normalized = relPath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+  const byName = NAME_TO_LANG[base];
+  if (byName) return byName;
+  if (base.startsWith(".env.")) return "dotenv";
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return "text";
+  return EXT_TO_LANG[base.slice(dot)] ?? "text";
+}
+
 // src/shared/types.ts
 var DEFAULT_PLUGIN_SETTINGS = {
   guardedPaths: [".env*", "migrations/**", "package.json", "*.pem", "*.key"],
@@ -34,6 +132,8 @@ function resolveCoreBinaryPath(pluginRoot) {
   const override = process.env.ALE_CORE_PATH;
   if (override && override.trim().length > 0) return override;
   const binName = process.platform === "win32" ? "ale-core.exe" : "ale-core";
+  const distBin = path.join(pluginRoot, "dist", "bin", binName);
+  if (fs.existsSync(distBin)) return distBin;
   return path.join(pluginRoot, "bin", binName);
 }
 var CoreClient = class {
@@ -591,6 +691,8 @@ async function activate(orca) {
   notifier.updateSettings(settings);
   const syncCoreContext = async () => {
     if (!coreClient.isReady()) return;
+    coreEpoch = 0;
+    coreLastSeq = 0;
     try {
       await coreClient.request("db_init", { dataDir: activeDataDir });
       await coreClient.request("update_settings", { settings });
@@ -657,6 +759,13 @@ async function activate(orca) {
   };
   const buildSnapshot = async () => {
     if (!coreClient.isReady()) {
+      const restarted = await coreClient.start();
+      if (restarted) {
+        await syncCoreContext();
+        await resolveWorkspace();
+      }
+    }
+    if (!coreClient.isReady()) {
       return {
         workspaceRoot,
         workspaceName,
@@ -718,17 +827,99 @@ async function activate(orca) {
       return { tree, treeMeta };
     }),
     orca.panels.handle("expandDir", async (input) => {
-      if (!workspaceRoot || !coreClient.isReady()) return { relPath: input.relPath, children: [] };
-      const res = await coreClient.request("read_dir", {
-        root: workspaceRoot,
-        rel: input.relPath
-      });
-      return { relPath: input.relPath, children: res?.nodes ?? [] };
+      const relPath = typeof input === "string" ? input : input && typeof input === "object" && "relPath" in input ? String(input.relPath ?? "") : "";
+      if (!coreClient.isReady()) {
+        await coreClient.start();
+        await syncCoreContext();
+      }
+      if (!workspaceRoot || !coreClient.isReady()) {
+        const msg = !workspaceRoot ? "No workspaceRoot" : "ale-core not ready";
+        orca.log(`[agent-live-explorer] expandDir skipped (${relPath}): ${msg}`);
+        return { relPath, children: [], error: msg };
+      }
+      try {
+        const res = await coreClient.request("read_dir", {
+          root: workspaceRoot,
+          rel: relPath
+        });
+        return { relPath, children: res?.nodes ?? [] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        orca.log(`[agent-live-explorer] expandDir failed (${relPath}): ${msg}`);
+        return { relPath, children: [], error: msg };
+      }
     }),
-    orca.panels.handle(
-      "getFileDiff",
-      (input) => coreClient.request("file_diff", { root: workspaceRoot ?? "", rel: input.relPath })
-    ),
+    orca.panels.handle("expandDirs", async (input) => {
+      const dirs = Array.isArray(input) ? input : input && typeof input === "object" && "dirs" in input && Array.isArray(input.dirs) ? input.dirs : [];
+      if (!coreClient.isReady()) {
+        await coreClient.start();
+        await syncCoreContext();
+      }
+      if (!workspaceRoot || !coreClient.isReady()) {
+        const msg = !workspaceRoot ? "No workspaceRoot" : "ale-core not ready";
+        orca.log(`[agent-live-explorer] expandDirs skipped (${dirs.length} dirs): ${msg}`);
+        return { dirs: {}, error: msg };
+      }
+      try {
+        const res = await coreClient.request("read_dirs", {
+          root: workspaceRoot,
+          dirs
+        });
+        return { dirs: res?.dirs ?? {} };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        orca.log(`[agent-live-explorer] expandDirs failed: ${msg}`);
+        return { dirs: {}, error: msg };
+      }
+    }),
+    orca.panels.handle("getFileDiff", async (input) => {
+      const lang = detectLanguage(input.relPath);
+      if (!workspaceRoot || !coreClient.isReady()) {
+        return {
+          relPath: input.relPath,
+          state: "idle",
+          added: 0,
+          removed: 0,
+          hunks: [],
+          isBinary: false,
+          isTooLarge: false,
+          isMasked: false,
+          isGuarded: false,
+          language: lang,
+          error: "Core unavailable"
+        };
+      }
+      try {
+        const res = await coreClient.request("file_diff", { root: workspaceRoot, rel: input.relPath });
+        return {
+          relPath: input.relPath,
+          state: "idle",
+          added: res.added ?? 0,
+          removed: res.removed ?? 0,
+          hunks: res.hunks ?? [],
+          ...input.mode === "full" && res.fullContent !== void 0 ? { fullContent: res.fullContent } : {},
+          isBinary: Boolean(res.isBinary),
+          isTooLarge: Boolean(res.isTooLarge),
+          isMasked: false,
+          isGuarded: false,
+          language: lang
+        };
+      } catch (err) {
+        return {
+          relPath: input.relPath,
+          state: "idle",
+          added: 0,
+          removed: 0,
+          hunks: [],
+          isBinary: false,
+          isTooLarge: false,
+          isMasked: false,
+          isGuarded: false,
+          language: lang,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    }),
     orca.panels.handle("revealMaskedFile", () => ({ ok: true })),
     orca.panels.handle("updateSettings", async (partial) => {
       settings = {
@@ -808,22 +999,19 @@ async function activate(orca) {
     if ((event === "fs" || event === "rescan") && workspaceRoot) {
       if (gitTimer) clearTimeout(gitTimer);
       gitTimer = setTimeout(() => {
-        void Promise.all([refreshTree(), refreshGit()]).then(() => {
+        void refreshTree().then(() => {
           orca.panels.post("state:delta", {
-            statuses: {},
-            pinnedFiles: [],
-            lastModifiedFile: lastFile,
-            agents: lastAgents,
-            commands: [],
-            tokenMetrics: lastMetrics,
-            timeline: [],
-            gitChanges,
             treeChanged: true,
             tree,
             treeMeta
           });
         });
-      }, 250);
+        void refreshGit().then(() => {
+          orca.panels.post("state:delta", {
+            gitChanges
+          });
+        });
+      }, 120);
     }
   });
   cleanupFn = () => {

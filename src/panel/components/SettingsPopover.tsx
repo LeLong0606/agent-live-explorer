@@ -49,6 +49,22 @@ export function SettingsPopover({
     setCodexPathInput(settings.customCodexPath ?? '');
   }, [settings.customCodexPath]);
 
+  useEffect(() => {
+    setDailyBudget(settings.dailyBudgetUsd != null ? String(settings.dailyBudgetUsd) : '');
+  }, [settings.dailyBudgetUsd]);
+
+  useEffect(() => {
+    setMonthlyBudget(settings.monthlyBudgetUsd != null ? String(settings.monthlyBudgetUsd) : '');
+  }, [settings.monthlyBudgetUsd]);
+
+  useEffect(() => {
+    setRatesJson(
+      settings.customModelRates && Object.keys(settings.customModelRates).length > 0
+        ? JSON.stringify(settings.customModelRates)
+        : ''
+    );
+  }, [settings.customModelRates]);
+
   const syncWarning = SYNC_HINTS.some((s) => dataDirInput.toLowerCase().includes(s))
     ? 'Cloud-synced folder detected (OneDrive/Dropbox/iCloud). Syncing SQLite WAL files may cause DB corruption.'
     : null;
@@ -190,44 +206,6 @@ export function SettingsPopover({
                 Test
               </button>
             </div>
-            {settings.enabledProviders.codex && (
-              <>
-                <div className="ag-guarded-add" style={{ marginTop: 6 }}>
-                  <input
-                    type="text"
-                    className="ag-tree-filter"
-                    placeholder="Custom Codex home / sessions path"
-                    aria-label="Custom Codex home or sessions path"
-                    value={codexPathInput}
-                    onChange={(e) => setCodexPathInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="ag-btn"
-                    onClick={() => void onUpdateSettings({ customCodexPath: codexPathInput.trim() })}
-                  >
-                    Apply
-                  </button>
-                  {settings.customCodexPath && (
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        setCodexPathInput('');
-                        void onUpdateSettings({ customCodexPath: '' });
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {codexDiagnostics && (
-                  <div className="ag-settings-hint">
-                    Codex: {codexDiagnostics.dirsScanned} dirs • {codexDiagnostics.activeFiles} active • {codexDiagnostics.matchedFiles} matched
-                  </div>
-                )}
-              </>
-            )}
           </div>
 
           <div className="ag-settings-section">
@@ -315,44 +293,6 @@ export function SettingsPopover({
                 </button>
               ))}
             </div>
-            {settings.enabledProviders.codex && (
-              <>
-                <div className="ag-guarded-add" style={{ marginTop: 6 }}>
-                  <input
-                    type="text"
-                    className="ag-tree-filter"
-                    placeholder="Custom Codex home / sessions path"
-                    aria-label="Custom Codex home or sessions path"
-                    value={codexPathInput}
-                    onChange={(e) => setCodexPathInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="ag-btn"
-                    onClick={() => void onUpdateSettings({ customCodexPath: codexPathInput.trim() })}
-                  >
-                    Apply
-                  </button>
-                  {settings.customCodexPath && (
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        setCodexPathInput('');
-                        void onUpdateSettings({ customCodexPath: '' });
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {codexDiagnostics && (
-                  <div className="ag-settings-hint">
-                    Codex: {codexDiagnostics.dirsScanned} dirs • {codexDiagnostics.activeFiles} active • {codexDiagnostics.matchedFiles} matched
-                  </div>
-                )}
-              </>
-            )}
           </div>
 
           <div className="ag-settings-section">
@@ -389,44 +329,6 @@ export function SettingsPopover({
             <div className="ag-settings-hint">
               Auto: Gemini 250k/450k (before ~500k auto-compact) · Claude 120k/160k
             </div>
-            {settings.enabledProviders.codex && (
-              <>
-                <div className="ag-guarded-add" style={{ marginTop: 6 }}>
-                  <input
-                    type="text"
-                    className="ag-tree-filter"
-                    placeholder="Custom Codex home / sessions path"
-                    aria-label="Custom Codex home or sessions path"
-                    value={codexPathInput}
-                    onChange={(e) => setCodexPathInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="ag-btn"
-                    onClick={() => void onUpdateSettings({ customCodexPath: codexPathInput.trim() })}
-                  >
-                    Apply
-                  </button>
-                  {settings.customCodexPath && (
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        setCodexPathInput('');
-                        void onUpdateSettings({ customCodexPath: '' });
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {codexDiagnostics && (
-                  <div className="ag-settings-hint">
-                    Codex: {codexDiagnostics.dirsScanned} dirs • {codexDiagnostics.activeFiles} active • {codexDiagnostics.matchedFiles} matched
-                  </div>
-                )}
-              </>
-            )}
           </div>
 
           <div className="ag-settings-section">
@@ -454,44 +356,6 @@ export function SettingsPopover({
                 </button>
               ))}
             </div>
-            {settings.enabledProviders.codex && (
-              <>
-                <div className="ag-guarded-add" style={{ marginTop: 6 }}>
-                  <input
-                    type="text"
-                    className="ag-tree-filter"
-                    placeholder="Custom Codex home / sessions path"
-                    aria-label="Custom Codex home or sessions path"
-                    value={codexPathInput}
-                    onChange={(e) => setCodexPathInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="ag-btn"
-                    onClick={() => void onUpdateSettings({ customCodexPath: codexPathInput.trim() })}
-                  >
-                    Apply
-                  </button>
-                  {settings.customCodexPath && (
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        setCodexPathInput('');
-                        void onUpdateSettings({ customCodexPath: '' });
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {codexDiagnostics && (
-                  <div className="ag-settings-hint">
-                    Codex: {codexDiagnostics.dirsScanned} dirs • {codexDiagnostics.activeFiles} active • {codexDiagnostics.matchedFiles} matched
-                  </div>
-                )}
-              </>
-            )}
           </div>
 
           <div className="ag-settings-section">
@@ -528,44 +392,6 @@ export function SettingsPopover({
                 Add
               </button>
             </div>
-            {settings.enabledProviders.codex && (
-              <>
-                <div className="ag-guarded-add" style={{ marginTop: 6 }}>
-                  <input
-                    type="text"
-                    className="ag-tree-filter"
-                    placeholder="Custom Codex home / sessions path"
-                    aria-label="Custom Codex home or sessions path"
-                    value={codexPathInput}
-                    onChange={(e) => setCodexPathInput(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="ag-btn"
-                    onClick={() => void onUpdateSettings({ customCodexPath: codexPathInput.trim() })}
-                  >
-                    Apply
-                  </button>
-                  {settings.customCodexPath && (
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        setCodexPathInput('');
-                        void onUpdateSettings({ customCodexPath: '' });
-                      }}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                {codexDiagnostics && (
-                  <div className="ag-settings-hint">
-                    Codex: {codexDiagnostics.dirsScanned} dirs • {codexDiagnostics.activeFiles} active • {codexDiagnostics.matchedFiles} matched
-                  </div>
-                )}
-              </>
-            )}
           </div>
 
           <div className="ag-settings-section">

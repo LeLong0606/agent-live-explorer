@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{bounded, Sender, TrySendError};
 use notify::RecursiveMode;
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
@@ -7,13 +8,19 @@ use notify::RecommendedWatcher;
 use serde_json::json;
 
 use crate::protocol::{Event, Outgoing};
+use crate::state::file_state::NormalizedToolEvent;
+use crate::state::StateEngine;
 use crate::tree::is_ignored_rel_path;
 
 pub struct WatchHandle {
     _debouncer: Debouncer<RecommendedWatcher>,
 }
 
-pub fn start_watch(root: &Path, out_tx: Sender<Outgoing>) -> Result<WatchHandle, String> {
+pub fn start_watch(
+    root: &Path,
+    out_tx: Sender<Outgoing>,
+    state: Arc<Mutex<StateEngine>>,
+) -> Result<WatchHandle, String> {
     let root_buf: PathBuf = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let (ev_tx, ev_rx) = bounded::<Event>(1024);
 
@@ -36,6 +43,9 @@ pub fn start_watch(root: &Path, out_tx: Sender<Outgoing>) -> Result<WatchHandle,
                 Err(_) => return,
             };
             for ev in events {
+                if ev.path.is_dir() {
+                    continue;
+                }
                 let Ok(rel) = ev.path.strip_prefix(&root_for_cb) else {
                     continue;
                 };
@@ -44,6 +54,28 @@ pub fn start_watch(root: &Path, out_tx: Sender<Outgoing>) -> Result<WatchHandle,
                     continue;
                 }
                 let kind = if ev.path.exists() { "change" } else { "unlink" };
+                let action = if kind == "unlink" { "deleting" } else { "writing" };
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if let Ok(mut st) = state.lock() {
+                    st.ingest_event(&NormalizedToolEvent {
+                        kind: "fs_change".to_string(),
+                        tool_name: "ale_core_watch".to_string(),
+                        file_path: ev.path.to_string_lossy().into_owned(),
+                        rel_path: rel_str.clone(),
+                        action: action.to_string(),
+                        timestamp: ts,
+                        source: "fs-watch".to_string(),
+                        agent_id: None,
+                        agent_role: None,
+                        agent_model: None,
+                        agent_color: None,
+                        provider: None,
+                        root_conv_id: None,
+                    });
+                }
                 let msg = Event {
                     event: "fs".to_string(),
                     data: json!({ "kind": kind, "relPath": rel_str }),
@@ -80,7 +112,8 @@ mod tests {
         fs::create_dir_all(dir.join("src")).unwrap();
 
         let (tx, rx) = bounded(64);
-        let _handle = start_watch(&dir, tx).unwrap();
+        let state = Arc::new(Mutex::new(StateEngine::default()));
+        let _handle = start_watch(&dir, tx, Arc::clone(&state)).unwrap();
         std::thread::sleep(Duration::from_millis(150));
         fs::write(dir.join("src/hello.ts"), "export const a = 1;").unwrap();
 

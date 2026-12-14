@@ -24,6 +24,7 @@ type Props = {
   onInspectInAgents?: (relPath: string) => void;
   onRefreshTree?: () => void;
   onExpandDir?: (relPath: string) => void | Promise<void>;
+  onExpandDirs?: (relPaths: string[]) => void | Promise<void>;
 };
 
 type FlatRow = {
@@ -76,6 +77,7 @@ export function LiveFileTree({
   onInspectInAgents,
   onRefreshTree,
   onExpandDir,
+  onExpandDirs,
 }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledRef = useRef<string | null>(null);
@@ -262,25 +264,43 @@ export function LiveFileTree({
   const pendingExpandRef = useRef<Set<string>>(new Set());
 
   // Lazy-load children for expanded directories the worker has not read yet.
+  // When onExpandDirs is provided, batch all missing ancestors of deep active files in 1 IPC call.
   useEffect(() => {
-    if (!onExpandDir) return;
+    if (!onExpandDir && !onExpandDirs) return;
+    const loadedSet = new Set<string>();
     const wanted: string[] = [];
     const walk = (nodes: TreeNode[]) => {
       for (const node of nodes) {
-        if (node.kind !== 'dir' || !expandedDirs.has(node.relPath)) continue;
-        if (node.loaded === false) wanted.push(node.relPath);
+        if (node.kind !== 'dir') continue;
+        if (node.loaded !== false) loadedSet.add(node.relPath);
+        if (expandedDirs.has(node.relPath) && node.loaded === false) {
+          wanted.push(node.relPath);
+        }
         if (node.children?.length) walk(node.children);
       }
     };
     walk(tree);
-    for (const relPath of wanted) {
-      if (pendingExpandRef.current.has(relPath)) continue;
+    for (const dirRel of expandedDirs) {
+      if (!loadedSet.has(dirRel)) wanted.push(dirRel);
+    }
+    const unique = [...new Set(wanted)].filter((d) => !pendingExpandRef.current.has(d));
+    if (unique.length === 0) return;
+
+    if (onExpandDirs) {
+      for (const d of unique) pendingExpandRef.current.add(d);
+      void Promise.resolve(onExpandDirs(unique)).finally(() => {
+        for (const d of unique) pendingExpandRef.current.delete(d);
+      });
+      return;
+    }
+
+    for (const relPath of unique) {
       pendingExpandRef.current.add(relPath);
-      void Promise.resolve(onExpandDir(relPath)).finally(() => {
+      void Promise.resolve(onExpandDir?.(relPath)).finally(() => {
         pendingExpandRef.current.delete(relPath);
       });
     }
-  }, [tree, expandedDirs, onExpandDir]);
+  }, [tree, expandedDirs, onExpandDir, onExpandDirs]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -332,12 +352,32 @@ export function LiveFileTree({
   }, [statuses, rows]);
 
   const toggleDir = (relPath: string) => {
+    const expanding = !expandedDirs.has(relPath);
     setExpandedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(relPath)) next.delete(relPath);
       else next.add(relPath);
       return next;
     });
+    if (expanding && onExpandDir && !pendingExpandRef.current.has(relPath)) {
+      const findNode = (nodes: TreeNode[]): TreeNode | undefined => {
+        for (const n of nodes) {
+          if (n.relPath === relPath) return n;
+          if (n.children?.length && relPath.startsWith(`${n.relPath}/`)) {
+            const hit = findNode(n.children);
+            if (hit) return hit;
+          }
+        }
+        return undefined;
+      };
+      const target = findNode(tree);
+      if (target && target.kind === 'dir' && target.loaded === false) {
+        pendingExpandRef.current.add(relPath);
+        void Promise.resolve(onExpandDir(relPath)).finally(() => {
+          pendingExpandRef.current.delete(relPath);
+        });
+      }
+    }
   };
 
   const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -497,6 +537,12 @@ export function LiveFileTree({
           </svg>
         </button>
       </div>
+
+      {treeError && (
+        <div className="ag-tree-notice" role="alert">
+          <span>{treeError}</span>
+        </div>
+      )}
 
       {treeMeta?.truncated && (
         <div className="ag-tree-notice" role="status">

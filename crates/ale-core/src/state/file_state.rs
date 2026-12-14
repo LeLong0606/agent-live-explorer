@@ -3,10 +3,21 @@ use serde::{Deserialize, Serialize};
 
 use super::path_utils::{is_guarded_path, is_secret_file};
 
-pub const READING_TTL_MS: i64 = 12_000;
-pub const WRITING_TTL_MS: i64 = 18_000;
-pub const RECENTLY_MODIFIED_TTL_MS: i64 = 60_000;
+pub const READING_TTL_MS: i64 = 20_000;
+pub const WRITING_TTL_MS: i64 = 25_000;
+pub const RECENTLY_MODIFIED_TTL_MS: i64 = 90_000;
 pub const PINNED_MAX: usize = 30;
+
+fn state_priority(state: &str) -> u8 {
+    match state {
+        "deleting" => 5,
+        "creating" => 4,
+        "writing" => 3,
+        "reading" => 2,
+        "recently_modified" => 1,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,29 +110,83 @@ impl FileStateMachine {
             self.last_modified_file = Some(ev.rel_path.clone());
         }
 
+        let existing = self.entries.get(&ev.rel_path);
+        let from_watch = ev.source == "fs-watch";
+        let preserve_transcript_owner = from_watch
+            && existing.is_some_and(|e| {
+                e.last_source != "fs-watch"
+                    && ev.timestamp.saturating_sub(e.updated_at) <= WRITING_TTL_MS
+                    && matches!(
+                        e.state.as_str(),
+                        "reading" | "writing" | "creating" | "deleting"
+                    )
+            });
+
+        let final_state = if let Some(prev) = existing {
+            if from_watch && prev.state == "creating" && next_state == "writing" {
+                "creating".to_string()
+            } else if next_state == "reading"
+                && matches!(prev.state.as_str(), "writing" | "creating" | "deleting")
+            {
+                prev.state.clone()
+            } else {
+                next_state
+            }
+        } else {
+            next_state
+        };
+
         let is_guarded = is_guarded_path(&ev.rel_path, &self.guarded_patterns);
         let is_secret = is_secret_file(&ev.rel_path);
-        let started_at = self
-            .entries
-            .get(&ev.rel_path)
-            .map(|e| e.started_at)
-            .unwrap_or(ev.timestamp);
+        let started_at = existing.map(|e| e.started_at).unwrap_or(ev.timestamp);
 
         let entry = FileStatusEntry {
             rel_path: ev.rel_path.clone(),
-            state: next_state,
+            state: final_state,
             is_guarded,
             is_secret,
-            last_tool_name: ev.tool_name.clone(),
-            last_source: ev.source.clone(),
+            last_tool_name: if preserve_transcript_owner {
+                existing.unwrap().last_tool_name.clone()
+            } else {
+                ev.tool_name.clone()
+            },
+            last_source: if preserve_transcript_owner {
+                existing.unwrap().last_source.clone()
+            } else {
+                ev.source.clone()
+            },
             updated_at: ev.timestamp,
             started_at,
-            agent_id: ev.agent_id.clone(),
-            agent_role: ev.agent_role.clone(),
-            agent_model: ev.agent_model.clone(),
-            agent_color: ev.agent_color.clone(),
-            provider: ev.provider.clone(),
-            root_conv_id: ev.root_conv_id.clone(),
+            agent_id: if preserve_transcript_owner {
+                existing.unwrap().agent_id.clone()
+            } else {
+                ev.agent_id.clone()
+            },
+            agent_role: if preserve_transcript_owner {
+                existing.unwrap().agent_role.clone()
+            } else {
+                ev.agent_role.clone()
+            },
+            agent_model: if preserve_transcript_owner {
+                existing.unwrap().agent_model.clone()
+            } else {
+                ev.agent_model.clone()
+            },
+            agent_color: if preserve_transcript_owner {
+                existing.unwrap().agent_color.clone()
+            } else {
+                ev.agent_color.clone()
+            },
+            provider: if preserve_transcript_owner {
+                existing.unwrap().provider.clone()
+            } else {
+                ev.provider.clone()
+            },
+            root_conv_id: if preserve_transcript_owner {
+                existing.unwrap().root_conv_id.clone()
+            } else {
+                ev.root_conv_id.clone()
+            },
             added: None,
             removed: None,
         };
@@ -139,7 +204,11 @@ impl FileStateMachine {
                     to_remove.push(k.clone());
                     changed = true;
                 }
-                "writing" | "creating" | "deleting" if age > WRITING_TTL_MS => {
+                "deleting" if age > WRITING_TTL_MS => {
+                    to_remove.push(k.clone());
+                    changed = true;
+                }
+                "writing" | "creating" if age > WRITING_TTL_MS => {
                     entry.state = "recently_modified".to_string();
                     entry.updated_at = now_ms;
                     changed = true;
@@ -168,7 +237,12 @@ impl FileStateMachine {
     }
 
     pub fn pinned_files(&self) -> Vec<FileStatusEntry> {
-        let mut list = self.status_entries();
+        let mut list: Vec<FileStatusEntry> = self.entries.values().cloned().collect();
+        list.sort_by(|a, b| {
+            state_priority(&b.state)
+                .cmp(&state_priority(&a.state))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
         list.truncate(PINNED_MAX);
         list
     }
@@ -216,9 +290,85 @@ mod tests {
             root_conv_id: None,
         });
 
-        assert!(fsm.tick_expire(25_000));
+        assert!(fsm.tick_expire(27_000));
         let map = fsm.statuses_map();
         assert!(!map.contains_key("a.ts"));
         assert_eq!(map.get("b.ts").map(|e| e.state.as_str()), Some("recently_modified"));
+    }
+
+    #[test]
+    fn preserves_creating_owner_across_watch_and_expires_deleting_directly() {
+        let mut fsm = FileStateMachine::default();
+        fsm.ingest(&NormalizedToolEvent {
+            kind: "tool_start".into(),
+            tool_name: "write_file".into(),
+            file_path: "C:/ws/new.ts".into(),
+            rel_path: "new.ts".into(),
+            action: "creating".into(),
+            timestamp: 1_000,
+            source: "transcript".into(),
+            agent_id: Some("conv-1".into()),
+            agent_role: Some("Antigravity".into()),
+            agent_model: None,
+            agent_color: None,
+            provider: Some("antigravity".into()),
+            root_conv_id: Some("root-1".into()),
+        });
+        // Subsequent fs-watch event must keep creating state and transcript owner
+        fsm.ingest(&NormalizedToolEvent {
+            kind: "fs_change".into(),
+            tool_name: "ale_core_watch".into(),
+            file_path: "C:/ws/new.ts".into(),
+            rel_path: "new.ts".into(),
+            action: "writing".into(),
+            timestamp: 1_200,
+            source: "fs-watch".into(),
+            agent_id: None,
+            agent_role: None,
+            agent_model: None,
+            agent_color: None,
+            provider: None,
+            root_conv_id: None,
+        });
+        let entry = fsm.statuses_map().get("new.ts").cloned().unwrap();
+        assert_eq!(entry.state, "creating");
+        assert_eq!(entry.root_conv_id.as_deref(), Some("root-1"));
+
+        // Follow-up read must not downgrade creating -> reading
+        fsm.ingest(&NormalizedToolEvent {
+            kind: "tool_start".into(),
+            tool_name: "read_file".into(),
+            file_path: "C:/ws/new.ts".into(),
+            rel_path: "new.ts".into(),
+            action: "reading".into(),
+            timestamp: 2_000,
+            source: "transcript".into(),
+            agent_id: Some("conv-1".into()),
+            agent_role: None,
+            agent_model: None,
+            agent_color: None,
+            provider: None,
+            root_conv_id: Some("root-1".into()),
+        });
+        assert_eq!(fsm.statuses_map()["new.ts"].state, "creating");
+
+        // Deleting expires directly after WRITING_TTL_MS instead of becoming recently_modified
+        fsm.ingest(&NormalizedToolEvent {
+            kind: "fs_change".into(),
+            tool_name: "ale_core_watch".into(),
+            file_path: "C:/ws/gone.ts".into(),
+            rel_path: "gone.ts".into(),
+            action: "deleting".into(),
+            timestamp: 1_000,
+            source: "fs-watch".into(),
+            agent_id: None,
+            agent_role: None,
+            agent_model: None,
+            agent_color: None,
+            provider: None,
+            root_conv_id: None,
+        });
+        assert!(fsm.tick_expire(30_000));
+        assert!(!fsm.statuses_map().contains_key("gone.ts"));
     }
 }

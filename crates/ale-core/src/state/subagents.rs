@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::db::{ActivityLogRow, AgentRow};
 
-const AGENT_IDLE_TTL_MS: i64 = 15_000;
+const AGENT_IDLE_TTL_MS: i64 = 25_000;
 const TIMELINE_MAX: usize = 200;
 
 const PALETTE: &[&str] = &[
@@ -87,6 +87,7 @@ pub struct SubagentRegistry {
     touched_files: HashMap<String, HashSet<String>>,
     timeline: Vec<TimelineEvent>,
     timeline_seq: u64,
+    persisted_seq: u64,
     color_idx: usize,
 }
 
@@ -101,6 +102,10 @@ impl SubagentRegistry {
 
     pub fn has_agent(&self, id: &str) -> bool {
         self.agents.contains_key(id)
+    }
+
+    pub fn has_parent(&self, id: &str) -> bool {
+        self.parents.contains_key(id)
     }
 
     pub fn register_parent(&mut self, child_id: &str, parent_id: &str) {
@@ -207,11 +212,35 @@ impl SubagentRegistry {
         output_tokens: Option<u64>,
         now_ms: i64,
     ) -> bool {
-        if let Some(sk) = step_key {
+        let is_new_step = if let Some(sk) = step_key {
             let full = format!("{conv_id}:{sk}");
-            if !self.seen_step_keys.insert(full) {
-                return false;
+            self.seen_step_keys.insert(full)
+        } else {
+            true
+        };
+        if !is_new_step {
+            let mut changed = false;
+            if let Some(a) = self.agents.get_mut(conv_id) {
+                if context_tokens > a.context_tokens {
+                    a.context_tokens = context_tokens;
+                    changed = true;
+                }
+                if cache_read_tokens > a.latest_cache_read_tokens {
+                    a.cache_read_tokens += cache_read_tokens - a.latest_cache_read_tokens;
+                    a.latest_cache_read_tokens = cache_read_tokens;
+                    changed = true;
+                }
+                if let Some(out) = output_tokens {
+                    if out > 0 && out > a.output_tokens {
+                        a.output_tokens = out;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    a.last_activity_at = now_ms;
+                }
             }
+            return changed;
         }
         self.ensure_agent(conv_id, Some(provider), None, model, now_ms);
         if let Some(a) = self.agents.get_mut(conv_id) {
@@ -417,6 +446,21 @@ impl SubagentRegistry {
         changed
     }
 
+    pub fn drain_unpersisted_timeline(&mut self) -> Vec<TimelineEvent> {
+        let mut out = Vec::new();
+        for ev in &self.timeline {
+            if let Some(seq_str) = ev.id.rsplit('-').next() {
+                if let Ok(seq) = seq_str.parse::<u64>() {
+                    if ev.id.starts_with("tl-") && seq > self.persisted_seq {
+                        self.persisted_seq = seq;
+                        out.push(ev.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn get_agents(&self) -> Vec<AgentInfo> {
         let mut list: Vec<AgentInfo> = self.agents.values().cloned().collect();
         list.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at));
@@ -435,6 +479,9 @@ impl SubagentRegistry {
         let mut latest_ctx = 0u64;
         let mut latest_cache = 0u64;
         for a in self.agents.values() {
+            if a.restored == Some(true) {
+                continue;
+            }
             out.cache_read_tokens += a.cache_read_tokens;
             out.output_tokens += a.output_tokens;
             out.total_turns += a.turns;

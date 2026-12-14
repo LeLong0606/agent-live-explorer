@@ -33,6 +33,19 @@ async function main() {
     minify: false,
   });
 
+  // 3. Mirror compiled ale-core binary (when present) into dist/bin/ so `orca plugin install` bundles it
+  for (const binName of ['ale-core.exe', 'ale-core']) {
+    const srcBin = path.join(rootDir, 'bin', binName);
+    try {
+      await fs.access(srcBin);
+      const destDir = path.join(distDir, 'bin');
+      await fs.mkdir(destDir, { recursive: true });
+      await fs.copyFile(srcBin, path.join(destDir, binName));
+    } catch {
+      // Binary may not be built yet (e.g. JS-only CI job)
+    }
+  }
+
   console.log('[build] Built dist/panel.html and dist/worker.js successfully.');
 }
 

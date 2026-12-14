@@ -32,11 +32,14 @@ pub struct DiffHunk {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiffResult {
+    #[serde(rename = "isTooLarge")]
     pub too_large: bool,
     pub is_binary: bool,
     pub added: usize,
     pub removed: usize,
     pub hunks: Vec<DiffHunk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_content: Option<String>,
 }
 
 fn has_long_line(text: &str) -> bool {
@@ -54,30 +57,30 @@ pub fn compute_file_diff(
             let (abs, _) = resolve_inside_root(root, rel)?;
             let meta = fs::metadata(&abs).map_err(|e| e.to_string())?;
             if meta.len() as usize > MAX_DIFF_BYTES {
-                return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![] });
+                return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![], full_content: None });
             }
             let bytes = fs::read(&abs).map_err(|e| e.to_string())?;
             if bytes.iter().take(8192).any(|&b| b == 0) {
-                return Ok(FileDiffResult { too_large: false, is_binary: true, added: 0, removed: 0, hunks: vec![] });
+                return Ok(FileDiffResult { too_large: false, is_binary: true, added: 0, removed: 0, hunks: vec![], full_content: None });
             }
             String::from_utf8_lossy(&bytes).into_owned()
         }
     };
 
     if new_text.len() > MAX_DIFF_BYTES || has_long_line(&new_text) {
-        return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![] });
+        return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![], full_content: None });
     }
 
     let old_text = match read_head_blob(root, rel) {
         Ok(Some(s)) => s,
         Ok(None) => String::new(),
         Err(_) => {
-            return Ok(FileDiffResult { too_large: false, is_binary: true, added: 0, removed: 0, hunks: vec![] });
+            return Ok(FileDiffResult { too_large: false, is_binary: true, added: 0, removed: 0, hunks: vec![], full_content: None });
         }
     };
 
     if old_text.len() > MAX_DIFF_BYTES || has_long_line(&old_text) {
-        return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![] });
+        return Ok(FileDiffResult { too_large: true, is_binary: false, added: 0, removed: 0, hunks: vec![], full_content: None });
     }
 
     let diff = TextDiff::from_lines(&old_text, &new_text);
@@ -120,7 +123,14 @@ pub fn compute_file_diff(
         hunks.push(DiffHunk { old_start, old_lines, new_start, new_lines, lines });
     }
 
-    Ok(FileDiffResult { too_large: false, is_binary: false, added, removed, hunks })
+    Ok(FileDiffResult {
+        too_large: false,
+        is_binary: false,
+        added,
+        removed,
+        hunks,
+        full_content: Some(new_text),
+    })
 }
 
 #[cfg(test)]

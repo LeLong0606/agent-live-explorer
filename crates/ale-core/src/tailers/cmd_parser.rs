@@ -388,6 +388,184 @@ fn resolve_candidate(raw: &str, base_dir: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsExecCall {
+    pub cmd: String,
+    pub workdir: Option<String>,
+}
+
+fn unescape_js_string(raw: &str, quote: u8) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                }
+                b'`' => {
+                    out.push('`');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                other if other == quote => {
+                    out.push(other as char);
+                    i += 2;
+                }
+                other => {
+                    out.push('\\');
+                    let step = raw[i + 1..].chars().next().map(|c| {
+                        out.push(c);
+                        c.len_utf8()
+                    }).unwrap_or(1);
+                    i += 1 + step;
+                }
+            }
+        } else {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(&raw[start..i]);
+        }
+    }
+    out
+}
+
+fn parse_js_quoted_at(s: &str, mut pos: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    while pos < b.len() && b[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= b.len() || !matches!(b[pos], b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let quote = b[pos];
+    pos += 1;
+    let start = pos;
+    while pos < b.len() {
+        if b[pos] == b'\\' && pos + 1 < b.len() {
+            pos += 2;
+            continue;
+        }
+        if b[pos] == quote {
+            let decoded = unescape_js_string(&s[start..pos], quote);
+            return Some((decoded, pos + 1));
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn read_js_prop_string(obj_slice: &str, keys: &[&str]) -> Option<String> {
+    let bytes = obj_slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            if let Some((_, next)) = parse_js_quoted_at(obj_slice, i) {
+                i = next;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &obj_slice[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' && keys.iter().any(|k| k.eq_ignore_ascii_case(ident)) {
+                if let Some((val, _)) = parse_js_quoted_at(obj_slice, j + 1) {
+                    return Some(val);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts `tools.exec_command({cmd:"...", workdir:"..."})` / `shell_command` calls from Codex JS `exec` payloads in O(n).
+pub fn extract_js_exec_calls(js_source: &str) -> Vec<JsExecCall> {
+    let mut out = Vec::new();
+    let bytes = js_source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            if let Some((_, next)) = parse_js_quoted_at(js_source, i) {
+                i = next;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' {
+            let prev = js_source[..i].trim_end().as_bytes().last().copied();
+            if !matches!(prev, None | Some(b'(' | b',' | b'=' | b':' | b'[')) {
+                i += 1;
+                continue;
+            }
+            let start = i + 1;
+            let mut depth = 1usize;
+            let mut pos = start;
+            while pos < bytes.len() && depth > 0 {
+                if matches!(bytes[pos], b'"' | b'\'' | b'`') {
+                    if let Some((_, next)) = parse_js_quoted_at(js_source, pos) {
+                        pos = next;
+                        continue;
+                    }
+                }
+                if bytes[pos] == b'{' {
+                    depth += 1;
+                } else if bytes[pos] == b'}' {
+                    depth -= 1;
+                }
+                pos += 1;
+            }
+            let mut end = pos;
+            if depth == 0 && pos > start && bytes[pos - 1] == b'}' {
+                end = pos - 1;
+            }
+            while end > start && !js_source.is_char_boundary(end) {
+                end -= 1;
+            }
+            let inner = &js_source[start..end];
+            if let Some(cmd) = read_js_prop_string(inner, &["cmd", "command", "script"]) {
+                let workdir = read_js_prop_string(inner, &["workdir", "cwd"]);
+                out.push(JsExecCall { cmd, workdir });
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +603,17 @@ mod tests {
         assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/log.txt".into(), action: "writing" }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_js_exec_command_with_escaped_windows_paths() {
+        let js = r#"const r = await tools.exec_command({cmd:"Get-Content -Encoding utf8 README.md; Get-Content -Encoding utf8 web\\src\\hooks\\useProgress.ts", workdir:"D:\\Miniapp"});"#;
+        let calls = extract_js_exec_calls(js);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].cmd,
+            "Get-Content -Encoding utf8 README.md; Get-Content -Encoding utf8 web\\src\\hooks\\useProgress.ts"
+        );
+        assert_eq!(calls[0].workdir.as_deref(), Some("D:\\Miniapp"));
     }
 }

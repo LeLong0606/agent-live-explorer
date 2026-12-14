@@ -320,6 +320,10 @@ declare module 'orca' {
       input: { relPath: string };
       output: { relPath: string; children: TreeNode[]; error?: string };
     };
+    expandDirs: {
+      input: { dirs: string[] };
+      output: { dirs: Record<string, TreeNode[]>; error?: string };
+    };
     getFileDiff: {
       input: { relPath: string; mode: 'focused' | 'full' };
       output: DiffPayload;

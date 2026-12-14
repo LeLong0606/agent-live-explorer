@@ -71,6 +71,7 @@ export function FolderIcon({
   else if (activeState === 'creating') color = 'var(--ag-green-text)';
   else if (activeState === 'writing') color = 'var(--ag-accent)';
   else if (activeState === 'reading') color = 'var(--ag-blue-text)';
+  else if (activeState === 'recently_modified') color = 'var(--ag-green-text)';
   else if (expanded) color = 'var(--ag-text)';
 
   if (expanded) {

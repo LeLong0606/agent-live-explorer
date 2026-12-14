@@ -6,10 +6,16 @@ use std::time::UNIX_EPOCH;
 use serde_json::Value;
 
 use crate::state::file_state::NormalizedToolEvent;
-use crate::state::path_utils::{is_inside_workspace, is_shared_system_path, to_workspace_relative};
+use crate::state::path_utils::{
+    is_inside_workspace, is_shared_system_path, normalize_windows_path, to_workspace_relative,
+};
 use crate::state::StateEngine;
 
-use super::{home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS, MAX_POLL_CHUNK_BYTES};
+use super::cmd_parser::extract_workspace_file_actions;
+use super::{
+    home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS,
+    MAX_POLL_CHUNK_BYTES, TAIL_HYDRATE_BYTES,
+};
 
 const PATH_ARG_KEYS: &[&str] = &[
     "Path",
@@ -19,7 +25,37 @@ const PATH_ARG_KEYS: &[&str] = &[
     "SearchPath",
     "Directory",
     "target_file",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchDirectory",
+    "Cwd",
 ];
+
+fn unquote_json_arg(raw: &str) -> String {
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        if let Ok(unquoted) = serde_json::from_str::<String>(raw) {
+            return unquoted;
+        }
+    }
+    raw.to_string()
+}
+
+fn extract_spawned_subagent_id(content: &str) -> Option<String> {
+    if !content.contains("Created the following subagent:") || !content.contains("conversationId") {
+        return None;
+    }
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(&content[start..=end]).ok()?;
+    val.get("conversationId")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
 
 #[derive(Debug)]
 struct Cursor {
@@ -101,7 +137,7 @@ impl AntigravityTailer {
                 );
             }
         }
-        self.cursors.retain(|p, _| active.contains(p));
+        self.cursors.retain(|p, _| active.contains(p) || p.exists());
     }
 
     pub fn hydrate(&mut self, state: &mut StateEngine) {
@@ -109,10 +145,130 @@ impl AntigravityTailer {
         for c in self.cursors.values_mut() {
             c.affinity = WorkspaceAffinity::Unknown;
         }
-        if state.workspace_root.is_none() || !state.settings.enabled_providers.antigravity {
+        let Some(ws_root) = state.workspace_root.clone() else {
+            return;
+        };
+        if !state.settings.enabled_providers.antigravity {
             return;
         }
         self.discover(true);
+
+        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
+        let norm_root_lower = normalize_windows_path(&ws_root).to_lowercase();
+        for path in paths {
+            let Some(cursor) = self.cursors.get_mut(&path) else {
+                continue;
+            };
+            if state.subagents.has_agent(&cursor.conv_id)
+                || state.subagents.has_parent(&cursor.conv_id)
+            {
+                cursor.affinity = WorkspaceAffinity::Match;
+                self.matched_convs.insert(cursor.conv_id.clone());
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if size == 0 {
+                continue;
+            }
+            let read_len = (size as usize).min(TAIL_HYDRATE_BYTES);
+            let start = size.saturating_sub(read_len as u64);
+            let Ok(buf) = read_range(&path, start, read_len) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&buf);
+            let mut lines: Vec<&str> = text.split('\n').collect();
+            if start > 0 && !lines.is_empty() {
+                lines.remove(0);
+            }
+            let mut latest_tok: Option<Value> = None;
+            for raw in lines {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(t) else {
+                    continue;
+                };
+                if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                    cursor.model = Some(m.to_string());
+                }
+                if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
+                    if cursor.affinity == WorkspaceAffinity::Unknown
+                        && normalize_windows_path(content).to_lowercase().contains(&norm_root_lower)
+                    {
+                        cursor.affinity = WorkspaceAffinity::Match;
+                        self.matched_convs.insert(cursor.conv_id.clone());
+                    }
+                    if cursor.affinity == WorkspaceAffinity::Match {
+                        if let Some(child_id) = extract_spawned_subagent_id(content) {
+                            state.subagents.register_parent(&child_id, &cursor.conv_id);
+                        }
+                    }
+                }
+                if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in tcs {
+                        if let Some(args) = tc.get("args").and_then(|x| x.as_object()) {
+                            for k in PATH_ARG_KEYS {
+                                if let Some(raw_p) = args.get(*k).and_then(|x| x.as_str()) {
+                                    let p = unquote_json_arg(raw_p);
+                                    if is_inside_workspace(&p, &ws_root) {
+                                        cursor.affinity = WorkspaceAffinity::Match;
+                                        self.matched_convs.insert(cursor.conv_id.clone());
+                                    } else if cursor.affinity == WorkspaceAffinity::Unknown
+                                        && Path::new(&p).is_absolute()
+                                        && !is_shared_system_path(&p)
+                                    {
+                                        cursor.affinity = WorkspaceAffinity::Other;
+                                    }
+                                }
+                            }
+                            if cursor.affinity == WorkspaceAffinity::Unknown {
+                                for k in ["CommandLine", "command", "Prompt"] {
+                                    if let Some(raw_s) = args.get(k).and_then(|x| x.as_str()) {
+                                        let s = unquote_json_arg(raw_s);
+                                        if normalize_windows_path(&s).to_lowercase().contains(&norm_root_lower) {
+                                            cursor.affinity = WorkspaceAffinity::Match;
+                                            self.matched_convs.insert(cursor.conv_id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if v.get("input_tokens").and_then(|x| x.as_u64()).is_some() {
+                    latest_tok = Some(v);
+                }
+            }
+            if cursor.affinity == WorkspaceAffinity::Match {
+                if let Some(v) = latest_tok {
+                    let ts = now_ms();
+                    let in_tok = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cache = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let out_tok = v.get("output_tokens").and_then(|x| x.as_u64());
+                    let step = v.get("step_index").and_then(|x| x.as_u64()).map(|n| n.to_string());
+                    let key = step.unwrap_or_else(|| format!("hyd:{ts}"));
+                    if cursor.seen_steps.insert(key.clone())
+                        && state.subagents.record_turn_metrics(
+                            &cursor.conv_id,
+                            "antigravity",
+                            Some(&key),
+                            cursor.model.as_deref(),
+                            in_tok,
+                            cache,
+                            in_tok + cache,
+                            out_tok,
+                            ts,
+                        )
+                    {
+                        state.dirty.agents = true;
+                        state.dirty.metrics = true;
+                    }
+                }
+            }
+        }
     }
 
     pub fn poll(&mut self, state: &mut StateEngine) {
@@ -171,25 +327,60 @@ impl AntigravityTailer {
         let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
             return;
         };
+        if state.subagents.has_agent(&cursor.conv_id)
+            || state.subagents.has_parent(&cursor.conv_id)
+        {
+            cursor.affinity = WorkspaceAffinity::Match;
+            matched_convs.insert(cursor.conv_id.clone());
+        }
         if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
             cursor.model = Some(m.to_string());
         }
         let ts = now_ms();
+        if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
+            if cursor.affinity == WorkspaceAffinity::Unknown {
+                if let Some(root) = ws_root {
+                    let norm_root_lower = normalize_windows_path(root).to_lowercase();
+                    if normalize_windows_path(content).to_lowercase().contains(&norm_root_lower) {
+                        cursor.affinity = WorkspaceAffinity::Match;
+                        matched_convs.insert(cursor.conv_id.clone());
+                    }
+                }
+            }
+            if cursor.affinity == WorkspaceAffinity::Match {
+                if let Some(child_id) = extract_spawned_subagent_id(content) {
+                    state.subagents.register_parent(&child_id, &cursor.conv_id);
+                }
+            }
+        }
 
         if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
             if let Some(root) = ws_root {
+                let norm_root_lower = normalize_windows_path(root).to_lowercase();
                 for tc in tcs {
                     if let Some(args) = tc.get("args").and_then(|x| x.as_object()) {
                         for k in PATH_ARG_KEYS {
-                            if let Some(p) = args.get(*k).and_then(|x| x.as_str()) {
-                                if is_inside_workspace(p, root) {
+                            if let Some(raw_p) = args.get(*k).and_then(|x| x.as_str()) {
+                                let p = unquote_json_arg(raw_p);
+                                if is_inside_workspace(&p, root) {
                                     cursor.affinity = WorkspaceAffinity::Match;
                                     matched_convs.insert(cursor.conv_id.clone());
                                 } else if cursor.affinity == WorkspaceAffinity::Unknown
-                                    && Path::new(p).is_absolute()
-                                    && !is_shared_system_path(p)
+                                    && Path::new(&p).is_absolute()
+                                    && !is_shared_system_path(&p)
                                 {
                                     cursor.affinity = WorkspaceAffinity::Other;
+                                }
+                            }
+                        }
+                        if cursor.affinity == WorkspaceAffinity::Unknown {
+                            for k in ["CommandLine", "command", "Prompt"] {
+                                if let Some(raw_s) = args.get(k).and_then(|x| x.as_str()) {
+                                    let s = unquote_json_arg(raw_s);
+                                    if normalize_windows_path(&s).to_lowercase().contains(&norm_root_lower) {
+                                        cursor.affinity = WorkspaceAffinity::Match;
+                                        matched_convs.insert(cursor.conv_id.clone());
+                                    }
                                 }
                             }
                         }
@@ -198,9 +389,43 @@ impl AntigravityTailer {
             }
 
             if cursor.affinity == WorkspaceAffinity::Match {
+                let root_conv = state.subagents.resolve_root(&cursor.conv_id);
                 if let Some(root) = ws_root {
                     for tc in tcs {
                         let name = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if name == "run_command" {
+                            if let Some(raw_cmd) = tc
+                                .get("args")
+                                .and_then(|a| a.get("CommandLine").or_else(|| a.get("command")))
+                                .and_then(|x| x.as_str())
+                            {
+                                let cmd = unquote_json_arg(raw_cmd);
+                                let cwd = tc
+                                    .get("args")
+                                    .and_then(|a| a.get("Cwd").or_else(|| a.get("cwd")))
+                                    .and_then(|x| x.as_str())
+                                    .map(unquote_json_arg);
+                                for act in extract_workspace_file_actions(&cmd, root, cwd.as_deref()) {
+                                    let ev = NormalizedToolEvent {
+                                        kind: "tool_start".into(),
+                                        tool_name: "run_command".into(),
+                                        file_path: Path::new(root).join(&act.rel_path).to_string_lossy().into_owned(),
+                                        rel_path: act.rel_path,
+                                        action: act.action.to_string(),
+                                        timestamp: ts,
+                                        source: "transcript".into(),
+                                        agent_id: Some(cursor.conv_id.clone()),
+                                        agent_role: Some("Antigravity".into()),
+                                        agent_model: cursor.model.clone(),
+                                        agent_color: None,
+                                        provider: Some("antigravity".into()),
+                                        root_conv_id: Some(root_conv.clone()),
+                                    };
+                                    state.ingest_event(&ev);
+                                }
+                            }
+                            continue;
+                        }
                         let action = match name {
                             "read_file" | "view_file" | "grep_search" | "find_by_name" | "list_dir" => "reading",
                             "write_file" | "write_to_file" => "creating",
@@ -209,13 +434,14 @@ impl AntigravityTailer {
                         };
                         if let Some(args) = tc.get("args").and_then(|x| x.as_object()) {
                             for k in PATH_ARG_KEYS {
-                                if let Some(p) = args.get(*k).and_then(|x| x.as_str()) {
-                                    if let Some(rel) = to_workspace_relative(p, root) {
+                                if let Some(raw_p) = args.get(*k).and_then(|x| x.as_str()) {
+                                    let p = unquote_json_arg(raw_p);
+                                    if let Some(rel) = to_workspace_relative(&p, root) {
                                         if !rel.is_empty() {
                                             let ev = NormalizedToolEvent {
                                                 kind: "tool_start".into(),
                                                 tool_name: name.to_string(),
-                                                file_path: p.to_string(),
+                                                file_path: p,
                                                 rel_path: rel,
                                                 action: action.to_string(),
                                                 timestamp: ts,
@@ -225,7 +451,7 @@ impl AntigravityTailer {
                                                 agent_model: cursor.model.clone(),
                                                 agent_color: None,
                                                 provider: Some("antigravity".into()),
-                                                root_conv_id: Some(cursor.conv_id.clone()),
+                                                root_conv_id: Some(root_conv.clone()),
                                             };
                                             state.ingest_event(&ev);
                                             break;
@@ -258,7 +484,7 @@ impl AntigravityTailer {
                         cursor.model.as_deref(),
                         in_tok,
                         cache,
-                        in_tok,
+                        in_tok + cache,
                         out_tok,
                         ts,
                     )
@@ -306,6 +532,88 @@ mod tests {
 
         assert!(state.file_state.statuses_map().contains_key("src.rs"));
         assert_eq!(state.subagents.get_agents().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn polls_double_json_encoded_path_and_command_args() {
+        let root = std::env::temp_dir().join(format!("ale-agy-quoted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let brain = root.join("brain");
+        let conv = brain.join("conv-q").join(".system_generated").join("logs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&conv).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let file_str = ws.join("mod.rs").to_string_lossy().into_owned();
+        let double_encoded_path = serde_json::to_string(&file_str).unwrap();
+        let transcript = conv.join("transcript.jsonl");
+        let line = serde_json::json!({
+            "step_index": 2,
+            "model": "gemini-4-neon-low",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": double_encoded_path } }]
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+
+        let mut tailer = AntigravityTailer::new(Some(brain));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str);
+        tailer.discover(false);
+        tailer.poll(&mut state);
+
+        assert_eq!(
+            state.file_state.statuses_map().get("mod.rs").map(|e| e.state.as_str()),
+            Some("reading")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_spawned_subagent_to_parent_and_inherits_match() {
+        let root = std::env::temp_dir().join(format!("ale-agy-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let brain = root.join("brain");
+        let parent_dir = brain.join("parent-1").join(".system_generated").join("logs");
+        let child_dir = brain.join("child-1").join(".system_generated").join("logs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::create_dir_all(&child_dir).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let file_str = ws.join("lib.rs").to_string_lossy().into_owned();
+        fs::write(&file_str, "pub fn ok() {}\n").unwrap();
+
+        let p_t = parent_dir.join("transcript.jsonl");
+        let p_l1 = serde_json::json!({
+            "step_index": 1,
+            "model": "gemini-4",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": ws.join("lib.rs").to_string_lossy() } }]
+        });
+        let p_l2 = serde_json::json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "content": "Created the following subagent:\n{\n  \"conversationId\": \"child-1\"\n}\n"
+        });
+        fs::write(&p_t, format!("{p_l1}\n{p_l2}\n")).unwrap();
+
+        let c_t = child_dir.join("transcript.jsonl");
+        let c_l1 = serde_json::json!({
+            "step_index": 1,
+            "model": "gemini-flash",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": file_str } }]
+        });
+        fs::write(&c_t, format!("{c_l1}\n")).unwrap();
+
+        let mut tailer = AntigravityTailer::new(Some(brain));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str);
+        tailer.discover(false);
+        tailer.poll(&mut state);
+
+        let lib_entry = state.file_state.statuses_map().get("lib.rs").cloned().unwrap();
+        assert_eq!(lib_entry.root_conv_id.as_deref(), Some("parent-1"));
         let _ = fs::remove_dir_all(&root);
     }
 }

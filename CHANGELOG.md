@@ -5,6 +5,15 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-14
+
+### Fixed
+- **Live Worktree & Active Files effects:** Removed overriding CSS rules that disabled row sweep/pulse/saved animations, restored FolderIcon & .ag-dot live colors, extended FileStateMachine TTLs (20s Read / 25s Write-Create-Delete / 90s Saved), preserved transcript agent ownership and creating state across fs-watch events, and prioritized live CRUD entries in pinned_files.
+- **Antigravity & Claude Code telemetry:** Unquoted double-JSON-encoded Path / CommandLine / Cwd args in antigravity.rs, linked spawned subagents (register_parent) so child reads inherit parent rootConvId and workspace affinity, handled Claude streaming requestId updates, and scanned Claude */subagents/*.jsonl.
+- **Codex CLI on Windows NTFS:** Always discover .jsonl/.jsonl.zst sessions in recent YYYY/MM/DD directories even when NTFS freezes mtime on open append handles, unescape JS exec apply_patch newlines, enforce workspace boundary, and avoid duplicate {} block extraction.
+- **Auto follow & deep lazy-load:** Show 100% of live workspace files (Main + Subagents + fs-watch) in Auto mode while preserving root+child filtering in Manual mode; added batched read_dirs / expandDirs with automatic expandDir fallback and direct click expansion; decoupled refreshTree from refreshGit.
+- **Billing, persistence & UI:** Wired idempotent record_usage SQLite persistence in persist_live_updates, awaited tailer.hydrate_and_wait() on workspace switch, synced Settings budget/rates inputs, removed duplicate Codex settings blocks, added thin scrollbars, and capped Agents filter pill height.
+
 ## [0.9.0] - 2026-12-14
 
 ### Changed

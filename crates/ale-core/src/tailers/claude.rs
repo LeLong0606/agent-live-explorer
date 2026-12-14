@@ -10,13 +10,17 @@ use crate::state::path_utils::{is_inside_workspace, is_shared_system_path, to_wo
 use crate::state::StateEngine;
 
 use super::cmd_parser::extract_workspace_file_actions;
-use super::{home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS, MAX_POLL_CHUNK_BYTES};
+use super::{
+    home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS,
+    MAX_POLL_CHUNK_BYTES, TAIL_HYDRATE_BYTES,
+};
 
 #[derive(Debug)]
 struct ClaudeCursor {
     offset: u64,
     partial: String,
     conv_id: String,
+    parent_conv_id: Option<String>,
     affinity: WorkspaceAffinity,
     seen_tool_ids: HashSet<String>,
 }
@@ -57,14 +61,31 @@ impl ClaudeTailer {
             if !pdir.is_dir() {
                 continue;
             }
-            let Ok(files) = fs::read_dir(&pdir) else {
+            let Ok(entries) = fs::read_dir(&pdir) else {
                 continue;
             };
-            for f in files.flatten() {
-                let fpath = f.path();
-                if fpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
+            let mut candidates: Vec<(PathBuf, Option<String>)> = Vec::new();
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                if ep.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    candidates.push((ep, None));
+                } else if ep.is_dir() {
+                    let sub_dir = ep.join("subagents");
+                    if let Ok(sub_files) = fs::read_dir(&sub_dir) {
+                        let parent_id = format!(
+                            "claude:{}",
+                            entry.file_name().to_string_lossy()
+                        );
+                        for sf in sub_files.flatten() {
+                            let sp = sf.path();
+                            if sp.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                                candidates.push((sp, Some(parent_id.clone())));
+                            }
+                        }
+                    }
                 }
+            }
+            for (fpath, parent_conv_id) in candidates {
                 let Ok(meta) = fs::metadata(&fpath) else {
                     continue;
                 };
@@ -91,6 +112,7 @@ impl ClaudeTailer {
                             offset: if seek_to_end { meta.len() } else { 0 },
                             partial: String::new(),
                             conv_id,
+                            parent_conv_id,
                             affinity: if pre_matched {
                                 WorkspaceAffinity::Match
                             } else {
@@ -102,7 +124,7 @@ impl ClaudeTailer {
                 }
             }
         }
-        self.cursors.retain(|p, _| active.contains(p));
+        self.cursors.retain(|p, _| active.contains(p) || p.exists());
     }
 
     pub fn hydrate(&mut self, state: &mut StateEngine) {
@@ -110,10 +132,100 @@ impl ClaudeTailer {
         for c in self.cursors.values_mut() {
             c.affinity = WorkspaceAffinity::Unknown;
         }
-        if state.workspace_root.is_none() || !state.settings.enabled_providers.claude_code {
+        let Some(ws_root) = state.workspace_root.clone() else {
+            return;
+        };
+        if !state.settings.enabled_providers.claude_code {
             return;
         }
         self.discover(true);
+
+        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
+        for path in paths {
+            let Some(cursor) = self.cursors.get_mut(&path) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if size == 0 {
+                continue;
+            }
+            let read_len = (size as usize).min(TAIL_HYDRATE_BYTES);
+            let start = size.saturating_sub(read_len as u64);
+            let Ok(buf) = read_range(&path, start, read_len) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&buf);
+            let mut lines: Vec<&str> = text.split('\n').collect();
+            if start > 0 && !lines.is_empty() {
+                lines.remove(0);
+            }
+            let mut latest_usage: Option<Value> = None;
+            for raw in lines {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(t) else {
+                    continue;
+                };
+                if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
+                    if is_inside_workspace(cwd, &ws_root) {
+                        cursor.affinity = WorkspaceAffinity::Match;
+                        self.matched_convs.insert(cursor.conv_id.clone());
+                    } else if cursor.affinity == WorkspaceAffinity::Unknown && !is_shared_system_path(cwd) {
+                        cursor.affinity = WorkspaceAffinity::Other;
+                    }
+                }
+                if v.get("message").and_then(|m| m.get("usage")).is_some() {
+                    latest_usage = Some(v);
+                }
+            }
+            if cursor.affinity == WorkspaceAffinity::Unknown {
+                if let Some(ref pid) = cursor.parent_conv_id {
+                    if self.matched_convs.contains(pid) {
+                        cursor.affinity = WorkspaceAffinity::Match;
+                        self.matched_convs.insert(cursor.conv_id.clone());
+                    }
+                }
+            }
+            if cursor.affinity == WorkspaceAffinity::Match {
+                if let Some(ref pid) = cursor.parent_conv_id {
+                    state.subagents.register_parent(&cursor.conv_id, pid);
+                }
+                if let Some(v) = latest_usage {
+                    let msg = v.get("message");
+                    let model = msg.and_then(|m| m.get("model")).and_then(|x| x.as_str());
+                    if let Some(usage) = msg.and_then(|m| m.get("usage")) {
+                        let input_tok = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cache_read = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cache_write = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let out_tok = usage.get("output_tokens").and_then(|x| x.as_u64());
+                        let ctx = input_tok + cache_read + cache_write;
+                        let step_key = v
+                            .get("requestId")
+                            .and_then(|x| x.as_str())
+                            .map(|s| format!("req:{s}"));
+                        if state.subagents.record_turn_metrics(
+                            &cursor.conv_id,
+                            "claude-code",
+                            step_key.as_deref(),
+                            model,
+                            input_tok,
+                            cache_read,
+                            ctx,
+                            out_tok,
+                            now_ms(),
+                        ) {
+                            state.dirty.agents = true;
+                            state.dirty.metrics = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn poll(&mut self, state: &mut StateEngine) {
@@ -182,8 +294,19 @@ impl ClaudeTailer {
                 }
             }
         }
+        if cursor.affinity == WorkspaceAffinity::Unknown {
+            if let Some(ref pid) = cursor.parent_conv_id {
+                if matched_convs.contains(pid) {
+                    cursor.affinity = WorkspaceAffinity::Match;
+                    matched_convs.insert(cursor.conv_id.clone());
+                }
+            }
+        }
         if cursor.affinity != WorkspaceAffinity::Match {
             return;
+        }
+        if let Some(ref pid) = cursor.parent_conv_id {
+            state.subagents.register_parent(&cursor.conv_id, pid);
         }
         let Some(root) = ws_root else {
             return;
@@ -255,7 +378,7 @@ impl ClaudeTailer {
                                 agent_model: model.map(|s| s.to_string()),
                                 agent_color: None,
                                 provider: Some("claude-code".into()),
-                                root_conv_id: Some(cursor.conv_id.clone()),
+                                root_conv_id: Some(state.subagents.resolve_root(&cursor.conv_id)),
                             };
                             state.ingest_event(&ev);
                         }
@@ -287,7 +410,7 @@ impl ClaudeTailer {
                                 agent_model: model.map(|s| s.to_string()),
                                 agent_color: None,
                                 provider: Some("claude-code".into()),
-                                root_conv_id: Some(cursor.conv_id.clone()),
+                                root_conv_id: Some(state.subagents.resolve_root(&cursor.conv_id)),
                             };
                             state.ingest_event(&ev);
                         }

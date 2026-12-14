@@ -2,3 +2,5 @@ node_modules/
 .orca/
 plans/
 release-artifacts/
+dist/bin/
+bin/

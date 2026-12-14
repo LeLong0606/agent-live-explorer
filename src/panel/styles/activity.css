@@ -318,11 +318,14 @@ body,
 }
 
 .ag-dot.reading {
-  background: var(--ag-icon);
+  background: var(--ag-blue-text);
 }
 .ag-dot.writing,
 .ag-dot.creating {
   background: var(--ag-accent);
+}
+.ag-dot.deleting {
+  background: var(--ag-red-text);
 }
 .ag-dot.recently_modified {
   background: var(--ag-amber-text);
@@ -1244,23 +1247,41 @@ body,
   outline-offset: 1px;
 }
 
+.ag-tree-container,
+.ag-code-body,
+.ag-timeline-list,
+.ag-settings-popover,
+.ag-agents-filters,
+.ag-agents-grid {
+  scrollbar-width: thin;
+}
+
 .ag-tree-container::-webkit-scrollbar,
 .ag-code-body::-webkit-scrollbar,
-.ag-timeline-list::-webkit-scrollbar {
+.ag-timeline-list::-webkit-scrollbar,
+.ag-settings-popover::-webkit-scrollbar,
+.ag-agents-filters::-webkit-scrollbar,
+.ag-agents-grid::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 .ag-tree-container::-webkit-scrollbar-thumb,
 .ag-code-body::-webkit-scrollbar-thumb,
-.ag-timeline-list::-webkit-scrollbar-thumb {
+.ag-timeline-list::-webkit-scrollbar-thumb,
+.ag-settings-popover::-webkit-scrollbar-thumb,
+.ag-agents-filters::-webkit-scrollbar-thumb,
+.ag-agents-grid::-webkit-scrollbar-thumb {
   background: rgba(139, 148, 158, 0.28);
   border-radius: 999px;
 }
 
 .ag-tree-container::-webkit-scrollbar-thumb:hover,
 .ag-code-body::-webkit-scrollbar-thumb:hover,
-.ag-timeline-list::-webkit-scrollbar-thumb:hover {
+.ag-timeline-list::-webkit-scrollbar-thumb:hover,
+.ag-settings-popover::-webkit-scrollbar-thumb:hover,
+.ag-agents-filters::-webkit-scrollbar-thumb:hover,
+.ag-agents-grid::-webkit-scrollbar-thumb:hover {
   background: rgba(139, 148, 158, 0.48);
 }
 
@@ -1356,6 +1377,8 @@ body,
 }
 
 .ag-tree-row.ag-state-deleting {
+  position: relative;
+  overflow: hidden;
   background: var(--ag-red-bg) !important;
   box-shadow: inset 2px 0 0 var(--ag-red-text);
   opacity: 0.85;
@@ -1366,23 +1389,9 @@ body,
   color: var(--ag-red-text);
 }
 
-.ag-tree-row.ag-state-writing::before,
-.ag-tree-row.ag-state-creating::before,
-.ag-tree-row.ag-state-deleting::before,
-.ag-tree-row.ag-state-guarded::before {
-  display: none !important;
-  animation: none !important;
-}
-
-.ag-tree-row.ag-state-recently_modified {
-  background: transparent !important;
-  box-shadow: none;
-}
-
 .ag-tree-row.ag-state-guarded {
   background: var(--ag-red-bg) !important;
   box-shadow: inset 2px 0 0 var(--ag-red-text) !important;
-  animation: none !important;
 }
 
 .ag-tree-row.ag-state-reading .ag-tree-name {
@@ -1596,6 +1605,10 @@ body,
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  max-height: 88px;
+  overflow-y: auto;
+  flex-shrink: 0;
+  padding-right: 2px;
 }
 
 .ag-agents-grid {
@@ -2104,6 +2117,26 @@ body,
   pointer-events: none;
 }
 
+.ag-dock-row.tone-creating {
+  background: var(--ag-green-bg);
+  box-shadow: inset 2px 0 0 var(--ag-green-text);
+}
+
+.ag-dock-row.tone-creating::before,
+.ag-dock-row.tone-writing::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 166, 87, 0.2) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: ag-laser-sweep 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.ag-dock-row.tone-creating::before {
+  background: linear-gradient(90deg, transparent 0%, rgba(63, 185, 80, 0.22) 50%, transparent 100%);
+}
+
 .ag-dock-row.tone-writing {
   background: var(--ag-accent-soft);
   box-shadow: inset 2px 0 0 var(--ag-accent);
@@ -2113,6 +2146,7 @@ body,
 .ag-dock-row.tone-guarded {
   background: var(--ag-red-bg);
   box-shadow: inset 2px 0 0 var(--ag-red-text);
+  animation: ag-pulse-red 1.8s ease-in-out infinite;
 }
 
 .ag-dock-row.tone-saved {

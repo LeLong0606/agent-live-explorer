@@ -34,7 +34,7 @@ fn handle_request(
     req: Request,
     out_tx: &crossbeam_channel::Sender<Outgoing>,
     watcher: &mut Option<WatchHandle>,
-    db_handle: &mut Option<DbHandle>,
+    db_arc: &Arc<Mutex<Option<DbHandle>>>,
     state: &Arc<Mutex<StateEngine>>,
     tailer: &TailerHandle,
 ) -> Response {
@@ -48,10 +48,25 @@ fn handle_request(
                 Err(e) => Response::err(req.id, e),
             }
         }
+        "read_dirs" => {
+            let root = req.args["root"].as_str().unwrap_or("");
+            let dirs: Vec<String> = req.args["dirs"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match tree::read_dirs(&PathBuf::from(root), &dirs) {
+                Ok(map) => Response::ok(req.id, json!({ "dirs": map })),
+                Err(e) => Response::err(req.id, e),
+            }
+        }
         "watch" => {
             let root = req.args["root"].as_str().unwrap_or("");
             *watcher = None;
-            match watch::start_watch(&PathBuf::from(root), out_tx.clone()) {
+            match watch::start_watch(&PathBuf::from(root), out_tx.clone(), Arc::clone(state)) {
                 Ok(h) => {
                     *watcher = Some(h);
                     Response::ok(req.id, json!({ "watching": true }))
@@ -80,12 +95,15 @@ fn handle_request(
             if dir.is_empty() {
                 return Response::err(req.id, "Missing dataDir");
             }
-            if let Some(mut old) = db_handle.take() {
+            let Ok(mut db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            if let Some(mut old) = db_guard.take() {
                 old.shutdown();
             }
             match DbHandle::open(&PathBuf::from(dir)) {
                 Ok(h) => {
-                    *db_handle = Some(h);
+                    *db_guard = Some(h);
                     Response::ok(req.id, json!({ "dataDir": dir }))
                 }
                 Err(e) => Response::err(req.id, e),
@@ -97,13 +115,19 @@ fn handle_request(
             if dir.is_empty() {
                 return Response::err(req.id, "Missing dataDir");
             }
-            match switch_data_dir(db_handle, &PathBuf::from(dir), migrate) {
+            let Ok(mut db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            match switch_data_dir(&mut db_guard, &PathBuf::from(dir), migrate) {
                 Ok(()) => Response::ok(req.id, json!({ "dataDir": dir })),
                 Err(e) => Response::err(req.id, e),
             }
         }
         "record_usage" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             match serde_json::from_value::<UsageInput>(req.args) {
@@ -115,7 +139,10 @@ fn handle_request(
             }
         }
         "record_log" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             match serde_json::from_value::<LogInput>(req.args) {
@@ -127,7 +154,10 @@ fn handle_request(
             }
         }
         "query_summary" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             let today = req.args["today"].as_str();
@@ -135,7 +165,10 @@ fn handle_request(
             Response::ok(req.id, serde_json::to_value(summary).unwrap_or_default())
         }
         "query_logs" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
@@ -152,7 +185,10 @@ fn handle_request(
             }
         }
         "upsert_agent" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             match serde_json::from_value::<AgentInput>(req.args) {
@@ -164,7 +200,10 @@ fn handle_request(
             }
         }
         "upsert_command" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             match serde_json::from_value::<CommandInput>(req.args) {
@@ -176,7 +215,10 @@ fn handle_request(
             }
         }
         "query_latest_session" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str().unwrap_or("");
@@ -186,7 +228,10 @@ fn handle_request(
             }
         }
         "query_agents" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
@@ -198,7 +243,10 @@ fn handle_request(
             }
         }
         "query_commands" => {
-            let Some(ref db) = db_handle else {
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
                 return Response::err(req.id, "DB not initialized");
             };
             let project = req.args["project"].as_str();
@@ -216,23 +264,26 @@ fn handle_request(
             let Ok(mut st) = state.lock() else {
                 return Response::err(req.id, "State lock poisoned");
             };
+            let db_guard = db_arc.lock().ok();
             let session_id = st.set_workspace(
                 workspace_root,
                 workspace_name,
                 project_key,
-                db_handle.as_ref(),
+                db_guard.as_deref().and_then(|o| o.as_ref()),
             );
-            let res = Response::ok(
+            drop(db_guard);
+            let epoch = st.epoch;
+            let seq = st.seq;
+            drop(st);
+            tailer.hydrate_and_wait(Duration::from_millis(800));
+            Response::ok(
                 req.id,
                 json!({
-                    "epoch": st.epoch,
-                    "seq": st.seq,
+                    "epoch": epoch,
+                    "seq": seq,
                     "sessionId": session_id,
                 }),
-            );
-            drop(st);
-            tailer.hydrate();
-            res
+            )
         }
         "update_settings" => {
             let val = if req.args.get("settings").is_some() {
@@ -397,9 +448,9 @@ fn main() {
     let (out_tx, out_rx) = unbounded::<Outgoing>();
     let _writer = spawn_writer(out_rx);
     let mut watcher: Option<WatchHandle> = None;
-    let mut db_handle: Option<DbHandle> = None;
+    let db_handle: Arc<Mutex<Option<DbHandle>>> = Arc::new(Mutex::new(None));
     let state = Arc::new(Mutex::new(StateEngine::default()));
-    let mut tailer = TailerHandle::start(Arc::clone(&state));
+    let mut tailer = TailerHandle::start(Arc::clone(&state), Arc::clone(&db_handle));
 
     let (stop_tx, stop_rx) = unbounded::<()>();
     let delta_state = Arc::clone(&state);
@@ -435,7 +486,7 @@ fn main() {
         }
         match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => {
-                let resp = handle_request(req, &out_tx, &mut watcher, &mut db_handle, &state, &tailer);
+                let resp = handle_request(req, &out_tx, &mut watcher, &db_handle, &state, &tailer);
                 send_response(&out_tx, resp);
             }
             Err(e) => {
@@ -448,8 +499,10 @@ fn main() {
     let _ = stop_tx.send(());
     let _ = delta_thread.join();
     drop(watcher);
-    if let Some(mut db) = db_handle {
-        db.shutdown();
+    if let Ok(mut guard) = db_handle.lock() {
+        if let Some(mut db) = guard.take() {
+            db.shutdown();
+        }
     }
     drop(out_tx);
     std::process::exit(0);
