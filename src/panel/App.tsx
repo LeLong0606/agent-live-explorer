@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { evaluateContextUsage } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
@@ -39,6 +39,42 @@ function detectColorScheme(): 'dark' | 'light' {
   if (cl.contains('light')) return 'light';
   if (cl.contains('dark')) return 'dark';
   return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+class PanelErrorBoundary extends Component<
+  { children: ReactNode; resetKey: string },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="ag-empty-card">
+          <strong>Panel render error</strong>
+          <span className="ag-empty-detail">{this.state.error.message}</span>
+          <button
+            type="button"
+            className="ag-btn ag-empty-action"
+            onClick={() => this.setState({ error: null })}
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function App() {
@@ -469,6 +505,7 @@ export function App() {
         usageSummary={usageSummary}
       />
 
+      <PanelErrorBoundary resetKey={`${activeTab}:${workspaceRoot ?? ''}`}>
       {activeTab === 'files' ? (
         <div className="ag-files-tab ag-tab-panel">
           <LiveFileTree
@@ -526,6 +563,7 @@ export function App() {
           />
         </div>
       )}
+      </PanelErrorBoundary>
     </div>
   );
 }

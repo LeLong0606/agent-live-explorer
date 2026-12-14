@@ -179,4 +179,31 @@ describe('SubagentRegistry', () => {
     expect(reg.getTokenMetrics().activeModel).toBe('gpt-5-codex');
     expect(reg.getTokenMetrics().cacheHitPct).toBe(80);
   });
+
+  it('hydrates DB-shaped agents safely with finite contextTokens and idle status', () => {
+    const reg = new SubagentRegistry(8000);
+    reg.hydrateAgents([
+      {
+        id: 'db-ag-1',
+        role: 'Claude Code',
+        typeName: 'agent',
+        color: '#d97757',
+        isMain: true,
+        status: 'working',
+        startedAt: 1000,
+        updatedAt: 2000,
+        turns: 3,
+        filesTouched: 2,
+        inputTokens: 1200,
+        outputTokens: 300,
+        cacheReadTokens: 800,
+      },
+    ]);
+    const ag = reg.getAgents().find((a) => a.id === 'db-ag-1');
+    expect(ag).toBeDefined();
+    expect(ag?.status).toBe('idle');
+    expect(ag?.contextTokens).toBe(2000);
+    expect(ag?.latestCacheReadTokens).toBe(0);
+    expect(ag?.lastActivityAt).toBe(2000);
+  });
 });

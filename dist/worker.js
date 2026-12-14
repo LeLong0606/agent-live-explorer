@@ -6144,13 +6144,35 @@ var SubagentRegistry = class {
     this.onTimelinePersist?.(item);
   }
   hydrateAgents(agents) {
+    const now = Date.now();
     for (const ag of agents) {
       if (this.agents.has(ag.id)) continue;
+      const inputTokens = Number.isFinite(ag.inputTokens) ? Number(ag.inputTokens) : 0;
+      const outputTokens = Number.isFinite(ag.outputTokens) ? Number(ag.outputTokens) : 0;
+      const cacheReadTokens = Number.isFinite(ag.cacheReadTokens) ? Number(ag.cacheReadTokens) : 0;
+      const latestCacheReadTokens = Number.isFinite(ag.latestCacheReadTokens) ? Number(ag.latestCacheReadTokens) : 0;
+      const contextTokens = Number.isFinite(ag.contextTokens) ? Number(ag.contextTokens) : inputTokens + cacheReadTokens;
+      const startedAt = Number.isFinite(ag.startedAt) ? Number(ag.startedAt) : now;
+      const lastActivityAt = Number.isFinite(ag.lastActivityAt) ? Number(ag.lastActivityAt) : Number.isFinite(ag.updatedAt) ? Number(ag.updatedAt) : startedAt;
       this.agents.set(ag.id, {
-        ...ag,
+        id: ag.id,
+        role: ag.role || "Agent",
+        typeName: ag.typeName || "agent",
+        ...ag.provider ? { provider: ag.provider } : {},
+        ...ag.model ? { model: ag.model } : {},
+        color: ag.color || "#f59e0b",
+        isMain: Boolean(ag.isMain),
         status: "idle",
-        activeFile: void 0,
-        activeAction: void 0
+        startedAt,
+        lastActivityAt,
+        turns: Number.isFinite(ag.turns) ? Number(ag.turns) : 0,
+        filesTouched: Number.isFinite(ag.filesTouched) ? Number(ag.filesTouched) : 0,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        latestCacheReadTokens,
+        contextTokens,
+        ...ag.lastThinking ? { lastThinking: ag.lastThinking } : {}
       });
     }
     this.onChange?.();

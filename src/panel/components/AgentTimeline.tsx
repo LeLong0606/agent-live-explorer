@@ -70,7 +70,9 @@ export function AgentTimeline({
       {agents.length > 0 && (
         <div className="ag-agent-cards">
           {agents.map((ag) => {
-            const agEval = evaluateContextUsage(ag.contextTokens, ag.model, settings);
+            const ctxTokens = ag.contextTokens ?? 0;
+            const outTokens = ag.outputTokens ?? 0;
+            const agEval = evaluateContextUsage(ctxTokens, ag.model, settings);
             return (
               <div
                 key={ag.id}
@@ -93,15 +95,15 @@ export function AgentTimeline({
                   </span>
                 </div>
                 <div className="ag-agent-card-stats">
-                  <span>{ag.turns} turns</span>
-                  <span>{ag.filesTouched} files</span>
+                  <span>{ag.turns ?? 0} turns</span>
+                  <span>{ag.filesTouched ?? 0} files</span>
                   <span
                     className={`ag-agent-ctx level-${agEval.level}`}
-                    title={`${ag.model ?? agEval.spec.family}: ${ag.contextTokens.toLocaleString()} / ${agEval.maxTokens.toLocaleString()} (${agEval.usedPct}%)`}
+                    title={`${ag.model ?? agEval.spec.family}: ${ctxTokens.toLocaleString()} / ${agEval.maxTokens.toLocaleString()} (${agEval.usedPct}%)`}
                   >
-                    Ctx {formatContextTokens(ag.contextTokens)}/{formatContextLimit(agEval.maxTokens)}
+                    Ctx {formatContextTokens(ctxTokens)}/{formatContextLimit(agEval.maxTokens)}
                   </span>
-                  <span>Out {formatContextTokens(ag.outputTokens)}</span>
+                  <span>Out {formatContextTokens(outTokens)}</span>
                 </div>
                 {ag.lastThinking && (
                   <div className="ag-agent-card-thinking" title={ag.lastThinking}>

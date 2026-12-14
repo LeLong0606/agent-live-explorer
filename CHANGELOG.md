@@ -5,6 +5,11 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-14
+
+### Fixed
+- **Timeline White-Screen Crash on Hydrated Projects (`src/worker/subagent-registry.ts`, `src/panel/components/AgentTimeline.tsx`, `src/panel/App.tsx`):** Normalized missing numeric fields (`contextTokens`, `latestCacheReadTokens`, `lastActivityAt`) when hydrating persisted agent rows from `ale.db`, added nullish guards in `AgentTimeline`, and wrapped panel tabs in `PanelErrorBoundary` with a Retry action.
+
 ## [0.8.1] - 2026-12-14
 
 ### Changed
