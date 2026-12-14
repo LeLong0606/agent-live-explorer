@@ -80,20 +80,64 @@ if ($ModeHelp) {
   exit 0
 }
 
+$UseColor = ([string]::IsNullOrEmpty($env:NO_COLOR)) -and (-not [Console]::IsOutputRedirected)
+
+function Write-ColorLine([string]$Msg, [string]$Color = '') {
+  if ($UseColor -and -not [string]::IsNullOrEmpty($Color)) {
+    Write-Host $Msg -ForegroundColor $Color
+  } else {
+    Write-Host $Msg
+  }
+}
+
 function Write-Step([string]$Msg) {
-  Write-Host "[INFO] $Msg" -ForegroundColor Cyan
+  Write-ColorLine "  [..]  $Msg" 'Cyan'
 }
 
 function Write-Ok([string]$Msg) {
-  Write-Host "[OK]   $Msg" -ForegroundColor Green
+  Write-ColorLine "  [OK]  $Msg" 'Green'
 }
 
 function Write-Warn([string]$Msg) {
-  Write-Host "[WARN] $Msg" -ForegroundColor Yellow
+  Write-ColorLine "  [!!]  $Msg" 'Yellow'
 }
 
 function Write-Err([string]$Msg) {
-  Write-Host "[ERR]  $Msg" -ForegroundColor Red
+  Write-ColorLine "  [ERR] $Msg" 'Red'
+}
+
+function Write-Card([string]$Title, [string[]]$Lines, [string]$BorderColor = 'DarkCyan', [string]$TitleColor = 'Cyan') {
+  Write-Host ''
+  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
+  Write-ColorLine "  |  $Title" $TitleColor
+  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
+  foreach ($line in $Lines) {
+    Write-ColorLine "  |  $line" 'Gray'
+  }
+  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
+  Write-Host ''
+}
+
+$PluginVersion = 'unknown'
+try {
+  $manifestPath = Join-Path $RepoRoot 'orca-plugin.json'
+  if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    $m = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($m -and -not [string]::IsNullOrWhiteSpace($m.version)) {
+      $PluginVersion = [string]$m.version
+    }
+  }
+} catch {
+  # Keep fallback version
+}
+
+$CoreExePath = Join-Path $RepoRoot 'bin\ale-core.exe'
+$EngineLabel = if (Test-Path -LiteralPath $CoreExePath -PathType Leaf) { 'ale-core.exe (Rust Native)' } else { 'JS Fallback (bin\ale-core.exe not bundled)' }
+$DataDir = Join-Path $env:USERPROFILE '.orca\plugin-data\agent-live-explorer'
+try {
+  $Host.UI.RawUI.WindowTitle = "Agent Live Explorer v$PluginVersion - Orca Installer"
+} catch {
+  # Ignore if host does not support WindowTitle
 }
 
 function Resolve-OrcaFromCandidate([string]$Candidate) {
@@ -326,15 +370,18 @@ function Ensure-DistReady([string]$Root) {
   }
 }
 
+$modeTag = if ($ModeDev) { 'Developer (--dev)' } elseif ($ModeUninstall) { 'Uninstall' } elseif ($ModeCheckOnly) { 'Check-Only' } else { 'Standard (1-Click)' }
 Write-Host ''
-Write-Host '==============================================================' -ForegroundColor DarkCyan
-Write-Host '  Agent Live Explorer - Orca IDE Auto-Installer' -ForegroundColor Cyan
-Write-Host '==============================================================' -ForegroundColor DarkCyan
-Write-Host "Plugin directory: $RepoRoot" -ForegroundColor DarkGray
+Write-ColorLine '  +----------------------------------------------------------' 'DarkCyan'
+Write-ColorLine "  |  AGENT LIVE EXPLORER  v$PluginVersion  [$modeTag]" 'Cyan'
+Write-ColorLine '  |  Real-time Explorer | Rust Core | Local Cost & Logs' 'DarkGray'
+Write-ColorLine '  +----------------------------------------------------------' 'DarkCyan'
+Write-ColorLine "  |  Source : $RepoRoot" 'DarkGray'
+Write-ColorLine "  |  Engine : $EngineLabel" 'DarkGray'
 Write-Host ''
 
 # Step 1: Auto-discover Orca CLI
-Write-Step 'Step 1/5: Scanning for Orca IDE installation...'
+Write-Step '[1/5] Environment   Scanning for Orca IDE installation...'
 $orcaCli = Find-OrcaCli $CustomOrcaPath
 
 if (-not $orcaCli -and -not $ModeCheckOnly) {
@@ -346,9 +393,11 @@ if (-not $orcaCli -and -not $ModeCheckOnly) {
 }
 
 if (-not $orcaCli) {
-  Write-Err 'Orca IDE was not found on this machine.'
-  Write-Host '       Install Orca IDE from: https://orca.dev' -ForegroundColor Yellow
-  Write-Host '       Or re-run with: install.bat --orca-path "C:\Path\To\Orca"' -ForegroundColor Yellow
+  Write-Card 'ORCA IDE NOT FOUND' @(
+    'Problem : Could not locate Orca CLI in PATH, standard folders, or Registry.',
+    'Fix 1   : Install Orca IDE from https://orca.dev',
+    'Fix 2   : Re-run with: install.bat --orca-path "C:\Path\To\Orca"'
+  ) 'Red' 'Red'
   exit 1
 }
 Write-Ok "Found Orca CLI: $orcaCli"
@@ -358,22 +407,28 @@ Ensure-DistReady $RepoRoot
 
 if ($ModeCheckOnly) {
   $listCheck = Get-InstalledPlugins $orcaCli
+  $runtimeState = 'Not running (IPC unavailable)'
   if ($null -ne $listCheck) {
     $existing = $listCheck | Where-Object { $_.pluginKey -eq $PLUGIN_KEY } | Select-Object -First 1
     if ($existing) {
-      Write-Ok "Orca Runtime is active. Installed plugin: $($existing.pluginKey) $($existing.version) (status: $($existing.status), isDev: $($existing.isDev))."
+      $runtimeState = "Active ($($existing.pluginKey) $($existing.version), status: $($existing.status), isDev: $($existing.isDev))"
     } else {
-      Write-Ok 'Orca Runtime is active. Plugin is not installed yet.'
+      $runtimeState = 'Active (plugin not installed yet)'
     }
-  } else {
-    Write-Warn 'Orca Desktop is not running (or runtime IPC is unavailable).'
   }
+  Write-Card 'ENVIRONMENT CHECK' @(
+    "Version  : v$PluginVersion",
+    "Orca CLI : $orcaCli",
+    "Runtime  : $runtimeState",
+    "Engine   : $EngineLabel",
+    "Data Dir : $DataDir"
+  ) 'DarkCyan' 'Cyan'
   Write-Ok 'Check-only completed.'
   exit 0
 }
 
 # Step 3: Ensure Orca Desktop is running
-Write-Step 'Step 2/5: Checking Orca Desktop runtime...'
+Write-Step '[2/5] Runtime       Checking Orca Desktop runtime...'
 $installedPlugins = Ensure-OrcaRunning $orcaCli
 $existingPlugin = $installedPlugins | Where-Object { $_.pluginKey -eq $PLUGIN_KEY } | Select-Object -First 1
 
@@ -395,12 +450,17 @@ if ($ModeUninstall) {
     Write-Host $unRes.Output
     exit $unRes.ExitCode
   }
-  Write-Ok "Uninstalled $PLUGIN_KEY from Orca."
+  Write-Card 'UNINSTALLED' @(
+    "Plugin   : $PLUGIN_KEY removed from Orca",
+    "Data Dir : $DataDir",
+    'Note     : Your local SQLite DB, logs, and cost history were preserved.',
+    "Cleanup  : Remove-Item -Recurse -Force `"$DataDir`" (to wipe)"
+  ) 'DarkYellow' 'Yellow'
   exit 0
 }
 
 # Step 4: Validate manifest and enable plugin system
-Write-Step 'Step 3/5: Validating manifest & enabling Orca plugin system...'
+Write-Step '[3/5] Validate      Validating manifest & enabling plugin system...'
 $valRes = Invoke-OrcaRaw $orcaCli @('plugin', 'validate', $RepoRoot)
 if ($valRes.ExitCode -ne 0) {
   Write-Err 'Manifest validation failed for orca-plugin.json:'
@@ -463,7 +523,7 @@ try {
   $actionArgs = if ($ModeDev) { @('plugin', 'dev', 'load', $installTarget, '--json') } else { @('plugin', 'install', $installTarget, '--json') }
   $initialArgs = if (-not [string]::IsNullOrWhiteSpace($ExplicitApprove)) { $actionArgs + @('--approve', $ExplicitApprove) } else { $actionArgs }
   $modeLabel = if ($ModeDev) { 'Developer mode (dev load)' } else { 'Standard mode (install)' }
-  Write-Step "Step 4/5: Installing plugin [$modeLabel]..."
+  Write-Step "[4/5] Install       Installing plugin [$modeLabel]..."
 
   $instRes = Invoke-OrcaRaw $orcaCli $initialArgs
 
@@ -529,13 +589,21 @@ try {
 Write-Ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
 # Step 6: Open plugin panel in Orca right sidebar
-Write-Step 'Step 5/5: Opening the Agent Live panel in Orca...'
+Write-Step '[5/5] Verify        Opening the Agent Live panel in Orca...'
 $openRes = Invoke-OrcaRaw $orcaCli @('plugin', 'open', $PLUGIN_KEY, '--panel', $PANEL_ID)
 if ($openRes.ExitCode -eq 0) {
   Write-Ok 'Panel "Agent Live" is now open in the Orca right sidebar.'
 } else {
   Write-Warn 'Plugin installed. Open any workspace in Orca and select the "Agent Live" tab in the right sidebar.'
 }
+
+Write-Card 'INSTALLED SUCCESSFULLY' @(
+  "Version   : v$PluginVersion",
+  "Plugin    : $PLUGIN_KEY",
+  "Engine    : $EngineLabel",
+  "Data Dir  : $DataDir (preserved across reinstalls)",
+  'Next Step : Open Orca IDE -> Right Sidebar -> Agent Live'
+) 'Green' 'Green'
 
 Write-Host ''
 Write-Ok 'INSTALLATION COMPLETE! You may close this window.'

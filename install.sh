@@ -62,10 +62,44 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-info() { echo "[INFO] $*"; }
-ok()   { echo "[OK]   $*"; }
-warn() { echo "[WARN] $*"; }
-err()  { echo "[ERR]  $*" >&2; }
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+  C0=$'\033[0m' CB=$'\033[1m' CD=$'\033[2m'
+  CG=$'\033[32m' CY=$'\033[33m' CR=$'\033[31m' CC=$'\033[36m'
+else
+  C0='' CB='' CD='' CG='' CY='' CR='' CC=''
+fi
+
+info() { printf '  %s[..]%s  %s\n' "$CC" "$C0" "$*"; }
+ok()   { printf '  %s[OK]%s  %s\n' "$CG" "$C0" "$*"; }
+warn() { printf '  %s[!!]%s  %s\n' "$CY" "$C0" "$*"; }
+err()  { printf '  %s[ERR]%s %s\n' "$CR" "$C0" "$*" >&2; }
+
+VER="unknown"
+if [[ -f "$REPO_DIR/orca-plugin.json" ]]; then
+  VER="$(tr -d '\r' < "$REPO_DIR/orca-plugin.json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  VER="${VER:-unknown}"
+fi
+
+DATA_DIR="${HOME}/.orca/plugin-data/agent-live-explorer"
+ALE_BIN="$REPO_DIR/bin/ale-core"
+if [[ -f "$ALE_BIN" ]]; then
+  ENGINE_LABEL="ale-core (Rust Native)"
+else
+  ENGINE_LABEL="JS Fallback (bin/ale-core not bundled)"
+fi
+QUARANTINE_STATUS="n/a"
+
+print_card() {
+  local title="$1" color="$2"
+  shift 2
+  printf '\n  %s+----------------------------------------------------------%s\n' "$color" "$C0"
+  printf '  %s|  %s%s%s\n' "$color" "$CB" "$title" "$C0"
+  printf '  %s+----------------------------------------------------------%s\n' "$color" "$C0"
+  for line in "$@"; do
+    printf '  %s|%s  %s\n' "$color" "$C0" "$line"
+  done
+  printf '  %s+----------------------------------------------------------%s\n\n' "$color" "$C0"
+}
 
 resolve_orca_candidate() {
   local cand="$1"
@@ -207,14 +241,19 @@ detect_existing_mode() {
   detect_plugin_mode "$1" "$PLUGIN_KEY"
 }
 
-echo ""
-echo "=============================================================="
-echo "  Agent Live Explorer - Orca IDE Auto-Installer"
-echo "=============================================================="
-echo "Plugin directory: $REPO_DIR"
-echo ""
+MODE_TAG="Standard (1-Click)"
+if [[ "$MODE_DEV" -eq 1 ]]; then MODE_TAG="Developer (--dev)"; fi
+if [[ "$MODE_UNINSTALL" -eq 1 ]]; then MODE_TAG="Uninstall"; fi
+if [[ "$MODE_CHECK_ONLY" -eq 1 ]]; then MODE_TAG="Check-Only"; fi
 
-info "Step 1/5: Scanning for Orca IDE installation..."
+printf '\n  %s+----------------------------------------------------------%s\n' "$CC" "$C0"
+printf '  %s|  %sAGENT LIVE EXPLORER  v%s%s  [%s]\n' "$CC" "$CB" "$VER" "$C0" "$MODE_TAG"
+printf '  %s|  %sReal-time Explorer | Rust Core | Local Cost & Logs%s\n' "$CC" "$CD" "$C0"
+printf '  %s+----------------------------------------------------------%s\n' "$CC" "$C0"
+printf '  %s|%s  %sSource : %s%s\n' "$CC" "$C0" "$CD" "$REPO_DIR" "$C0"
+printf '  %s|%s  %sEngine : %s%s\n\n' "$CC" "$C0" "$CD" "$ENGINE_LABEL" "$C0"
+
+info "[1/5] Environment   Scanning for Orca IDE installation..."
 ORCA_BIN="$(find_orca_cli || true)"
 
 if [[ -z "$ORCA_BIN" && "$MODE_CHECK_ONLY" -eq 0 ]]; then
@@ -226,9 +265,10 @@ if [[ -z "$ORCA_BIN" && "$MODE_CHECK_ONLY" -eq 0 ]]; then
 fi
 
 if [[ -z "$ORCA_BIN" ]]; then
-  err "Orca IDE was not found on this machine."
-  echo "       Install Orca IDE from: https://orca.dev"
-  echo "       Or re-run with: ./install.sh --orca-path /path/to/orca"
+  print_card "ORCA IDE NOT FOUND" "$CR" \
+    "Problem : Could not locate Orca CLI on this machine." \
+    "Fix 1   : Install Orca IDE from https://orca.dev" \
+    "Fix 2   : Re-run with: ./install.sh --orca-path /path/to/orca"
   exit 1
 fi
 ok "Found Orca CLI: $ORCA_BIN"
@@ -236,17 +276,22 @@ ok "Found Orca CLI: $ORCA_BIN"
 ensure_dist_ready
 
 if [[ "$MODE_CHECK_ONLY" -eq 1 ]]; then
+  RUNTIME_STATE="Not running (IPC unavailable)"
   if "$ORCA_BIN" plugin list --json >/dev/null 2>&1; then
     existing_state="$(detect_existing_mode "$ORCA_BIN")"
-    ok "Orca Runtime is active. Current plugin state: $existing_state."
-  else
-    warn "Orca Desktop is not running."
+    RUNTIME_STATE="Active (plugin state: $existing_state)"
   fi
+  print_card "ENVIRONMENT CHECK" "$CC" \
+    "Version  : v$VER" \
+    "Orca CLI : $ORCA_BIN" \
+    "Runtime  : $RUNTIME_STATE" \
+    "Engine   : $ENGINE_LABEL" \
+    "Data Dir : $DATA_DIR"
   ok "Check-only completed."
   exit 0
 fi
 
-info "Step 2/5: Checking Orca Desktop runtime..."
+info "[2/5] Runtime       Checking Orca Desktop runtime..."
 ensure_orca_running "$ORCA_BIN"
 EXISTING_MODE="$(detect_existing_mode "$ORCA_BIN")"
 
@@ -260,11 +305,15 @@ if [[ "$MODE_UNINSTALL" -eq 1 ]]; then
   else
     "$ORCA_BIN" plugin uninstall "$PLUGIN_KEY"
   fi
-  ok "Uninstalled $PLUGIN_KEY from Orca."
+  print_card "UNINSTALLED" "$CY" \
+    "Plugin   : $PLUGIN_KEY removed from Orca" \
+    "Data Dir : $DATA_DIR" \
+    "Note     : Your local SQLite DB, logs, and cost history were preserved." \
+    "Cleanup  : rm -rf \"$DATA_DIR\" (to wipe)"
   exit 0
 fi
 
-info "Step 3/5: Validating manifest & enabling Orca plugin system..."
+info "[3/5] Validate      Validating manifest & enabling plugin system..."
 "$ORCA_BIN" plugin validate "$REPO_DIR"
 ok "Manifest orca-plugin.json is valid."
 "$ORCA_BIN" plugin system on >/dev/null 2>&1 || warn "Could not enable plugin system automatically; continuing..."
@@ -295,7 +344,8 @@ cleanup_stage() {
 trap cleanup_stage EXIT
 
 if [[ "$MODE_DEV" -eq 1 ]]; then
-  info "Step 4/5: Installing plugin [Developer mode (dev load)]..."
+  info "[4/5] Install       Installing plugin [Developer mode (dev load)]..."
+  if [[ "$(uname -s)" == "Darwin" ]]; then QUARANTINE_STATUS="skipped (--dev)"; fi
   CMD_ARGS=("plugin" "dev" "load" "$REPO_DIR")
 else
   # Stage minimal runtime files (orca-plugin.json + package.json + dist/) so node_modules/ never hits Orca's 2000-entry limit
@@ -312,9 +362,13 @@ else
     fi
   fi
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    xattr -dr com.apple.quarantine "$STAGE_DIR" 2>/dev/null || true
+    if xattr -dr com.apple.quarantine "$STAGE_DIR" 2>/dev/null; then
+      QUARANTINE_STATUS="cleared"
+    else
+      QUARANTINE_STATUS="failed (run xattr manually if blocked)"
+    fi
   fi
-  info "Step 4/5: Installing plugin [Standard mode (install)]..."
+  info "[4/5] Install       Installing plugin [Standard mode (install)]..."
   CMD_ARGS=("plugin" "install" "$STAGE_DIR")
 fi
 
@@ -359,12 +413,17 @@ fi
 
 ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
-info "Step 5/5: Opening the Agent Live panel in Orca..."
+info "[5/5] Verify        Opening the Agent Live panel in Orca..."
 if "$ORCA_BIN" plugin open "$PLUGIN_KEY" --panel "$PANEL_ID" >/dev/null 2>&1; then
   ok 'Panel "Agent Live" is now open in the Orca right sidebar.'
 else
   warn 'Plugin installed. Open any workspace in Orca and select the "Agent Live" tab in the right sidebar.'
 fi
 
-echo ""
-ok "INSTALLATION COMPLETE!"
+print_card "INSTALLED SUCCESSFULLY" "$CG" \
+  "Version    : v$VER" \
+  "Plugin     : $PLUGIN_KEY" \
+  "Engine     : $ENGINE_LABEL" \
+  "Quarantine : $QUARANTINE_STATUS" \
+  "Data Dir   : $DATA_DIR (preserved across reinstalls)" \
+  "Next Step  : Open Orca IDE -> Right Sidebar -> Agent Live"

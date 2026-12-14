@@ -1,6 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul 2>&1
+title Agent Live Explorer - Orca Installer
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install.ps1" %*
 set "EXIT_CODE=%ERRORLEVEL%"

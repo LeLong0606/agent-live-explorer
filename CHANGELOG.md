@@ -5,6 +5,11 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-14
+
+### Changed
+- **Modernized 1-Click Installers (`install.bat`, `scripts/install.ps1`, `install.sh`):** Added open-right ASCII banners, aligned 5-step progress (`[1/5]`–`[5/5]`), `NO_COLOR` / non-TTY support, dynamic version + `ale-core` engine detection (`Rust Native` vs `JS Fallback`), honest macOS quarantine reporting, and summary cards for install, `--check-only`, and `--uninstall` (highlighting `~/.orca/plugin-data/agent-live-explorer/` data preservation).
+
 ## [0.8.0] - 2026-12-14
 
 ### Added
