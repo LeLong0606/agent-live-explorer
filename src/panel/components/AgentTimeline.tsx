@@ -6,15 +6,20 @@ import {
 } from '../../shared/model-context.ts';
 import {
   formatProviderLabel,
+  type ActivityLogRow,
+  type ActivityLogsPage,
   type AgentInfo,
   type PluginSettings,
   type TimelineEvent,
+  type UsageSummaryPayload,
 } from '../../shared/types.ts';
 
 type Props = {
   agents: AgentInfo[];
   timeline: TimelineEvent[];
   settings: PluginSettings;
+  usageSummary?: UsageSummaryPayload | null;
+  onQueryLogs?: (cursorTs?: number, cursorId?: number) => Promise<ActivityLogsPage>;
 };
 
 type FilterKind = 'all' | 'file' | 'tool' | 'thinking' | 'status';
@@ -28,8 +33,32 @@ function formatRelative(ts: number): string {
   return `${Math.floor(mins / 60)}h ago`;
 }
 
-export function AgentTimeline({ agents, timeline, settings }: Props) {
+export function AgentTimeline({
+  agents,
+  timeline,
+  settings,
+  usageSummary,
+  onQueryLogs,
+}: Props) {
   const [filter, setFilter] = useState<FilterKind>('all');
+  const [viewMode, setViewMode] = useState<'live' | 'persisted'>('live');
+  const [persistedRows, setPersistedRows] = useState<ActivityLogRow[]>([]);
+  const [nextCursor, setNextCursor] = useState<[number, number] | null>(null);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  const loadPersistedLogs = async (reset: boolean) => {
+    if (!onQueryLogs) return;
+    setLoadingLogs(true);
+    try {
+      const page = reset
+        ? await onQueryLogs()
+        : await onQueryLogs(nextCursor?.[0], nextCursor?.[1]);
+      setPersistedRows((prev) => (reset ? page.rows : [...prev, ...page.rows]));
+      setNextCursor(page.nextCursor);
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     if (filter === 'all') return timeline;
@@ -54,7 +83,11 @@ export function AgentTimeline({ agents, timeline, settings }: Props) {
                   {ag.provider && (
                     <span className="ag-provider-pill">{formatProviderLabel(ag.provider)}</span>
                   )}
-                  {ag.model && <span className="ag-model-pill">{ag.model}</span>}
+                  {ag.model && (
+                    <span className="ag-model-pill" title={ag.model}>
+                      {ag.model}
+                    </span>
+                  )}
                   <span className={`ag-status-pill ${ag.status}`}>
                     {ag.status === 'working' ? 'Working' : 'Idle'}
                   </span>
@@ -84,20 +117,81 @@ export function AgentTimeline({ agents, timeline, settings }: Props) {
       <div className="ag-timeline-toolbar">
         <span className="ag-timeline-heading">Mission Timeline</span>
         <div className="ag-timeline-filters">
-          {(['all', 'file', 'tool', 'thinking', 'status'] as const).map((k) => (
+          {onQueryLogs && (
             <button
-              key={k}
               type="button"
-              className={`ag-btn ${filter === k ? 'active' : ''}`}
-              onClick={() => setFilter(k)}
+              className={`ag-btn ${viewMode === 'persisted' ? 'active' : ''}`}
+              onClick={() => {
+                const next = viewMode === 'live' ? 'persisted' : 'live';
+                setViewMode(next);
+                if (next === 'persisted' && persistedRows.length === 0) {
+                  void loadPersistedLogs(true);
+                }
+              }}
             >
-              {k === 'all' ? 'All' : k.charAt(0).toUpperCase() + k.slice(1)}
+              {viewMode === 'persisted' ? 'Live View' : 'Persisted Logs & Cost'}
             </button>
-          ))}
+          )}
+          {viewMode === 'live' &&
+            (['all', 'file', 'tool', 'thinking', 'status'] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                className={`ag-btn ${filter === k ? 'active' : ''}`}
+                onClick={() => setFilter(k)}
+              >
+                {k === 'all' ? 'All' : k.charAt(0).toUpperCase() + k.slice(1)}
+              </button>
+            ))}
         </div>
       </div>
 
-      <div className="ag-timeline-list">
+      {viewMode === 'persisted' ? (
+        <div className="ag-timeline-list">
+          {usageSummary && (
+            <div className="ag-agent-card" style={{ marginBottom: 8 }}>
+              <div className="ag-agent-card-head">
+                <strong>Cost Summary</strong>
+                <span className="ag-model-pill">Today ${usageSummary.today.costUsd.toFixed(4)}</span>
+                <span className="ag-model-pill">Month ${usageSummary.month.costUsd.toFixed(4)}</span>
+              </div>
+              <div className="ag-agent-card-stats">
+                {Object.entries(usageSummary.byProject).map(([proj, b]) => (
+                  <span key={proj}>
+                    {proj}: ${b.costUsd.toFixed(4)} ({b.tokensIn + b.tokensOut} tok)
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {persistedRows.length === 0 ? (
+            <div className="ag-empty-card">
+              <strong>{loadingLogs ? 'Loading persisted logs...' : 'No persisted logs yet'}</strong>
+            </div>
+          ) : (
+            persistedRows.map((row) => (
+              <div key={row.id} className="ag-timeline-item">
+                <span className="ag-timeline-time">{formatRelative(row.ts)}</span>
+                <span className="ag-kind-badge">{row.kind}</span>
+                <div className="ag-timeline-content">
+                  <div className="ag-timeline-title">[{row.project}] {row.payload}</div>
+                </div>
+              </div>
+            ))
+          )}
+          {nextCursor && (
+            <button
+              type="button"
+              className="ag-btn"
+              disabled={loadingLogs}
+              onClick={() => void loadPersistedLogs(false)}
+            >
+              {loadingLogs ? 'Loading...' : 'Load more'}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="ag-timeline-list">
         {filtered.length === 0 ? (
           <div className="ag-empty-card">
             <strong>No timeline events yet</strong>
@@ -121,7 +215,8 @@ export function AgentTimeline({ agents, timeline, settings }: Props) {
             </div>
           ))
         )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,9 +1,11 @@
 import type {
+  ActivityLogsPage,
   DeltaPanelEvent,
   DiffPayload,
   PluginSettings,
   TreeNode,
   TreeScanMeta,
+  UsageSummaryPayload,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
 
@@ -17,6 +19,19 @@ export type TransportClient = {
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }>;
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }>;
+  getUsageSummary(): Promise<UsageSummaryPayload | null>;
+  queryActivityLogs(input?: {
+    project?: string;
+    cursorTs?: number;
+    cursorId?: number;
+    limit?: number;
+  }): Promise<ActivityLogsPage>;
+  switchDataDir(dataDir: string, migrate: boolean): Promise<{
+    ok: boolean;
+    dataDir: string;
+    warning?: string | null;
+    error?: string;
+  }>;
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void;
   onWorkspaceSwitched(handler: (snap: WorkspaceSnapshot) => void): () => void;
   onTheme(handler: (colorScheme: 'dark' | 'light') => void): () => void;
@@ -57,6 +72,28 @@ class OrcaTransport implements TransportClient {
 
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }> {
     return window.orca.plugin.request('revertFile', { path: relPath });
+  }
+
+  getUsageSummary(): Promise<UsageSummaryPayload | null> {
+    return window.orca.plugin.request('getUsageSummary');
+  }
+
+  queryActivityLogs(input: {
+    project?: string;
+    cursorTs?: number;
+    cursorId?: number;
+    limit?: number;
+  } = {}): Promise<ActivityLogsPage> {
+    return window.orca.plugin.request('queryActivityLogs', input);
+  }
+
+  switchDataDir(dataDir: string, migrate: boolean): Promise<{
+    ok: boolean;
+    dataDir: string;
+    warning?: string | null;
+    error?: string;
+  }> {
+    return window.orca.plugin.request('switchDataDir', { dataDir, migrate });
   }
 
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void {

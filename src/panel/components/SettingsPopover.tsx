@@ -4,13 +4,80 @@ import { playChime } from '../utils/sound.ts';
 
 type Props = {
   settings: PluginSettings;
+  currentDataDir?: string;
   onUpdateSettings: (partial: Partial<PluginSettings>) => Promise<void>;
+  onSwitchDataDir?: (
+    dataDir: string,
+    migrate: boolean
+  ) => Promise<{ ok: boolean; dataDir: string; warning?: string | null; error?: string }>;
 };
 
-export function SettingsPopover({ settings, onUpdateSettings }: Props) {
+const SYNC_HINTS = ['onedrive', 'dropbox', 'icloud', 'mobile documents'];
+
+export function SettingsPopover({
+  settings,
+  currentDataDir,
+  onUpdateSettings,
+  onSwitchDataDir,
+}: Props) {
   const [open, setOpen] = useState(false);
   const [newPattern, setNewPattern] = useState('');
+  const [dataDirInput, setDataDirInput] = useState(settings.dataDir ?? currentDataDir ?? '');
+  const [migrateDb, setMigrateDb] = useState(true);
+  const [dirStatus, setDirStatus] = useState<string | null>(null);
+  const [dailyBudget, setDailyBudget] = useState(
+    settings.dailyBudgetUsd != null ? String(settings.dailyBudgetUsd) : ''
+  );
+  const [monthlyBudget, setMonthlyBudget] = useState(
+    settings.monthlyBudgetUsd != null ? String(settings.monthlyBudgetUsd) : ''
+  );
+  const [ratesJson, setRatesJson] = useState(
+    settings.customModelRates && Object.keys(settings.customModelRates).length > 0
+      ? JSON.stringify(settings.customModelRates)
+      : ''
+  );
   const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setDataDirInput(settings.dataDir ?? currentDataDir ?? '');
+  }, [settings.dataDir, currentDataDir]);
+
+  const syncWarning = SYNC_HINTS.some((s) => dataDirInput.toLowerCase().includes(s))
+    ? 'Cloud-synced folder detected (OneDrive/Dropbox/iCloud). Syncing SQLite WAL files may cause DB corruption.'
+    : null;
+
+  const handleApplyDataDir = async () => {
+    if (!onSwitchDataDir || !dataDirInput.trim()) return;
+    setDirStatus('Switching...');
+    const res = await onSwitchDataDir(dataDirInput.trim(), migrateDb);
+    if (res.ok) {
+      setDirStatus(res.warning ? `Saved (${res.warning})` : 'Data folder updated.');
+    } else {
+      setDirStatus(res.error || 'Failed to switch data folder.');
+    }
+  };
+
+  const handleSaveBudgets = () => {
+    const d = dailyBudget.trim() ? Number.parseFloat(dailyBudget) : null;
+    const m = monthlyBudget.trim() ? Number.parseFloat(monthlyBudget) : null;
+    let parsedRates = settings.customModelRates ?? {};
+    if (ratesJson.trim()) {
+      try {
+        parsedRates = JSON.parse(ratesJson) as NonNullable<PluginSettings['customModelRates']>;
+      } catch {
+        setDirStatus('Invalid JSON in custom model rates.');
+        return;
+      }
+    } else {
+      parsedRates = {};
+    }
+    void onUpdateSettings({
+      dailyBudgetUsd: d !== null && Number.isFinite(d) ? d : null,
+      monthlyBudgetUsd: m !== null && Number.isFinite(m) ? m : null,
+      customModelRates: parsedRates,
+    });
+    setDirStatus('Billing settings saved.');
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -264,6 +331,68 @@ export function SettingsPopover({ settings, onUpdateSettings }: Props) {
                 Add
               </button>
             </div>
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Local Storage &amp; API Billing</div>
+            <div className="ag-guarded-add">
+              <input
+                type="text"
+                className="ag-tree-filter"
+                placeholder="Data directory path"
+                aria-label="Data directory path"
+                value={dataDirInput}
+                onChange={(e) => setDataDirInput(e.target.value)}
+              />
+              {onSwitchDataDir && (
+                <button type="button" className="ag-btn" onClick={() => void handleApplyDataDir()}>
+                  Apply
+                </button>
+              )}
+            </div>
+            <label className="ag-settings-toggle">
+              <input
+                type="checkbox"
+                checked={migrateDb}
+                onChange={(e) => setMigrateDb(e.target.checked)}
+              />
+              <span>Migrate existing DB</span>
+            </label>
+            {syncWarning && <div className="ag-settings-hint">{syncWarning}</div>}
+            <div className="ag-guarded-add" style={{ marginTop: 6 }}>
+              <input
+                type="number"
+                step="0.5"
+                className="ag-tree-filter"
+                placeholder="Daily USD limit"
+                aria-label="Daily USD limit"
+                value={dailyBudget}
+                onChange={(e) => setDailyBudget(e.target.value)}
+              />
+              <input
+                type="number"
+                step="1"
+                className="ag-tree-filter"
+                placeholder="Monthly USD limit"
+                aria-label="Monthly USD limit"
+                value={monthlyBudget}
+                onChange={(e) => setMonthlyBudget(e.target.value)}
+              />
+            </div>
+            <div className="ag-guarded-add" style={{ marginTop: 6 }}>
+              <input
+                type="text"
+                className="ag-tree-filter"
+                placeholder='Rates JSON e.g. {"claude-sonnet":{"input":2,"output":10}}'
+                aria-label="Custom model rates JSON"
+                value={ratesJson}
+                onChange={(e) => setRatesJson(e.target.value)}
+              />
+              <button type="button" className="ag-btn" onClick={handleSaveBudgets}>
+                Save
+              </button>
+            </div>
+            {dirStatus && <div className="ag-settings-hint">{dirStatus}</div>}
           </div>
         </div>
       )}

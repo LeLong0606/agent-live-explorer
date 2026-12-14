@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "agent-live-explorer",
   "name": "Agent Live Explorer",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Real-time file explorer, live diff, and multi-agent monitor for Antigravity, Claude Code, and Codex CLI in Orca.",
   "engines": {
     "orca": ">=1.4.291"

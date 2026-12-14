@@ -62,7 +62,8 @@ export class SubagentRegistry {
 
   constructor(
     private readonly idleTimeoutMs = 8000,
-    private readonly onChange?: () => void
+    private readonly onChange?: () => void,
+    private readonly onTimelinePersist?: (ev: TimelineEvent) => void
   ) {}
 
   ensureAgent(
@@ -354,10 +355,11 @@ export class SubagentRegistry {
     });
   }
 
-  recordTimelineEvent(ev: Omit<TimelineEvent, 'id'>): void {
-    this.timelineCounter += 1;
+  recordTimelineEvent(ev: Omit<TimelineEvent, 'id'>, explicitId?: string): void {
+    const id = explicitId || `tl-${ev.agentId}-${ev.kind}-${ev.timestamp}-${++this.timelineCounter}`;
+    if (this.timeline.some((t) => t.id === id)) return;
     const item: TimelineEvent = {
-      id: `tl-${this.timelineCounter}`,
+      id,
       timestamp: ev.timestamp,
       agentId: ev.agentId,
       agentRole: ev.agentRole,
@@ -371,6 +373,32 @@ export class SubagentRegistry {
     if (this.timeline.length > MAX_TIMELINE_EVENTS) {
       this.timeline.length = MAX_TIMELINE_EVENTS;
     }
+    this.onTimelinePersist?.(item);
+  }
+
+  hydrateAgents(agents: AgentInfo[]): void {
+    for (const ag of agents) {
+      if (this.agents.has(ag.id)) continue;
+      this.agents.set(ag.id, {
+        ...ag,
+        status: 'idle',
+        activeFile: undefined,
+        activeAction: undefined,
+      });
+    }
+    this.onChange?.();
+  }
+
+  hydrateTimeline(events: TimelineEvent[]): void {
+    for (const ev of events) {
+      if (!ev.id || this.timeline.some((t) => t.id === ev.id)) continue;
+      this.timeline.push(ev);
+    }
+    this.timeline.sort((a, b) => b.timestamp - a.timestamp);
+    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
+      this.timeline.length = MAX_TIMELINE_EVENTS;
+    }
+    this.onChange?.();
   }
 
   getTokenMetrics(): TokenMetrics {

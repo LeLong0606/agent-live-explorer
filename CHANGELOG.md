@@ -5,6 +5,17 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-14
+
+### Added
+- **Local SQLite Storage & 4-Bucket API Billing (`crates/ale-core/src/db.rs`, `pricing.rs`):** Embedded `rusqlite` (`bundled`) in WAL mode with 50/500ms batched writes, in-memory rollup cache, 90-day retention, idempotent `usage_events`, 4-bucket Claude/OpenAI/Gemini cost calculation (+ >200k long-context tier), custom company rate overrides, and daily/monthly USD budget alerts in `TokenRibbon`.
+- **Persisted Agents, Timeline & Commands + Reinstall-Safe Path (`src/worker/data-dir.ts`):** Stores and hydrates Agents (`idle`), all 4 Timeline event kinds, and Commands across Orca restarts; defaults to `~/.orca/plugin-data/agent-live-explorer/` with a `data-dir.json` pointer file so reinstalls/upgrades never lose data, plus sync-folder warnings (`OneDrive`/`Dropbox`/`iCloud`).
+- **Read-Only `ale-core query` CLI (`crates/ale-core/src/main.rs`):** Fast read-only WAL subcommand (`--kind commands|timeline|agents|summary --project --limit --since --data-dir`) outputting compact 1-line JSON for AI agents.
+- **Hardened Secret Redaction (`crates/ale-core/src/redact.rs`):** Masks `sk-`, `ghp_`, `gho_`, `github_pat_`, `AIza`, `AKIA`, `xoxb-`, `eyJ`, `Bearer`/`Authorization:`, CLI flags (`--token`, `--password`, `--api-key`), `KEY=VAL`, and URL credentials before disk writes.
+
+### Fixed
+- **Responsive Panel Layout (`src/panel/styles/activity.css`):** Added `flex-wrap`, `auto-fit` agent cards, single-line ellipsis model pills with hover tooltips, and viewport-clamped scrollable `SettingsPopover` down to 260px width.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

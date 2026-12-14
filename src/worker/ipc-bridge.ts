@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker';
 import type {
+  ActivityLogsPage,
   AgentInfo,
   CommandWindowEntry,
   DeltaPanelEvent,
@@ -10,6 +11,7 @@ import type {
   TokenMetrics,
   TreeNode,
   TreeScanMeta,
+  UsageSummaryPayload,
   WorkspaceSnapshot,
 } from '../shared/types.ts';
 import type { DiffEngine } from './diff-engine.ts';
@@ -40,6 +42,17 @@ export type IpcBridgeDeps = {
   clearCompletedCommands: () => void;
   openInEditor?: (relPath: string) => Promise<{ opened: boolean; error?: string }>;
   revertFile?: (relPath: string) => Promise<{ reverted: boolean; error?: string }>;
+  getUsageSummary?: () => Promise<UsageSummaryPayload | null>;
+  queryActivityLogs?: (input: {
+    project?: string;
+    cursorTs?: number;
+    cursorId?: number;
+    limit?: number;
+  }) => Promise<ActivityLogsPage>;
+  switchDataDir?: (input: {
+    dataDir: string;
+    migrate: boolean;
+  }) => Promise<{ ok: boolean; dataDir: string; warning?: string | null; error?: string }>;
   coalesceMs?: number;
 };
 
@@ -188,6 +201,31 @@ export class IpcBridge {
           this.scheduleDelta(true);
         }
         return res;
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('getUsageSummary', async () => {
+        if (!this.deps.getUsageSummary) return null;
+        return this.deps.getUsageSummary();
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('queryActivityLogs', async (input) => {
+        if (!this.deps.queryActivityLogs) {
+          return { rows: [], nextCursor: null };
+        }
+        return this.deps.queryActivityLogs(input ?? {});
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('switchDataDir', async (input) => {
+        if (!this.deps.switchDataDir) {
+          return { ok: false, dataDir: input.dataDir, error: 'Not supported' };
+        }
+        return this.deps.switchDataDir(input);
       })
     );
   }

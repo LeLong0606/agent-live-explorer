@@ -8,15 +8,17 @@ import {
   type AgentInfo,
   type PluginSettings,
   type TokenMetrics,
+  type UsageSummaryPayload,
 } from '../../shared/types.ts';
 
 type Props = {
   metrics: TokenMetrics;
   agents: AgentInfo[];
   settings: PluginSettings;
+  usageSummary?: UsageSummaryPayload | null;
 };
 
-export function TokenRibbon({ metrics, agents, settings }: Props) {
+export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) {
   const working = agents.filter((a) => a.status === 'working');
   const leadAgent = working[0] ?? agents[0];
   const activeModel =
@@ -94,6 +96,24 @@ export function TokenRibbon({ metrics, agents, settings }: Props) {
         <span className="ag-metric-label">Turns</span>
         <span className="ag-metric-val">{metrics.totalTurns}</span>
       </div>
+
+      {usageSummary && (
+        <div
+          className={`ag-metric-chip ${
+            (settings.dailyBudgetUsd != null && usageSummary.today.costUsd > settings.dailyBudgetUsd) ||
+            (settings.monthlyBudgetUsd != null && usageSummary.month.costUsd > settings.monthlyBudgetUsd)
+              ? 'ctx-high'
+              : ''
+          }`}
+          title={`Today: $${usageSummary.today.costUsd.toFixed(4)} · Month: $${usageSummary.month.costUsd.toFixed(4)}\nDB: ${usageSummary.dataDir}`}
+        >
+          <span className="ag-metric-label">Cost</span>
+          <span className="ag-metric-val">
+            ${usageSummary.today.costUsd.toFixed(2)}
+            <span className="ag-metric-denom">/${usageSummary.month.costUsd.toFixed(2)}m</span>
+          </span>
+        </div>
+      )}
 
       {leadAgent?.lastThinking && (
         <div className="ag-thinking-ticker" title={leadAgent.lastThinking}>

@@ -29,3 +29,18 @@ fn ping_and_eof_exit() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn cli_query_on_missing_db_returns_empty_json() {
+    let bin = env!("CARGO_BIN_EXE_ale-core");
+    let dir = std::env::temp_dir().join(format!("ale-core-cli-test-{}", std::process::id()));
+    let out = Command::new(bin)
+        .args(["query", "--kind", "commands", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run ale-core query");
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["rows"], serde_json::json!([]));
+}

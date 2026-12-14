@@ -177,6 +177,45 @@ export type GitFileChange = {
 
 export type ContextWarnMode = 'auto' | 'manual';
 
+export type CustomModelRate = {
+  input: number;
+  output: number;
+  cacheWrite?: number;
+  cacheRead?: number;
+};
+
+export type RollupBucket = {
+  tokensIn: number;
+  tokensOut: number;
+  cacheWrite: number;
+  cacheRead: number;
+  costUsd: number;
+};
+
+export type UsageSummaryPayload = {
+  dataDir: string;
+  todayDay: string;
+  monthPrefix: string;
+  today: RollupBucket;
+  month: RollupBucket;
+  byProject: Record<string, RollupBucket>;
+};
+
+export type ActivityLogRow = {
+  id: number;
+  sessionId: string;
+  project: string;
+  kind: string;
+  day: string;
+  ts: number;
+  payload: string;
+};
+
+export type ActivityLogsPage = {
+  rows: ActivityLogRow[];
+  nextCursor: [number, number] | null;
+};
+
 export type PluginSettings = {
   guardedPaths: string[];
   autoExpandActiveFolders: boolean;
@@ -187,6 +226,10 @@ export type PluginSettings = {
   contextWarnTokens: number;
   customContextMaxTokens: number | null;
   enabledProviders: EnabledProviders;
+  dataDir?: string;
+  dailyBudgetUsd?: number | null;
+  monthlyBudgetUsd?: number | null;
+  customModelRates?: Record<string, CustomModelRate>;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -203,6 +246,9 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
     claudeCode: true,
     codex: true,
   },
+  dailyBudgetUsd: null,
+  monthlyBudgetUsd: null,
+  customModelRates: {},
 };
 
 export type WorkspaceSnapshot = {
@@ -277,6 +323,18 @@ declare module 'orca' {
     revertFile: {
       input: { path: string };
       output: { reverted: boolean; error?: string };
+    };
+    getUsageSummary: {
+      input: undefined;
+      output: UsageSummaryPayload | null;
+    };
+    queryActivityLogs: {
+      input: { project?: string; cursorTs?: number; cursorId?: number; limit?: number };
+      output: ActivityLogsPage;
+    };
+    switchDataDir: {
+      input: { dataDir: string; migrate: boolean };
+      output: { ok: boolean; dataDir: string; warning?: string | null; error?: string };
     };
   }
 

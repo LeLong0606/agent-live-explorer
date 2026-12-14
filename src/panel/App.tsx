@@ -12,6 +12,7 @@ import {
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
+  type UsageSummaryPayload,
   type WorkspaceSnapshot,
 } from '../shared/types.ts';
 import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
@@ -61,6 +62,7 @@ export function App() {
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
+  const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
   const settingsRef = useRef(settings);
@@ -328,6 +330,26 @@ export function App() {
     };
   }, [applySnapshot, setTreeFromWorker, transport]);
 
+  useEffect(() => {
+    void transport.getUsageSummary().then((s) => {
+      if (s) setUsageSummary(s);
+    }).catch(() => {});
+  }, [transport, tokenMetrics.totalTurns]);
+
+  const handleSwitchDataDir = useCallback(
+    async (dataDir: string, migrate: boolean) => {
+      const res = await transport.switchDataDir(dataDir, migrate);
+      if (res.ok) {
+        setSettings((prev) => ({ ...prev, dataDir: res.dataDir }));
+        void transport.getUsageSummary().then((s) => {
+          if (s) setUsageSummary(s);
+        }).catch(() => {});
+      }
+      return res;
+    },
+    [transport]
+  );
+
   const handleOpenFile = (relPath: string) => {
     setSelectedPath(relPath);
     void transport.openInEditor(relPath);
@@ -424,7 +446,12 @@ export function App() {
             </button>
           </div>
 
-          <SettingsPopover settings={settings} onUpdateSettings={handleUpdateSettings} />
+          <SettingsPopover
+            settings={settings}
+            currentDataDir={usageSummary?.dataDir}
+            onUpdateSettings={handleUpdateSettings}
+            onSwitchDataDir={handleSwitchDataDir}
+          />
 
           <span
             className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'active' : ''}`}
@@ -439,6 +466,7 @@ export function App() {
         metrics={tokenMetrics}
         agents={agents}
         settings={settings}
+        usageSummary={usageSummary}
       />
 
       {activeTab === 'files' ? (
@@ -487,7 +515,15 @@ export function App() {
         </div>
       ) : (
         <div className="ag-timeline-wrap ag-tab-panel">
-          <AgentTimeline agents={agents} timeline={timeline} settings={settings} />
+          <AgentTimeline
+            agents={agents}
+            timeline={timeline}
+            settings={settings}
+            usageSummary={usageSummary}
+            onQueryLogs={(cursorTs, cursorId) =>
+              transport.queryActivityLogs({ cursorTs, cursorId, limit: 50 })
+            }
+          />
         </div>
       )}
     </div>

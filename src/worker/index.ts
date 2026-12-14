@@ -8,7 +8,9 @@ import {
 } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
+  type AgentInfo,
   type AgentProvider,
+  type CommandWindowEntry,
   type GitFileChange,
   type NormalizedToolEvent,
   type PluginSettings,
@@ -22,6 +24,12 @@ import { OrcaHookAdapter } from './adapters/orca-hook-adapter.ts';
 import { TranscriptTailer } from './adapters/transcript-tailer.ts';
 import { CommandStore } from './command-store.ts';
 import { CoreClient } from './core-client.ts';
+import {
+  detectSyncFolderWarning,
+  getDefaultDataDir,
+  resolveInitialDataDir,
+  writeDataDirPointer,
+} from './data-dir.ts';
 import { DiffEngine } from './diff-engine.ts';
 import { openFileInOrca, revertWorkspaceFile } from './file-actions.ts';
 import { readGitChanges } from './git-changes.ts';
@@ -105,6 +113,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           codex: typeof ep.codex === 'boolean' ? ep.codex : true,
         };
       }
+      if (typeof obj.dataDir === 'string' && obj.dataDir.trim()) {
+        settings.dataDir = obj.dataDir;
+      }
+      if (typeof obj.dailyBudgetUsd === 'number' && Number.isFinite(obj.dailyBudgetUsd)) {
+        settings.dailyBudgetUsd = obj.dailyBudgetUsd;
+      }
+      if (typeof obj.monthlyBudgetUsd === 'number' && Number.isFinite(obj.monthlyBudgetUsd)) {
+        settings.monthlyBudgetUsd = obj.monthlyBudgetUsd;
+      }
+      if (obj.customModelRates && typeof obj.customModelRates === 'object' && !Array.isArray(obj.customModelRates)) {
+        settings.customModelRates = obj.customModelRates as PluginSettings['customModelRates'];
+      }
     }
   } catch {
     // Use default settings
@@ -114,6 +134,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const coreClient = new CoreClient(pluginRoot);
   const coreReady = await coreClient.start();
   orca.log(`[agent-live-explorer] ale-core ${coreReady ? 'active' : 'unavailable, using JS fallback'}`);
+
+  let activeDataDir = resolveInitialDataDir(settings.dataDir);
+  if (coreReady) {
+    try {
+      await coreClient.request('db_init', { dataDir: activeDataDir });
+    } catch (err) {
+      orca.log(`[agent-live-explorer] db_init failed: ${String(err)}`);
+    }
+  }
 
   const diffEngine = new DiffEngine();
   if (coreReady) {
@@ -125,16 +154,111 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   smartNotifier.updateSettings(settings);
   let ipcBridge: IpcBridge | null = null;
 
-  const subagentRegistry = new SubagentRegistry(8000, () => {
-    ipcBridge?.scheduleDelta(false);
-    syncStatusBar();
-    const metrics = subagentRegistry.getTokenMetrics();
-    void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
-  });
+  const subagentRegistry = new SubagentRegistry(
+    8000,
+    () => {
+      ipcBridge?.scheduleDelta(false);
+      syncStatusBar();
+      const metrics = subagentRegistry.getTokenMetrics();
+      void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
 
-  const commandStore = new CommandStore(30000, () => {
-    ipcBridge?.scheduleDelta(false);
-  });
+      if (coreClient.isReady()) {
+        const nowMs = Date.now();
+        const dayStr = new Date(nowMs).toISOString().slice(0, 10);
+        const proj = workspaceName || workspaceRoot || 'default';
+        for (const ag of subagentRegistry.getAgents()) {
+          void coreClient
+            .request('upsert_agent', {
+              id: ag.id,
+              project: proj,
+              role: ag.role,
+              typeName: ag.typeName,
+              provider: ag.provider ?? '',
+              model: ag.model ?? '',
+              color: ag.color,
+              isMain: ag.isMain,
+              status: ag.status,
+              startedAt: ag.startedAt,
+              updatedAt: ag.lastActivityAt,
+              turns: ag.turns,
+              filesTouched: ag.filesTouched,
+              inputTokens: ag.inputTokens,
+              outputTokens: ag.outputTokens,
+              cacheReadTokens: ag.cacheReadTokens,
+              lastThinking: ag.lastThinking ?? '',
+            })
+            .catch(() => {});
+
+          if (ag.turns <= 0 || (ag.inputTokens <= 0 && ag.outputTokens <= 0 && ag.cacheReadTokens <= 0)) {
+            continue;
+          }
+          void coreClient
+            .request('record_usage', {
+              sessionId: ag.id,
+              requestId: `turn-${ag.turns}`,
+              messageId: `ag-${ag.id}-t${ag.turns}`,
+              project: proj,
+              model: ag.model || metrics.activeModel || 'claude-sonnet',
+              day: dayStr,
+              ts: nowMs,
+              tokensIn: ag.inputTokens,
+              tokensOut: ag.outputTokens,
+              cacheWrite5m: 0,
+              cacheWrite1h: 0,
+              cacheRead: ag.cacheReadTokens,
+              customRates: settings.customModelRates ?? {},
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    (ev) => {
+      if (!coreClient.isReady()) return;
+      const proj = workspaceName || workspaceRoot || 'default';
+      const dayStr = new Date(ev.timestamp).toISOString().slice(0, 10);
+      void coreClient
+        .request('record_log', {
+          sessionId: ev.agentId,
+          project: proj,
+          kind: ev.kind,
+          day: dayStr,
+          ts: ev.timestamp,
+          payload: ev.title,
+          agentId: ev.agentId,
+          agentRole: ev.agentRole,
+          agentColor: ev.agentColor,
+          title: ev.title,
+          detail: ev.detail ?? '',
+        })
+        .catch(() => {});
+    }
+  );
+
+  const commandStore = new CommandStore(
+    30000,
+    () => {
+      ipcBridge?.scheduleDelta(false);
+    },
+    (cmd) => {
+      if (!coreClient.isReady()) return;
+      const proj = workspaceName || workspaceRoot || 'default';
+      void coreClient
+        .request('upsert_command', {
+          id: cmd.id,
+          sessionId: cmd.agentId,
+          agentId: cmd.agentId,
+          project: proj,
+          commandLine: cmd.commandLine,
+          toolSummary: cmd.toolSummary,
+          status: cmd.status,
+          exitCode: cmd.exitCode,
+          outputPreview: cmd.outputPreview,
+          startedAt: cmd.startedAt,
+          finishedAt: cmd.finishedAt,
+        })
+        .catch(() => {});
+    }
+  );
 
   const stateMachine = new FileStateMachine({
     settings,
@@ -240,6 +364,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     if (ev.action !== 'reading') {
       scheduleGitRefresh();
+    }
+    if (coreClient.isReady() && ev.kind !== 'tool_start') {
+      const nowMs = ev.timestamp || Date.now();
+      const dayStr = new Date(nowMs).toISOString().slice(0, 10);
+      const proj = workspaceName || workspaceRoot || 'default';
+      void coreClient
+        .request('record_log', {
+          sessionId: ev.agentId || 'main',
+          project: proj,
+          kind: `${ev.source}:${ev.toolName}`,
+          day: dayStr,
+          ts: nowMs,
+          payload: `${ev.action} ${ev.relPath}`,
+        })
+        .catch(() => {});
     }
   };
 
@@ -443,6 +582,53 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       return res;
     },
+    getUsageSummary: async () => {
+      if (!coreClient.isReady()) return null;
+      try {
+        return await coreClient.request('query_summary', {});
+      } catch {
+        return null;
+      }
+    },
+    queryActivityLogs: async (input) => {
+      if (!coreClient.isReady()) return { rows: [], nextCursor: null };
+      try {
+        return await coreClient.request('query_logs', {
+          project: input.project ?? '',
+          cursorTs: input.cursorTs,
+          cursorId: input.cursorId,
+          limit: input.limit ?? 50,
+        });
+      } catch {
+        return { rows: [], nextCursor: null };
+      }
+    },
+    switchDataDir: async ({ dataDir, migrate }) => {
+      const target = dataDir.trim();
+      if (!target) return { ok: false, dataDir: activeDataDir, error: 'Empty data directory' };
+      const warning = detectSyncFolderWarning(target);
+      if (coreClient.isReady()) {
+        try {
+          await coreClient.request('switch_data_dir', { dataDir: target, migrate });
+        } catch (err) {
+          return {
+            ok: false,
+            dataDir: activeDataDir,
+            warning,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      activeDataDir = target;
+      settings = { ...settings, dataDir: target };
+      writeDataDirPointer(target);
+      try {
+        await orca.storage.set(SETTINGS_STORAGE_KEY, settings as unknown as JsonValue);
+      } catch {
+        // Ignore storage write failure
+      }
+      return { ok: true, dataDir: target, warning };
+    },
   });
 
   ipcBridge.registerHandlers();
@@ -483,6 +669,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         diffEngine.clearRevealed();
         gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
+
+        // Hydrate persisted Agents, Commands, and Timeline before live tailers run
+        if (coreClient.isReady() && workspaceRoot) {
+          const proj = workspaceName || workspaceRoot;
+          try {
+            const [agRes, cmdRes, logRes] = await Promise.all([
+              coreClient.request<{ rows?: AgentInfo[] }>('query_agents', { project: proj, limit: 30 }),
+              coreClient.request<{ rows?: CommandWindowEntry[] }>('query_commands', { project: proj, limit: 30 }),
+              coreClient.request<{ rows?: Array<{ id: number; kind: string; ts: number; payload: string; agentId: string; agentRole: string; agentColor: string; title: string; detail: string }> }>('query_logs', { project: proj, limit: 50 }),
+            ]);
+            if (Array.isArray(agRes?.rows)) {
+              subagentRegistry.hydrateAgents(agRes.rows);
+            }
+            if (Array.isArray(cmdRes?.rows)) {
+              commandStore.hydrateCommands(cmdRes.rows);
+            }
+            if (Array.isArray(logRes?.rows)) {
+              const tl = logRes.rows
+                .filter((r) => r.kind === 'file' || r.kind === 'tool' || r.kind === 'thinking' || r.kind === 'status')
+                .map((r) => ({
+                  id: `db-${r.id}`,
+                  timestamp: r.ts,
+                  agentId: r.agentId || 'main',
+                  agentRole: r.agentRole || 'Agent',
+                  agentColor: r.agentColor || '#f59e0b',
+                  kind: r.kind as 'file' | 'tool' | 'thinking' | 'status',
+                  title: r.title || r.payload,
+                  ...(r.detail ? { detail: r.detail } : {}),
+                }));
+              subagentRegistry.hydrateTimeline(tl);
+            }
+          } catch {
+            // Non-fatal hydration failure
+          }
+        }
+
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
           claudeTailer.hydrateForWorkspace(workspaceRoot),

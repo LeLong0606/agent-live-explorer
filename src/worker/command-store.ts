@@ -34,7 +34,8 @@ export class CommandStore {
 
   constructor(
     private readonly safetyTimeoutMs = 30000,
-    private readonly onChange?: () => void
+    private readonly onChange?: () => void,
+    private readonly onPersist?: (entry: CommandWindowEntry) => void
   ) {}
 
   startCommand(params: {
@@ -73,6 +74,7 @@ export class CommandStore {
     this.safetyTimers.set(id, timer);
 
     this.onChange?.();
+    this.onPersist?.({ ...entry });
     return { ...entry };
   }
 
@@ -99,6 +101,7 @@ export class CommandStore {
     entry.outputPreview = truncateOutput(redactSecrets(rawOutput));
     entry.finishedAt = Date.now();
     this.onChange?.();
+    this.onPersist?.({ ...entry });
   }
 
   clearCompleted(): void {
@@ -109,6 +112,21 @@ export class CommandStore {
         changed = true;
       }
     }
+    if (changed) this.onChange?.();
+  }
+
+  hydrateCommands(entries: CommandWindowEntry[]): void {
+    let changed = false;
+    for (const raw of entries) {
+      if (this.commands.has(raw.id)) continue;
+      this.commands.set(raw.id, {
+        ...raw,
+        status: raw.status === 'running' ? 'done' : raw.status,
+        finishedAt: raw.finishedAt ?? raw.startedAt,
+      });
+      changed = true;
+    }
+    this.trimToMax();
     if (changed) this.onChange?.();
   }
 

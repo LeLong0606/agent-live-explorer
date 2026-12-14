@@ -1,6 +1,6 @@
 [package]
 name = "ale-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 
 [dependencies]
@@ -10,6 +10,7 @@ gix = { version = "0.70", default-features = false, features = ["status", "index
 ignore = "0.4"
 notify = "8.0"
 notify-debouncer-mini = "0.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2"
