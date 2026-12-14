@@ -5,6 +5,14 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-14
+
+### Changed
+- **Lazy workspace tree:** the worker now reads only the root level on startup; folders load one level at a time when expanded (`expandDir` IPC, `readDirectoryChildren`). The old 4,000-node / depth-10 / 1.5s scan budget is gone, so large repos are no longer truncated. Active and Git-changed files are still injected with their ancestor folders.
+
+### Added
+- **Expanded language support:** shared `detectLanguage` map (`src/shared/languages.ts`) covering ~50 extensions and special filenames (Dockerfile, Makefile, .env...), with on-demand Shiki grammar loading.
+
 ## [0.6.2] - 2026-12-13
 
 ### Added

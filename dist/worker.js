@@ -3133,9 +3133,6 @@ var IGNORED_DIR_NAMES = /* @__PURE__ */ new Set([
   ".parcel-cache",
   ".yarn"
 ]);
-var DEFAULT_MAX_TREE_NODES = 4e3;
-var DEFAULT_MAX_SCAN_DEPTH = 10;
-var DEFAULT_MAX_SCAN_MS = 1500;
 var MAX_GITIGNORE_BYTES = 64 * 1024;
 async function loadRootGitignoreDirs(workspaceRoot) {
   const ignored = /* @__PURE__ */ new Set();
@@ -3170,20 +3167,39 @@ function getFsErrorInfo(err) {
   }
   return { message: String(err) };
 }
-async function buildWorkspaceTreeDetailed(workspaceRoot, opts = {}) {
-  if (!workspaceRoot) {
-    return {
-      nodes: [],
-      meta: { truncated: false, scannedCount: 0 }
-    };
+async function readDirectoryChildren(workspaceRoot, relDir) {
+  const normalized = relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const rootAbs = path5.resolve(workspaceRoot);
+  const absDir = path5.resolve(rootAbs, normalized);
+  const rel = path5.relative(rootAbs, absDir);
+  if (rel.startsWith("..") || path5.isAbsolute(rel)) {
+    throw new Error("Path outside workspace");
   }
-  const maxNodes = opts.maxNodes ?? DEFAULT_MAX_TREE_NODES;
-  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_SCAN_DEPTH;
-  const maxMs = opts.maxMs ?? DEFAULT_MAX_SCAN_MS;
-  const startedAt = Date.now();
-  let rootEntries;
+  const entries = await fs5.readdir(absDir, { withFileTypes: true });
+  const gitignoreDirs = await loadRootGitignoreDirs(rootAbs);
+  const depth = normalized ? normalized.split("/").length : 0;
+  const nodes = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (IGNORED_DIR_NAMES.has(entry.name)) continue;
+    if (entry.isDirectory() && gitignoreDirs.has(entry.name)) continue;
+    const relPath = normalized ? `${normalized}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      nodes.push({ name: entry.name, relPath, kind: "dir", depth, children: [], loaded: false });
+    } else if (entry.isFile()) {
+      nodes.push({ name: entry.name, relPath, kind: "file", depth });
+    }
+  }
+  nodes.sort(compareTreeNodes);
+  return nodes;
+}
+async function buildWorkspaceTreeDetailed(workspaceRoot) {
+  if (!workspaceRoot) {
+    return { nodes: [], meta: { truncated: false, scannedCount: 0 } };
+  }
   try {
-    rootEntries = await fs5.readdir(workspaceRoot, { withFileTypes: true });
+    const nodes = await readDirectoryChildren(workspaceRoot, "");
+    return { nodes, meta: { truncated: false, scannedCount: nodes.length } };
   } catch (err) {
     const info = getFsErrorInfo(err);
     return {
@@ -3196,92 +3212,6 @@ async function buildWorkspaceTreeDetailed(workspaceRoot, opts = {}) {
       }
     };
   }
-  const gitignoreDirs = await loadRootGitignoreDirs(workspaceRoot);
-  const rootNodes = [];
-  let scannedCount = 0;
-  let truncated = false;
-  const queue = [
-    {
-      absPath: workspaceRoot,
-      relBase: "",
-      depth: 0,
-      targetList: rootNodes,
-      prefetchedEntries: rootEntries
-    }
-  ];
-  let head = 0;
-  while (head < queue.length) {
-    if (scannedCount >= maxNodes) {
-      truncated = true;
-      break;
-    }
-    if (head > 0 && Date.now() - startedAt >= maxMs) {
-      truncated = true;
-      break;
-    }
-    const item = queue[head++];
-    if (item.depth > maxDepth) continue;
-    let entries;
-    if (item.prefetchedEntries) {
-      entries = item.prefetchedEntries;
-    } else {
-      try {
-        entries = await fs5.readdir(item.absPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-    }
-    const dirs = [];
-    const files = [];
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      if (IGNORED_DIR_NAMES.has(entry.name)) continue;
-      if (entry.isDirectory() && gitignoreDirs.has(entry.name)) continue;
-      const relPath = item.relBase ? `${item.relBase}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        dirs.push({
-          name: entry.name,
-          relPath,
-          kind: "dir",
-          depth: item.depth,
-          children: []
-        });
-      } else if (entry.isFile()) {
-        files.push({
-          name: entry.name,
-          relPath,
-          kind: "file",
-          depth: item.depth
-        });
-      }
-    }
-    dirs.sort((a, b) => a.name.localeCompare(b.name));
-    files.sort((a, b) => a.name.localeCompare(b.name));
-    const combined = [...dirs, ...files];
-    for (const node of combined) {
-      if (scannedCount >= maxNodes) {
-        truncated = true;
-        break;
-      }
-      item.targetList.push(node);
-      scannedCount += 1;
-      if (node.kind === "dir" && item.depth < maxDepth && node.children) {
-        queue.push({
-          absPath: path5.join(item.absPath, node.name),
-          relBase: node.relPath,
-          depth: item.depth + 1,
-          targetList: node.children
-        });
-      }
-    }
-  }
-  return {
-    nodes: rootNodes,
-    meta: {
-      truncated,
-      scannedCount
-    }
-  };
 }
 function injectPathsIntoTree(nodes, extraRelPaths) {
   const pathsToInject = [];
@@ -3314,7 +3244,8 @@ function injectPathsIntoTree(nodes, extraRelPaths) {
           relPath: prefix,
           kind: "dir",
           depth: i,
-          children: []
+          children: [],
+          loaded: false
         };
         currentLevel.push(existing);
         currentLevel.sort(compareTreeNodes);
@@ -4556,6 +4487,104 @@ arrayDiff.join = arrayDiff.removeEmpty = function(value) {
   return value;
 };
 
+// src/shared/languages.ts
+var EXT_TO_LANG = {
+  ".ts": "typescript",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".tsx": "tsx",
+  ".js": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".jsx": "jsx",
+  ".json": "json",
+  ".jsonc": "jsonc",
+  ".json5": "json5",
+  ".css": "css",
+  ".scss": "scss",
+  ".sass": "sass",
+  ".less": "less",
+  ".html": "html",
+  ".htm": "html",
+  ".md": "markdown",
+  ".mdx": "markdown",
+  ".py": "python",
+  ".go": "go",
+  ".rs": "rust",
+  ".yml": "yaml",
+  ".yaml": "yaml",
+  ".sh": "bash",
+  ".bash": "bash",
+  ".zsh": "bash",
+  ".fish": "fish",
+  ".ps1": "powershell",
+  ".bat": "bat",
+  ".cmd": "bat",
+  ".sql": "sql",
+  ".c": "c",
+  ".h": "c",
+  ".cpp": "cpp",
+  ".cc": "cpp",
+  ".hpp": "cpp",
+  ".cs": "csharp",
+  ".java": "java",
+  ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".swift": "swift",
+  ".dart": "dart",
+  ".php": "php",
+  ".rb": "ruby",
+  ".vue": "vue",
+  ".svelte": "svelte",
+  ".astro": "astro",
+  ".xml": "xml",
+  ".svg": "xml",
+  ".toml": "toml",
+  ".ini": "ini",
+  ".cfg": "ini",
+  ".zig": "zig",
+  ".lua": "lua",
+  ".graphql": "graphql",
+  ".gql": "graphql",
+  ".prisma": "prisma",
+  ".proto": "proto",
+  ".tf": "terraform",
+  ".hcl": "hcl",
+  ".r": "r",
+  ".scala": "scala",
+  ".ex": "elixir",
+  ".exs": "elixir",
+  ".erl": "erlang",
+  ".clj": "clojure",
+  ".hs": "haskell",
+  ".ml": "ocaml",
+  ".pl": "perl",
+  ".diff": "diff",
+  ".patch": "diff",
+  ".csv": "csv"
+};
+var NAME_TO_LANG = {
+  dockerfile: "docker",
+  makefile: "make",
+  "cmakelists.txt": "cmake",
+  ".gitignore": "ini",
+  ".dockerignore": "ini",
+  ".env": "dotenv"
+};
+var SUPPORTED_LANGUAGES = Array.from(
+  /* @__PURE__ */ new Set([...Object.values(EXT_TO_LANG), ...Object.values(NAME_TO_LANG)])
+);
+function detectLanguage(relPath) {
+  const normalized = relPath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+  const byName = NAME_TO_LANG[base];
+  if (byName) return byName;
+  if (base.startsWith(".env.")) return "dotenv";
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return "text";
+  return EXT_TO_LANG[base.slice(dot)] ?? "text";
+}
+
 // src/worker/diff-engine.ts
 var execFileAsync = promisify(execFile);
 var MAX_DIFF_FILE_BYTES = 500 * 1024;
@@ -4566,51 +4595,6 @@ function isBinaryBuffer(buf) {
     if (buf[i] === 0) return true;
   }
   return false;
-}
-function detectLanguage(relPath) {
-  const ext = path8.posix.extname(relPath).toLowerCase();
-  switch (ext) {
-    case ".ts":
-    case ".mts":
-    case ".cts":
-      return "typescript";
-    case ".tsx":
-      return "tsx";
-    case ".js":
-    case ".mjs":
-    case ".cjs":
-      return "javascript";
-    case ".jsx":
-      return "jsx";
-    case ".json":
-      return "json";
-    case ".css":
-      return "css";
-    case ".html":
-    case ".htm":
-      return "html";
-    case ".md":
-    case ".mdx":
-      return "markdown";
-    case ".py":
-      return "python";
-    case ".go":
-      return "go";
-    case ".rs":
-      return "rust";
-    case ".yml":
-    case ".yaml":
-      return "yaml";
-    case ".sh":
-    case ".bash":
-      return "bash";
-    case ".ps1":
-      return "powershell";
-    case ".sql":
-      return "sql";
-    default:
-      return "text";
-  }
 }
 function computeFocusedDiff(oldText, newText, contextLines = 10) {
   const changes = diffLines(oldText, newText);
@@ -5022,6 +5006,14 @@ var IpcBridge = class {
           tree: info.tree,
           treeMeta: info.treeMeta ?? { truncated: false, scannedCount: info.tree.length }
         };
+      })
+    );
+    this.disposables.push(
+      orca.panels.handle("expandDir", async (input) => {
+        if (!this.deps.expandDir) {
+          return { relPath: input.relPath, children: [], error: "Not supported" };
+        }
+        return this.deps.expandDir(input.relPath);
       })
     );
     this.disposables.push(
@@ -6071,7 +6063,7 @@ async function activate(orca) {
     if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
       return { tree, treeMeta };
     }
-    const mergedNodes = scanned.meta.truncated ? injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths()) : scanned.nodes;
+    const mergedNodes = injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths());
     tree = mergedNodes;
     treeMeta = scanned.meta;
     return { tree, treeMeta };
@@ -6146,6 +6138,18 @@ async function activate(orca) {
       const res = await rebuildTree(workspaceRoot);
       ipcBridge?.scheduleDelta(true);
       return res;
+    },
+    expandDir: async (relPath) => {
+      if (!workspaceRoot) return { relPath, children: [], error: "No active workspace" };
+      try {
+        return { relPath, children: await readDirectoryChildren(workspaceRoot, relPath) };
+      } catch (err) {
+        return {
+          relPath,
+          children: [],
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
     },
     getSettings: () => settings,
     saveSettings: async (partial) => {

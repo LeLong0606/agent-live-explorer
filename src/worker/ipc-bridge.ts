@@ -27,6 +27,9 @@ export type IpcBridgeDeps = {
     treeMeta?: TreeScanMeta;
   };
   refreshTree?: () => Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }>;
+  expandDir?: (
+    relPath: string
+  ) => Promise<{ relPath: string; children: TreeNode[]; error?: string }>;
   getSettings: () => PluginSettings;
   saveSettings: (next: Partial<PluginSettings>) => Promise<PluginSettings>;
   getAgents: () => AgentInfo[];
@@ -100,6 +103,15 @@ export class IpcBridge {
           tree: info.tree,
           treeMeta: info.treeMeta ?? { truncated: false, scannedCount: info.tree.length },
         };
+      })
+    );
+
+    this.disposables.push(
+      orca.panels.handle('expandDir', async (input) => {
+        if (!this.deps.expandDir) {
+          return { relPath: input.relPath, children: [], error: 'Not supported' };
+        }
+        return this.deps.expandDir(input.relPath);
       })
     );
 

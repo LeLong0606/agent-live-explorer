@@ -1,5 +1,4 @@
-import type { Dirent } from 'node:fs';
-import fs from 'node:fs/promises';
+﻿import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { TreeNode, TreeScanMeta } from '../shared/types.ts';
 
@@ -39,16 +38,7 @@ export const IGNORED_DIR_NAMES: ReadonlySet<string> = new Set([
   '.yarn',
 ]);
 
-export const DEFAULT_MAX_TREE_NODES = 4000;
-export const DEFAULT_MAX_SCAN_DEPTH = 10;
-export const DEFAULT_MAX_SCAN_MS = 1500;
 const MAX_GITIGNORE_BYTES = 64 * 1024;
-
-export type TreeScanOptions = {
-  maxNodes?: number;
-  maxDepth?: number;
-  maxMs?: number;
-};
 
 export type TreeScanResult = {
   nodes: TreeNode[];
@@ -98,28 +88,55 @@ function getFsErrorInfo(err: unknown): { code?: string; message?: string } {
 }
 
 /**
- * Breadth-first workspace scanner with hard node, depth, and time budgets.
- * Preserves shallow directories first so large build/media subtrees never starve the root view.
+ * Reads exactly one directory level. Child directories are returned unloaded
+ * (`loaded: false`) so the panel can fetch them lazily when expanded.
  */
-export async function buildWorkspaceTreeDetailed(
-  workspaceRoot: string | null,
-  opts: TreeScanOptions = {}
-): Promise<TreeScanResult> {
-  if (!workspaceRoot) {
-    return {
-      nodes: [],
-      meta: { truncated: false, scannedCount: 0 },
-    };
+export async function readDirectoryChildren(
+  workspaceRoot: string,
+  relDir: string
+): Promise<TreeNode[]> {
+  const normalized = relDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const rootAbs = path.resolve(workspaceRoot);
+  const absDir = path.resolve(rootAbs, normalized);
+  const rel = path.relative(rootAbs, absDir);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Path outside workspace');
   }
 
-  const maxNodes = opts.maxNodes ?? DEFAULT_MAX_TREE_NODES;
-  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_SCAN_DEPTH;
-  const maxMs = opts.maxMs ?? DEFAULT_MAX_SCAN_MS;
-  const startedAt = Date.now();
+  const entries = await fs.readdir(absDir, { withFileTypes: true });
+  const gitignoreDirs = await loadRootGitignoreDirs(rootAbs);
+  const depth = normalized ? normalized.split('/').length : 0;
+  const nodes: TreeNode[] = [];
 
-  let rootEntries: Dirent[];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (IGNORED_DIR_NAMES.has(entry.name)) continue;
+    if (entry.isDirectory() && gitignoreDirs.has(entry.name)) continue;
+    const relPath = normalized ? `${normalized}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      nodes.push({ name: entry.name, relPath, kind: 'dir', depth, children: [], loaded: false });
+    } else if (entry.isFile()) {
+      nodes.push({ name: entry.name, relPath, kind: 'file', depth });
+    }
+  }
+
+  nodes.sort(compareTreeNodes);
+  return nodes;
+}
+
+/**
+ * Shallow workspace scan: reads only the root level. Deeper levels load on demand
+ * through `readDirectoryChildren`, so there is no node/depth/time truncation.
+ */
+export async function buildWorkspaceTreeDetailed(
+  workspaceRoot: string | null
+): Promise<TreeScanResult> {
+  if (!workspaceRoot) {
+    return { nodes: [], meta: { truncated: false, scannedCount: 0 } };
+  }
   try {
-    rootEntries = await fs.readdir(workspaceRoot, { withFileTypes: true });
+    const nodes = await readDirectoryChildren(workspaceRoot, '');
+    return { nodes, meta: { truncated: false, scannedCount: nodes.length } };
   } catch (err) {
     const info = getFsErrorInfo(err);
     return {
@@ -132,111 +149,6 @@ export async function buildWorkspaceTreeDetailed(
       },
     };
   }
-
-  const gitignoreDirs = await loadRootGitignoreDirs(workspaceRoot);
-  const rootNodes: TreeNode[] = [];
-  let scannedCount = 0;
-  let truncated = false;
-
-  type QueueItem = {
-    absPath: string;
-    relBase: string;
-    depth: number;
-    targetList: TreeNode[];
-    prefetchedEntries?: Dirent[];
-  };
-
-  const queue: QueueItem[] = [
-    {
-      absPath: workspaceRoot,
-      relBase: '',
-      depth: 0,
-      targetList: rootNodes,
-      prefetchedEntries: rootEntries,
-    },
-  ];
-
-  let head = 0;
-  while (head < queue.length) {
-    if (scannedCount >= maxNodes) {
-      truncated = true;
-      break;
-    }
-    if (head > 0 && Date.now() - startedAt >= maxMs) {
-      truncated = true;
-      break;
-    }
-
-    const item = queue[head++];
-    if (item.depth > maxDepth) continue;
-
-    let entries: Dirent[];
-    if (item.prefetchedEntries) {
-      entries = item.prefetchedEntries;
-    } else {
-      try {
-        entries = await fs.readdir(item.absPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-    }
-
-    const dirs: TreeNode[] = [];
-    const files: TreeNode[] = [];
-
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      if (IGNORED_DIR_NAMES.has(entry.name)) continue;
-      if (entry.isDirectory() && gitignoreDirs.has(entry.name)) continue;
-
-      const relPath = item.relBase ? `${item.relBase}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        dirs.push({
-          name: entry.name,
-          relPath,
-          kind: 'dir',
-          depth: item.depth,
-          children: [],
-        });
-      } else if (entry.isFile()) {
-        files.push({
-          name: entry.name,
-          relPath,
-          kind: 'file',
-          depth: item.depth,
-        });
-      }
-    }
-
-    dirs.sort((a, b) => a.name.localeCompare(b.name));
-    files.sort((a, b) => a.name.localeCompare(b.name));
-
-    const combined = [...dirs, ...files];
-    for (const node of combined) {
-      if (scannedCount >= maxNodes) {
-        truncated = true;
-        break;
-      }
-      item.targetList.push(node);
-      scannedCount += 1;
-      if (node.kind === 'dir' && item.depth < maxDepth && node.children) {
-        queue.push({
-          absPath: path.join(item.absPath, node.name),
-          relBase: node.relPath,
-          depth: item.depth + 1,
-          targetList: node.children,
-        });
-      }
-    }
-  }
-
-  return {
-    nodes: rootNodes,
-    meta: {
-      truncated,
-      scannedCount,
-    },
-  };
 }
 
 export async function buildWorkspaceTree(workspaceRoot: string | null): Promise<TreeNode[]> {
@@ -292,6 +204,7 @@ export function injectPathsIntoTree(
               kind: 'dir',
               depth: i,
               children: [],
+              loaded: false,
             };
         currentLevel.push(existing);
         currentLevel.sort(compareTreeNodes);

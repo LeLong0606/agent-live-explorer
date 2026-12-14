@@ -29,6 +29,7 @@ import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 import { SubagentRegistry } from './subagent-registry.ts';
 import {
   buildWorkspaceTreeDetailed,
+  readDirectoryChildren,
   injectPathsIntoTree,
 } from './workspace-tree.ts';
 
@@ -218,9 +219,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
       return { tree, treeMeta };
     }
-    const mergedNodes = scanned.meta.truncated
-      ? injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths())
-      : scanned.nodes;
+    const mergedNodes = injectPathsIntoTree(scanned.nodes, collectPinnedTreePaths());
     tree = mergedNodes;
     treeMeta = scanned.meta;
     return { tree, treeMeta };
@@ -300,6 +299,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const res = await rebuildTree(workspaceRoot);
       ipcBridge?.scheduleDelta(true);
       return res;
+    },
+    expandDir: async (relPath) => {
+      if (!workspaceRoot) return { relPath, children: [], error: 'No active workspace' };
+      try {
+        return { relPath, children: await readDirectoryChildren(workspaceRoot, relPath) };
+      } catch (err) {
+        return {
+          relPath,
+          children: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     },
     getSettings: () => settings,
     saveSettings: async (partial) => {

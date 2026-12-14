@@ -10,6 +10,7 @@ import type {
 export type TransportClient = {
   getSnapshot(): Promise<WorkspaceSnapshot>;
   refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }>;
+  expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }>;
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload>;
   revealMaskedFile(relPath: string): Promise<void>;
   clearCompletedCommands(): Promise<void>;
@@ -28,6 +29,10 @@ class OrcaTransport implements TransportClient {
 
   refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }> {
     return window.orca.plugin.request('refreshTree');
+  }
+
+  expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }> {
+    return window.orca.plugin.request('expandDir', { relPath });
   }
 
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload> {

@@ -126,6 +126,8 @@ export type TreeNode = {
   kind: 'dir' | 'file';
   depth: number;
   children?: TreeNode[];
+  /** For dirs: false until their children have been fetched from disk. */
+  loaded?: boolean;
 };
 
 export type TreeScanMeta = {
@@ -247,6 +249,10 @@ declare module 'orca' {
     refreshTree: {
       input: undefined;
       output: { tree: TreeNode[]; treeMeta: TreeScanMeta };
+    };
+    expandDir: {
+      input: { relPath: string };
+      output: { relPath: string; children: TreeNode[]; error?: string };
     };
     getFileDiff: {
       input: { relPath: string; mode: 'focused' | 'full' };

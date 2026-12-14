@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildWorkspaceTreeDetailed,
   injectPathsIntoTree,
+  readDirectoryChildren,
 } from '../../src/worker/workspace-tree.ts';
 
 const tempDirs: string[] = [];
@@ -38,7 +39,10 @@ describe('workspace-tree', () => {
     expect(res.meta.truncated).toBe(false);
     expect(res.meta.errorCode).toBeUndefined();
     expect(res.nodes.map((n) => n.name)).toEqual(['src', 'README.md']);
-    expect(res.nodes[0].children?.map((n) => n.relPath)).toEqual(['src/index.ts']);
+    expect(res.nodes[0].children).toEqual([]);
+    expect(res.nodes[0].loaded).toBe(false);
+    const srcChildren = await readDirectoryChildren(root, 'src');
+    expect(srcChildren.map((n) => n.relPath)).toEqual(['src/index.ts']);
   });
 
   it('respects simple directory entries in root .gitignore', async () => {
@@ -55,22 +59,49 @@ describe('workspace-tree', () => {
     expect(topNames).not.toContain('raw-assets');
   });
 
-  it('uses BFS and truncates cleanly when exceeding maxNodes while preserving root entries', async () => {
+  it('scans only the root level and never truncates', async () => {
     const root = await makeTempDir();
-    // Create a heavy directory alphabetically first ("aaa-media") plus root source dirs
     await fs.mkdir(path.join(root, 'aaa-media'), { recursive: true });
     for (let i = 0; i < 40; i += 1) {
-      await fs.writeFile(path.join(root, 'aaa-media', `img-${String(i).padStart(2, '0')}.png`), 'x');
+      await fs.writeFile(path.join(root, 'aaa-media', `img-${i}.png`), 'x');
     }
     await fs.mkdir(path.join(root, 'src'), { recursive: true });
-    await fs.writeFile(path.join(root, 'src', 'app.ts'), 'export {};');
     await fs.writeFile(path.join(root, 'package.json'), '{}');
 
-    const res = await buildWorkspaceTreeDetailed(root, { maxNodes: 15 });
-    expect(res.meta.truncated).toBe(true);
-    expect(res.meta.scannedCount).toBe(15);
-    // BFS guarantees all root-level entries appear before descending into aaa-media
+    const res = await buildWorkspaceTreeDetailed(root);
+    expect(res.meta.truncated).toBe(false);
+    expect(res.meta.scannedCount).toBe(3);
     expect(res.nodes.map((n) => n.name)).toEqual(['aaa-media', 'src', 'package.json']);
+    expect(res.nodes[0].children).toEqual([]);
+  });
+
+  it('readDirectoryChildren reads one level and filters ignored dirs', async () => {
+    const root = await makeTempDir();
+    await fs.mkdir(path.join(root, 'node_modules', 'x'), { recursive: true });
+    await fs.mkdir(path.join(root, 'lib', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(root, 'lib', 'a.ts'), '');
+    await fs.writeFile(path.join(root, 'lib', 'sub', 'b.ts'), '');
+
+    const top = await readDirectoryChildren(root, '');
+    expect(top.map((n) => n.name)).toEqual(['lib']);
+    const lib = await readDirectoryChildren(root, 'lib');
+    expect(lib.map((n) => n.relPath)).toEqual(['lib/sub', 'lib/a.ts']);
+    expect(lib[0].loaded).toBe(false);
+    expect(lib[0].depth).toBe(1);
+  });
+
+  it('readDirectoryChildren rejects paths outside the workspace', async () => {
+    const root = await makeTempDir();
+    await expect(readDirectoryChildren(root, '../')).rejects.toThrow('outside workspace');
+  });
+
+  it('readDirectoryChildren can walk a 12-level deep tree', async () => {
+    const root = await makeTempDir();
+    const segs = Array.from({ length: 12 }, (_, i) => `d${i}`);
+    await fs.mkdir(path.join(root, ...segs), { recursive: true });
+    await fs.writeFile(path.join(root, ...segs, 'leaf.ts'), '');
+    const deep = await readDirectoryChildren(root, segs.join('/'));
+    expect(deep.map((n) => n.relPath)).toEqual([`${segs.join('/')}/leaf.ts`]);
   });
 
   it('reports ENOENT errorCode instead of silently returning empty when root does not exist', async () => {

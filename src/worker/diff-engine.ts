@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { diffLines } from 'diff';
 import type { DiffHunk, DiffPayload, FileActivityState, HunkLine } from '../shared/types.ts';
+import { detectLanguage } from '../shared/languages.ts';
 import { isGuardedPath, isSecretPath } from './path-utils.ts';
 
 const execFileAsync = promisify(execFile);
@@ -19,51 +20,7 @@ export function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
-export function detectLanguage(relPath: string): string {
-  const ext = path.posix.extname(relPath).toLowerCase();
-  switch (ext) {
-    case '.ts':
-    case '.mts':
-    case '.cts':
-      return 'typescript';
-    case '.tsx':
-      return 'tsx';
-    case '.js':
-    case '.mjs':
-    case '.cjs':
-      return 'javascript';
-    case '.jsx':
-      return 'jsx';
-    case '.json':
-      return 'json';
-    case '.css':
-      return 'css';
-    case '.html':
-    case '.htm':
-      return 'html';
-    case '.md':
-    case '.mdx':
-      return 'markdown';
-    case '.py':
-      return 'python';
-    case '.go':
-      return 'go';
-    case '.rs':
-      return 'rust';
-    case '.yml':
-    case '.yaml':
-      return 'yaml';
-    case '.sh':
-    case '.bash':
-      return 'bash';
-    case '.ps1':
-      return 'powershell';
-    case '.sql':
-      return 'sql';
-    default:
-      return 'text';
-  }
-}
+export { detectLanguage };
 
 export function computeFocusedDiff(
   oldText: string,

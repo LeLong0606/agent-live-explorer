@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const outRoot = path.join(rootDir, 'release-artifacts');
-const MAX_PACKAGE_ENTRIES = 60;
+const MAX_PACKAGE_ENTRIES = 120;
 
 async function countEntries(dir) {
   let total = 0;

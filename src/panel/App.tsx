@@ -21,6 +21,7 @@ import { LiveFileTree } from './components/LiveFileTree.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
+import { applyDirChildren, collectLoadedDirs, preserveLoadedChildren } from './utils/tree-merge.ts';
 import { playChime } from './utils/sound.ts';
 
 const EMPTY_METRICS: TokenMetrics = {
@@ -102,6 +103,43 @@ export function App() {
     contextChimedRef.current = false;
   }, []);
 
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
+  const statusesRef = useRef(statuses);
+  statusesRef.current = statuses;
+  const gitChangesRef = useRef(gitChanges);
+  gitChangesRef.current = gitChanges;
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const setTreeFromWorker = useCallback((next: TreeNode[]) => {
+    setTree((prev) => preserveLoadedChildren(next, prev));
+    setReloadTick((t) => t + 1);
+  }, []);
+
+  const handleExpandDir = useCallback(
+    async (relPath: string) => {
+      try {
+        const res = await transport.expandDir(relPath);
+        if (res.error) return;
+        const pinned = new Set([
+          ...Object.keys(statusesRef.current),
+          ...Object.keys(gitChangesRef.current),
+        ]);
+        setTree((prev) => applyDirChildren(prev, relPath, res.children, pinned));
+      } catch {
+        // Leave the directory unloaded; the user can collapse and expand again.
+      }
+    },
+    [transport]
+  );
+
+  useEffect(() => {
+    if (reloadTick === 0) return;
+    for (const relPath of collectLoadedDirs(treeRef.current)) {
+      void handleExpandDir(relPath);
+    }
+  }, [reloadTick, handleExpandDir]);
+
   useEffect(() => {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -160,7 +198,7 @@ export function App() {
       }
       if (delta.treeChanged) {
         if (delta.tree) {
-          setTree(delta.tree);
+          setTreeFromWorker(delta.tree);
           setTreeLoading(false);
           setTreeError(null);
           clearRetry();
@@ -169,7 +207,7 @@ export function App() {
             .getSnapshot()
             .then((snap) => {
               if (cancelled) return;
-              setTree(snap.tree);
+              setTreeFromWorker(snap.tree);
               setTreeMeta(snap.treeMeta ?? null);
               setTreeLoading(false);
               setTreeError(null);
@@ -276,7 +314,7 @@ export function App() {
       unsubTheme();
       themeObserver.disconnect();
     };
-  }, [applySnapshot, transport]);
+  }, [applySnapshot, setTreeFromWorker, transport]);
 
   const handleOpenFile = (relPath: string) => {
     setSelectedPath(relPath);
@@ -288,7 +326,7 @@ export function App() {
     setTreeError(null);
     try {
       const res = await transport.refreshTree();
-      setTree(res.tree);
+      setTreeFromWorker(res.tree);
       setTreeMeta(res.treeMeta);
     } catch (err) {
       setTreeError(err instanceof Error ? err.message : 'Failed to refresh workspace tree.');
@@ -407,6 +445,7 @@ export function App() {
             onSelectFile={handleOpenFile}
             onInspectInAgents={handleInspectInAgents}
             onRefreshTree={() => void handleRefreshTree()}
+            onExpandDir={handleExpandDir}
           />
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}

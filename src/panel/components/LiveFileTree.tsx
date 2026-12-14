@@ -23,6 +23,7 @@ type Props = {
   onSelectFile: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
   onRefreshTree?: () => void;
+  onExpandDir?: (relPath: string) => void | Promise<void>;
 };
 
 type FlatRow = {
@@ -74,6 +75,7 @@ export function LiveFileTree({
   onSelectFile,
   onInspectInAgents,
   onRefreshTree,
+  onExpandDir,
 }: Props) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const lastAutoScrolledRef = useRef<string | null>(null);
@@ -256,6 +258,29 @@ export function LiveFileTree({
     walk(tree, []);
     return out;
   }, [tree, expandedDirs, query, onlyChanged, gitChanges, statuses]);
+
+  const pendingExpandRef = useRef<Set<string>>(new Set());
+
+  // Lazy-load children for expanded directories the worker has not read yet.
+  useEffect(() => {
+    if (!onExpandDir) return;
+    const wanted: string[] = [];
+    const walk = (nodes: TreeNode[]) => {
+      for (const node of nodes) {
+        if (node.kind !== 'dir' || !expandedDirs.has(node.relPath)) continue;
+        if (node.loaded === false) wanted.push(node.relPath);
+        if (node.children?.length) walk(node.children);
+      }
+    };
+    walk(tree);
+    for (const relPath of wanted) {
+      if (pendingExpandRef.current.has(relPath)) continue;
+      pendingExpandRef.current.add(relPath);
+      void Promise.resolve(onExpandDir(relPath)).finally(() => {
+        pendingExpandRef.current.delete(relPath);
+      });
+    }
+  }, [tree, expandedDirs, onExpandDir]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -567,7 +592,10 @@ export function LiveFileTree({
                       isGuarded={ancestorInfo?.isGuarded}
                     />
                     <span className="ag-tree-name">{node.name}</span>
-                    {!isExpanded && node.children && node.children.length > 0 && (
+                    {isExpanded && node.loaded === false && (
+                      <span className="ag-dir-count" aria-label="Loading">…</span>
+                    )}
+                    {!isExpanded && node.loaded !== false && node.children && node.children.length > 0 && (
                       <span className="ag-dir-count">{node.children.length}</span>
                     )}
                     {ancestorInfo ? (
