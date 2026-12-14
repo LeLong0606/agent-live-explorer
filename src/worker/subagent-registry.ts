@@ -5,6 +5,7 @@ import type {
   TimelineEvent,
   TokenMetrics,
 } from '../shared/types.ts';
+import { computeTokenMetrics } from '../shared/metrics.ts';
 
 const PROVIDER_MAIN_COLORS: Record<AgentProvider, string> = {
   antigravity: '#f59e0b',
@@ -56,7 +57,8 @@ export class SubagentRegistry {
   private readonly seenSteps = new Set<string>();
   private readonly touchedFilesByAgent = new Map<string, Set<string>>();
   private readonly timeline: TimelineEvent[] = [];
-  private readonly mainConvIdByProvider = new Map<AgentProvider, string>();
+  private readonly mainConvIdByRoot = new Map<string, string>();
+  private readonly parentByConv = new Map<string, string>();
   private subagentCounter = 0;
   private timelineCounter = 0;
 
@@ -65,6 +67,40 @@ export class SubagentRegistry {
     private readonly onChange?: () => void,
     private readonly onTimelinePersist?: (ev: TimelineEvent) => void
   ) {}
+
+  /**
+   * Declares that `convId` is a child (subagent) of `parentConvId`. Its `rootConvId` becomes the
+   * parent's root. Safe to call before the agent exists or repeatedly.
+   */
+  registerParent(convId: string, parentConvId: string): void {
+    if (!convId || !parentConvId || convId === parentConvId) return;
+    this.parentByConv.set(convId, parentConvId);
+    const existing = this.agents.get(convId);
+    if (existing) {
+      if (this.mainConvIdByRoot.get(existing.rootConvId ?? convId) === convId) {
+        this.mainConvIdByRoot.delete(existing.rootConvId ?? convId);
+      }
+      existing.parentConvId = parentConvId;
+      existing.rootConvId = this.resolveRootConvId(convId);
+      existing.isMain = false;
+    }
+  }
+
+  /** Follows parent links to the conversation root (cycle-safe). */
+  resolveRootConvId(convId: string): string {
+    let cur = convId;
+    const seen = new Set<string>();
+    while (this.parentByConv.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.parentByConv.get(cur)!;
+    }
+    return cur;
+  }
+
+  getRootConvId(agentId: string | undefined): string | undefined {
+    if (!agentId) return undefined;
+    return this.agents.get(agentId)?.rootConvId ?? this.resolveRootConvId(agentId);
+  }
 
   ensureAgent(
     convId: string,
@@ -79,6 +115,7 @@ export class SubagentRegistry {
     }
 
     const now = Date.now();
+    const rootConvId = this.resolveRootConvId(convId);
     // Check if there is a very recent pending invoke for the same provider
     const recentPendingIdx = !isMainHint
       ? this.pendingInvokes.findIndex(
@@ -89,12 +126,18 @@ export class SubagentRegistry {
         )
       : -1;
 
-    let isMain = isMainHint && !isSubagentHint;
-    if (!isSubagentHint && !this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
+    let isMain = isMainHint && !isSubagentHint && rootConvId === convId;
+    if (
+      !isSubagentHint &&
+      rootConvId === convId &&
+      !this.mainConvIdByRoot.has(rootConvId) &&
+      recentPendingIdx === -1
+    ) {
       isMain = true;
-      this.mainConvIdByProvider.set(provider, convId);
     }
+    if (isMain) this.mainConvIdByRoot.set(rootConvId, convId);
 
+    let parentConvId = this.parentByConv.get(convId);
     let role = isMain ? PROVIDER_MAIN_ROLES[provider] : `Subagent #${++this.subagentCounter}`;
     let typeName = isMain ? 'main' : 'subagent';
     let model: string | undefined;
@@ -105,7 +148,10 @@ export class SubagentRegistry {
       typeName = pending.typeName || typeName;
       model = pending.model;
       isMain = false;
+      parentConvId = pending.parentConvId;
+      this.parentByConv.set(convId, parentConvId);
     }
+    const finalRoot = this.resolveRootConvId(convId);
 
     const color = isMain
       ? PROVIDER_MAIN_COLORS[provider]
@@ -116,6 +162,8 @@ export class SubagentRegistry {
       role,
       typeName,
       provider,
+      rootConvId: finalRoot,
+      ...(parentConvId ? { parentConvId } : {}),
       ...(model ? { model } : {}),
       color,
       isMain,
@@ -141,7 +189,7 @@ export class SubagentRegistry {
     model?: string,
     provider: AgentProvider = 'antigravity'
   ): void {
-    this.ensureAgent(parentConvId, !this.mainConvIdByProvider.has(provider), provider);
+    this.ensureAgent(parentConvId, true, provider);
     this.pendingInvokes.push({
       parentConvId,
       provider,
@@ -162,6 +210,7 @@ export class SubagentRegistry {
     const idx = this.pendingInvokes.findIndex((p) => p.parentConvId === parentConvId);
     if (idx === -1) return null;
     const [pending] = this.pendingInvokes.splice(idx, 1);
+    this.registerParent(targetConvId, pending.parentConvId);
 
     const existing = this.agents.get(targetConvId);
     if (existing) {
@@ -181,6 +230,8 @@ export class SubagentRegistry {
       role: pending.role || `Subagent #${this.subagentCounter}`,
       typeName: pending.typeName || 'subagent',
       provider: pending.provider,
+      rootConvId: this.resolveRootConvId(targetConvId),
+      parentConvId: pending.parentConvId,
       ...(pending.model ? { model: pending.model } : {}),
       color: SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length],
       isMain: false,
@@ -358,6 +409,7 @@ export class SubagentRegistry {
   recordTimelineEvent(ev: Omit<TimelineEvent, 'id'>, explicitId?: string): void {
     const id = explicitId || `tl-${ev.agentId}-${ev.kind}-${ev.timestamp}-${++this.timelineCounter}`;
     if (this.timeline.some((t) => t.id === id)) return;
+    const rootConvId = ev.rootConvId ?? this.agents.get(ev.agentId)?.rootConvId;
     const item: TimelineEvent = {
       id,
       timestamp: ev.timestamp,
@@ -365,15 +417,30 @@ export class SubagentRegistry {
       agentRole: ev.agentRole,
       agentColor: ev.agentColor,
       ...(ev.provider ? { provider: ev.provider } : {}),
+      ...(rootConvId ? { rootConvId } : {}),
       kind: ev.kind,
       title: ev.title,
       ...(ev.detail ? { detail: ev.detail } : {}),
     };
     this.timeline.unshift(item);
-    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
-      this.timeline.length = MAX_TIMELINE_EVENTS;
-    }
+    this.trimTimelinePerRoot();
     this.onTimelinePersist?.(item);
+  }
+
+  /** Keeps at most MAX_TIMELINE_EVENTS newest events per conversation root. */
+  private trimTimelinePerRoot(): void {
+    const counts = new Map<string, number>();
+    const kept: TimelineEvent[] = [];
+    for (const t of this.timeline) {
+      const key = t.rootConvId ?? '__none__';
+      const n = (counts.get(key) ?? 0) + 1;
+      counts.set(key, n);
+      if (n <= MAX_TIMELINE_EVENTS) kept.push(t);
+    }
+    if (kept.length !== this.timeline.length) {
+      this.timeline.length = 0;
+      this.timeline.push(...kept);
+    }
   }
 
   hydrateAgents(agents: Array<Partial<AgentInfo> & { id: string; updatedAt?: number }>): void {
@@ -386,9 +453,7 @@ export class SubagentRegistry {
       const latestCacheReadTokens = Number.isFinite(ag.latestCacheReadTokens)
         ? Number(ag.latestCacheReadTokens)
         : 0;
-      const contextTokens = Number.isFinite(ag.contextTokens)
-        ? Number(ag.contextTokens)
-        : inputTokens + cacheReadTokens;
+      const contextTokens = Number.isFinite(ag.contextTokens) ? Number(ag.contextTokens) : 0;
       const startedAt = Number.isFinite(ag.startedAt) ? Number(ag.startedAt) : now;
       const lastActivityAt = Number.isFinite(ag.lastActivityAt)
         ? Number(ag.lastActivityAt)
@@ -400,6 +465,8 @@ export class SubagentRegistry {
         role: ag.role || 'Agent',
         typeName: ag.typeName || 'agent',
         ...(ag.provider ? { provider: ag.provider } : {}),
+        rootConvId: ag.rootConvId ?? this.resolveRootConvId(ag.id),
+        ...(ag.parentConvId ? { parentConvId: ag.parentConvId } : {}),
         ...(ag.model ? { model: ag.model } : {}),
         color: ag.color || '#f59e0b',
         isMain: Boolean(ag.isMain),
@@ -425,70 +492,12 @@ export class SubagentRegistry {
       this.timeline.push(ev);
     }
     this.timeline.sort((a, b) => b.timestamp - a.timestamp);
-    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
-      this.timeline.length = MAX_TIMELINE_EVENTS;
-    }
+    this.trimTimelinePerRoot();
     this.onChange?.();
   }
 
   getTokenMetrics(): TokenMetrics {
-    let cacheReadTokens = 0;
-    let outputTokens = 0;
-    let totalTurns = 0;
-
-    let bestWorkingMain: AgentInfo | undefined;
-    let bestIdleMain: AgentInfo | undefined;
-    let bestAnyWithCtx: AgentInfo | undefined;
-    let bestAnyMain: AgentInfo | undefined;
-
-    for (const a of this.agents.values()) {
-      cacheReadTokens += a.cacheReadTokens;
-      outputTokens += a.outputTokens;
-      totalTurns += a.turns;
-
-      if (a.isMain) {
-        if (!bestAnyMain || a.lastActivityAt >= bestAnyMain.lastActivityAt) {
-          bestAnyMain = a;
-        }
-        if (a.contextTokens > 0) {
-          if (a.status === 'working') {
-            if (!bestWorkingMain || a.lastActivityAt >= bestWorkingMain.lastActivityAt) {
-              bestWorkingMain = a;
-            }
-          } else if (!bestIdleMain || a.lastActivityAt >= bestIdleMain.lastActivityAt) {
-            bestIdleMain = a;
-          }
-        }
-      }
-
-      if (a.contextTokens > 0) {
-        if (!bestAnyWithCtx || a.lastActivityAt >= bestAnyWithCtx.lastActivityAt) {
-          bestAnyWithCtx = a;
-        }
-      }
-    }
-
-    const focusAgent = bestWorkingMain ?? bestIdleMain ?? bestAnyWithCtx ?? bestAnyMain;
-    const contextTokens = focusAgent?.contextTokens ?? 0;
-    const latestCacheReadTokens = focusAgent?.latestCacheReadTokens ?? 0;
-    const activeModel = focusAgent?.model;
-    const activeProvider = focusAgent?.provider;
-
-    const cacheHitPct =
-      contextTokens > 0
-        ? Math.min(100, Math.round((latestCacheReadTokens / contextTokens) * 100))
-        : 0;
-
-    return {
-      contextTokens,
-      ...(activeModel ? { activeModel } : {}),
-      ...(activeProvider ? { activeProvider } : {}),
-      latestCacheReadTokens,
-      cacheHitPct,
-      cacheReadTokens,
-      outputTokens,
-      totalTurns,
-    };
+    return computeTokenMetrics(this.agents.values());
   }
 
   getTimeline(): TimelineEvent[] {
@@ -526,7 +535,8 @@ export class SubagentRegistry {
     this.seenSteps.clear();
     this.touchedFilesByAgent.clear();
     this.timeline.length = 0;
-    this.mainConvIdByProvider.clear();
+    this.mainConvIdByRoot.clear();
+    this.parentByConv.clear();
     this.subagentCounter = 0;
     this.timelineCounter = 0;
   }

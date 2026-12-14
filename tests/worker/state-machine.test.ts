@@ -108,3 +108,36 @@ describe('FileStateMachine', () => {
     expect(sm.getStatuses()['src/old.ts']).toBeUndefined();
   });
 });
+
+describe('FileStateMachine per-conversation isolation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps separate entries when two rootConvIds touch the same relPath', () => {
+    const sm = new FileStateMachine();
+    const base = {
+      kind: 'tool_start' as const,
+      toolName: 'edit_file',
+      filePath: 'D:/w/src/a.ts',
+      relPath: 'src/a.ts',
+      action: 'writing' as const,
+      source: 'transcript' as const,
+    };
+    sm.applyEvent({ ...base, timestamp: 1000, rootConvId: 'claude:one' });
+    sm.applyEvent({ ...base, timestamp: 2000, rootConvId: 'claude:two' });
+    sm.applyEvent({ ...base, kind: 'fs_change', timestamp: 3000 });
+
+    const entries = sm.getStatusEntries().filter((e) => e.relPath === 'src/a.ts');
+    expect(entries.map((e) => e.rootConvId ?? '__fs__').sort()).toEqual([
+      '__fs__',
+      'claude:one',
+      'claude:two',
+    ]);
+    expect(Object.keys(sm.getStatuses())).toEqual(['src/a.ts']);
+  });
+});

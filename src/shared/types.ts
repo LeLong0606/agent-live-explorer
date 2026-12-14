@@ -41,6 +41,7 @@ export type TimelineEvent = {
   agentRole: string;
   agentColor: string;
   provider?: AgentProvider;
+  rootConvId?: string;
   kind: 'tool' | 'thinking' | 'status' | 'file';
   title: string;
   detail?: string;
@@ -51,6 +52,8 @@ export type AgentInfo = {
   role: string;
   typeName: string;
   provider?: AgentProvider;
+  rootConvId?: string;
+  parentConvId?: string;
   model?: string;
   color: string;
   isMain: boolean;
@@ -71,6 +74,7 @@ export type AgentInfo = {
 
 export type CommandWindowEntry = {
   id: string;
+  rootConvId?: string;
   agentId: string;
   agentRole: string;
   agentModel?: string;
@@ -97,6 +101,7 @@ export type NormalizedToolEvent = {
   agentModel?: string;
   agentColor?: string;
   provider?: AgentProvider;
+  rootConvId?: string;
   previewTarget?: string;
   previewReplacement?: string;
   previewContent?: string;
@@ -116,6 +121,7 @@ export type FileStatusEntry = {
   agentModel?: string;
   agentColor?: string;
   provider?: AgentProvider;
+  rootConvId?: string;
   added?: number;
   removed?: number;
 };
@@ -258,6 +264,7 @@ export type WorkspaceSnapshot = {
   tree: TreeNode[];
   treeMeta?: TreeScanMeta;
   statuses: Record<string, FileStatusEntry>;
+  fileStatuses?: FileStatusEntry[];
   gitChanges: Record<string, GitFileChange>;
   pinnedFiles: FileStatusEntry[];
   lastModifiedFile: string | null;
@@ -270,6 +277,7 @@ export type WorkspaceSnapshot = {
 
 export type DeltaPanelEvent = {
   statuses: Record<string, FileStatusEntry>;
+  fileStatuses?: FileStatusEntry[];
   gitChanges?: Record<string, GitFileChange>;
   pinnedFiles: FileStatusEntry[];
   lastModifiedFile: string | null;

@@ -54,10 +54,15 @@ export class FileStateMachine {
     this.onChange = options.onChange;
   }
 
+  static keyOf(rootConvId: string | undefined, relPath: string): string {
+    return `${rootConvId ?? '__fs__'}::${relPath}`;
+  }
+
   updateSettings(next: PluginSettings): void {
     this.settings = next;
     const changed: string[] = [];
-    for (const [relPath, entry] of this.entries) {
+    for (const entry of this.entries.values()) {
+      const relPath = entry.relPath;
       const isGuarded = isGuardedPath(relPath, next.guardedPaths);
       if (entry.isGuarded !== isGuarded) {
         entry.isGuarded = isGuarded;
@@ -70,7 +75,8 @@ export class FileStateMachine {
   applyEvent(ev: NormalizedToolEvent): void {
     const relPath = ev.relPath;
     const now = ev.timestamp || Date.now();
-    const existing = this.entries.get(relPath);
+    const key = FileStateMachine.keyOf(ev.rootConvId, relPath);
+    const existing = this.entries.get(key);
 
     const entry: FileStatusEntry = existing ?? {
       relPath,
@@ -93,19 +99,20 @@ export class FileStateMachine {
     if (ev.agentModel !== undefined) entry.agentModel = ev.agentModel;
     if (ev.agentColor !== undefined) entry.agentColor = ev.agentColor;
     if (ev.provider !== undefined) entry.provider = ev.provider;
+    if (ev.rootConvId !== undefined) entry.rootConvId = ev.rootConvId;
 
     if (ev.kind === 'tool_start') {
-      this.clearTimers(relPath);
+      this.clearTimers(key);
       entry.state = ev.action;
       entry.startedAt = now;
-      this.entries.set(relPath, entry);
+      this.entries.set(key, entry);
 
       // Update lastModifiedFile ONLY for write/create, NEVER for read
       if (ev.action === 'writing' || ev.action === 'creating') {
         this.lastModifiedFile = relPath;
       }
 
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       this.onChange?.([relPath]);
       return;
     }
@@ -121,7 +128,7 @@ export class FileStateMachine {
         // Synthetic start if we missed tool_start (e.g. transcript DONE-only flush)
         entry.state = ev.action;
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
+        this.entries.set(key, entry);
         this.onChange?.([relPath]);
       }
 
@@ -132,29 +139,29 @@ export class FileStateMachine {
             ? this.minDisplayMs
             : this.readDisplayMs;
       const remainingMin = Math.max(0, targetDisplayMs - elapsed);
-      this.clearTimers(relPath);
-      const t = this.getOrCreateTimers(relPath);
+      this.clearTimers(key);
+      const t = this.getOrCreateTimers(key);
       t.decayTimer = setTimeout(() => {
         if (isMutating) {
-          this.transitionTo(relPath, 'recently_modified');
-          this.scheduleIdleAfterDecay(relPath);
+          this.transitionTo(key, 'recently_modified');
+          this.scheduleIdleAfterDecay(key);
         } else {
-          this.transitionTo(relPath, 'idle');
+          this.transitionTo(key, 'idle');
         }
       }, remainingMin);
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       return;
     }
 
     // fs_change fallback
     if (ev.kind === 'fs_change') {
       if (ev.action === 'deleting') {
-        this.clearTimers(relPath);
+        this.clearTimers(key);
         entry.state = 'deleting';
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
-        this.scheduleIdleAfterDecay(relPath);
-        this.scheduleSafetyTimeout(relPath);
+        this.entries.set(key, entry);
+        this.scheduleIdleAfterDecay(key);
+        this.scheduleSafetyTimeout(key);
         this.onChange?.([relPath]);
         return;
       }
@@ -166,78 +173,86 @@ export class FileStateMachine {
       ) {
         return;
       }
-      this.clearTimers(relPath);
+      this.clearTimers(key);
       entry.state = ev.action === 'creating' ? 'creating' : 'recently_modified';
       if (entry.state === 'creating') {
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
-        const t = this.getOrCreateTimers(relPath);
+        this.entries.set(key, entry);
+        const t = this.getOrCreateTimers(key);
         t.decayTimer = setTimeout(() => {
-          this.transitionTo(relPath, 'recently_modified');
-          this.scheduleIdleAfterDecay(relPath);
+          this.transitionTo(key, 'recently_modified');
+          this.scheduleIdleAfterDecay(key);
         }, this.minDisplayMs);
       } else {
-        this.entries.set(relPath, entry);
-        this.scheduleIdleAfterDecay(relPath);
+        this.entries.set(key, entry);
+        this.scheduleIdleAfterDecay(key);
       }
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       this.onChange?.([relPath]);
     }
   }
 
-  private transitionTo(relPath: string, nextState: FileActivityState): void {
-    const entry = this.entries.get(relPath);
+  private transitionTo(key: string, nextState: FileActivityState): void {
+    const entry = this.entries.get(key);
     if (!entry) return;
     entry.state = nextState;
     entry.updatedAt = Date.now();
     if (nextState === 'idle') {
-      this.clearTimers(relPath);
+      this.clearTimers(key);
     }
-    this.onChange?.([relPath]);
+    this.onChange?.([entry.relPath]);
   }
 
-  private scheduleIdleAfterDecay(relPath: string): void {
-    const t = this.getOrCreateTimers(relPath);
+  private scheduleIdleAfterDecay(key: string): void {
+    const t = this.getOrCreateTimers(key);
     if (t.idleTimer) clearTimeout(t.idleTimer);
     t.idleTimer = setTimeout(() => {
-      this.transitionTo(relPath, 'idle');
+      this.transitionTo(key, 'idle');
     }, this.decayMs);
   }
 
-  private scheduleSafetyTimeout(relPath: string): void {
-    const t = this.getOrCreateTimers(relPath);
+  private scheduleSafetyTimeout(key: string): void {
+    const t = this.getOrCreateTimers(key);
     if (t.safetyTimer) clearTimeout(t.safetyTimer);
     t.safetyTimer = setTimeout(() => {
-      this.transitionTo(relPath, 'idle');
+      this.transitionTo(key, 'idle');
     }, this.safetyTimeoutMs);
   }
 
-  private getOrCreateTimers(relPath: string): Timers {
-    let t = this.timers.get(relPath);
+  private getOrCreateTimers(key: string): Timers {
+    let t = this.timers.get(key);
     if (!t) {
       t = {};
-      this.timers.set(relPath, t);
+      this.timers.set(key, t);
     }
     return t;
   }
 
-  private clearTimers(relPath: string): void {
-    const t = this.timers.get(relPath);
+  private clearTimers(key: string): void {
+    const t = this.timers.get(key);
     if (!t) return;
     if (t.decayTimer) clearTimeout(t.decayTimer);
     if (t.safetyTimer) clearTimeout(t.safetyTimer);
     if (t.idleTimer) clearTimeout(t.idleTimer);
-    this.timers.delete(relPath);
+    this.timers.delete(key);
   }
 
+  /** One entry per relPath (most recently updated owner wins) for legacy/global consumers. */
   getStatuses(): Record<string, FileStatusEntry> {
     const out: Record<string, FileStatusEntry> = {};
-    for (const [k, v] of this.entries) {
-      if (v.state !== 'idle') {
-        out[k] = { ...v };
-      }
+    for (const v of this.entries.values()) {
+      if (v.state === 'idle') continue;
+      const prev = out[v.relPath];
+      if (!prev || v.updatedAt >= prev.updatedAt) out[v.relPath] = { ...v };
     }
     return out;
+  }
+
+  /** All non-idle entries including per-conversation owners (for panel-side filtering). */
+  getStatusEntries(): FileStatusEntry[] {
+    return Array.from(this.entries.values())
+      .filter((e) => e.state !== 'idle')
+      .map((e) => ({ ...e }));
   }
 
   getPinnedFiles(): FileStatusEntry[] {
@@ -257,8 +272,8 @@ export class FileStateMachine {
   }
 
   reset(): void {
-    for (const relPath of Array.from(this.timers.keys())) {
-      this.clearTimers(relPath);
+    for (const k of Array.from(this.timers.keys())) {
+      this.clearTimers(k);
     }
     this.entries.clear();
     this.lastModifiedFile = null;

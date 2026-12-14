@@ -36,11 +36,17 @@ type ClaudeUsage = {
   output_tokens?: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: number;
+    ephemeral_1h_input_tokens?: number;
+  };
 };
 
 type ClaudeLine = {
   type?: string;
   sessionId?: string;
+  requestId?: string;
+  timestamp?: string;
   cwd?: string;
   isSidechain?: boolean;
   uuid?: string;
@@ -50,6 +56,19 @@ type ClaudeLine = {
     content?: ClaudeContentBlock[] | string;
     usage?: ClaudeUsage;
   };
+};
+
+export type ClaudeUsageTurn = {
+  sessionId: string;
+  requestId: string;
+  messageId: string;
+  model: string;
+  ts: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  cacheRead: number;
 };
 
 type ClaudeCursor = {
@@ -71,6 +90,7 @@ export type ClaudeCodeTailerOptions = {
   subagentRegistry?: SubagentRegistry;
   commandStore?: CommandStore;
   onEvent: (ev: NormalizedToolEvent) => void;
+  onUsageTurn?: (turn: ClaudeUsageTurn) => void;
   onError?: (err: unknown) => void;
 };
 
@@ -140,6 +160,7 @@ export class ClaudeCodeTailer {
   private readonly subagentRegistry?: SubagentRegistry;
   private readonly commandStore?: CommandStore;
   private readonly onEvent: (ev: NormalizedToolEvent) => void;
+  private readonly onUsageTurn?: (turn: ClaudeUsageTurn) => void;
   private readonly onError?: (err: unknown) => void;
 
   private readonly cursors = new Map<string, ClaudeCursor>();
@@ -158,6 +179,7 @@ export class ClaudeCodeTailer {
     this.subagentRegistry = options.subagentRegistry;
     this.commandStore = options.commandStore;
     this.onEvent = options.onEvent;
+    this.onUsageTurn = options.onUsageTurn;
     this.onError = options.onError;
   }
 
@@ -193,7 +215,11 @@ export class ClaudeCodeTailer {
     const cutoff = Date.now() - ACTIVE_TRANSCRIPT_WINDOW_MS;
     const activeSet = new Set<string>();
 
-    const trackCandidate = async (filePath: string, isSubagentFile: boolean) => {
+    const trackCandidate = async (
+      filePath: string,
+      isSubagentFile: boolean,
+      parentSessionId?: string
+    ) => {
       try {
         const stat = await fs.stat(filePath);
         if (stat.mtimeMs < cutoff) return;
@@ -202,6 +228,10 @@ export class ClaudeCodeTailer {
           const baseId = path.basename(filePath, '.jsonl');
           const convId = `claude:${baseId}`;
           const preMatched = this.matchedConvIds.has(convId);
+          if (isSubagentFile && parentSessionId) {
+            // <sessionId>/subagents/<agent>.jsonl is structurally a child of that session
+            this.subagentRegistry?.registerParent(convId, `claude:${parentSessionId}`);
+          }
           this.cursors.set(filePath, {
             offset: seekToEnd ? stat.size : 0,
             partialLine: '',
@@ -236,7 +266,7 @@ export class ClaudeCodeTailer {
             const subFiles = await fs.readdir(subDir, { withFileTypes: true });
             for (const sf of subFiles) {
               if (sf.isFile() && sf.name.endsWith('.jsonl')) {
-                await trackCandidate(path.join(subDir, sf.name), true);
+                await trackCandidate(path.join(subDir, sf.name), true, entry.name);
               }
             }
           } catch {
@@ -346,14 +376,6 @@ export class ClaudeCodeTailer {
     }
   }
 
-  private hasAnyMatchedCursor(): boolean {
-    if (this.matchedConvIds.size > 0) return true;
-    for (const c of this.cursors.values()) {
-      if (c.workspaceAffinity === 'match') return true;
-    }
-    return false;
-  }
-
   private recordClaudeUsage(cursor: ClaudeCursor, parsed: ClaudeLine, thinking?: string) {
     const msg = parsed.message;
     const usage = msg?.usage;
@@ -368,12 +390,39 @@ export class ClaudeCodeTailer {
       typeof usage.cache_creation_input_tokens === 'number' && usage.cache_creation_input_tokens >= 0
         ? usage.cache_creation_input_tokens
         : 0;
+    const ephemeral5m =
+      typeof usage.cache_creation?.ephemeral_5m_input_tokens === 'number' &&
+      usage.cache_creation.ephemeral_5m_input_tokens >= 0
+        ? usage.cache_creation.ephemeral_5m_input_tokens
+        : undefined;
+    const ephemeral1h =
+      typeof usage.cache_creation?.ephemeral_1h_input_tokens === 'number' &&
+      usage.cache_creation.ephemeral_1h_input_tokens >= 0
+        ? usage.cache_creation.ephemeral_1h_input_tokens
+        : 0;
     // Anthropic API: total context window = uncached input + cache_read + cache_creation
     const totalContext = input + cacheRead + cacheCreation;
     const output =
       typeof usage.output_tokens === 'number' && usage.output_tokens >= 0
         ? usage.output_tokens
         : undefined;
+
+    if (msg?.id && this.onUsageTurn) {
+      const parsedTs = typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) : NaN;
+      const ts = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+      this.onUsageTurn({
+        sessionId: this.subagentRegistry?.resolveRootConvId(cursor.convId) ?? cursor.convId,
+        requestId: typeof parsed.requestId === 'string' && parsed.requestId ? parsed.requestId : msg.id,
+        messageId: msg.id,
+        model: msg.model || 'claude-sonnet',
+        ts,
+        tokensIn: input,
+        tokensOut: output ?? 0,
+        cacheWrite5m: ephemeral5m ?? cacheCreation,
+        cacheWrite1h: ephemeral1h,
+        cacheRead,
+      });
+    }
 
     return this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
       provider: 'claude-code',
@@ -409,8 +458,7 @@ export class ClaudeCodeTailer {
       cursor.workspaceAffinity = 'other';
     }
 
-    if (cursor.workspaceAffinity === 'other') return;
-    if (cursor.workspaceAffinity === 'unknown' && this.hasAnyMatchedCursor()) return;
+    if (cursor.workspaceAffinity !== 'match') return;
 
     // Complete pending Bash commands from user tool_result blocks
     if (parsed.type === 'user' && Array.isArray(parsed.message?.content)) {

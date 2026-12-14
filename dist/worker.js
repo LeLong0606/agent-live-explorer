@@ -537,6 +537,7 @@ var ClaudeCodeTailer = class {
   subagentRegistry;
   commandStore;
   onEvent;
+  onUsageTurn;
   onError;
   cursors = /* @__PURE__ */ new Map();
   matchedConvIds = /* @__PURE__ */ new Set();
@@ -553,6 +554,7 @@ var ClaudeCodeTailer = class {
     this.subagentRegistry = options.subagentRegistry;
     this.commandStore = options.commandStore;
     this.onEvent = options.onEvent;
+    this.onUsageTurn = options.onUsageTurn;
     this.onError = options.onError;
   }
   async start() {
@@ -582,7 +584,7 @@ var ClaudeCodeTailer = class {
     }
     const cutoff = Date.now() - ACTIVE_TRANSCRIPT_WINDOW_MS;
     const activeSet = /* @__PURE__ */ new Set();
-    const trackCandidate = async (filePath, isSubagentFile) => {
+    const trackCandidate = async (filePath, isSubagentFile, parentSessionId) => {
       try {
         const stat4 = await fs3.stat(filePath);
         if (stat4.mtimeMs < cutoff) return;
@@ -591,6 +593,9 @@ var ClaudeCodeTailer = class {
           const baseId = path3.basename(filePath, ".jsonl");
           const convId = `claude:${baseId}`;
           const preMatched = this.matchedConvIds.has(convId);
+          if (isSubagentFile && parentSessionId) {
+            this.subagentRegistry?.registerParent(convId, `claude:${parentSessionId}`);
+          }
           this.cursors.set(filePath, {
             offset: seekToEnd ? stat4.size : 0,
             partialLine: "",
@@ -622,7 +627,7 @@ var ClaudeCodeTailer = class {
             const subFiles = await fs3.readdir(subDir, { withFileTypes: true });
             for (const sf of subFiles) {
               if (sf.isFile() && sf.name.endsWith(".jsonl")) {
-                await trackCandidate(path3.join(subDir, sf.name), true);
+                await trackCandidate(path3.join(subDir, sf.name), true, entry.name);
               }
             }
           } catch {
@@ -715,13 +720,6 @@ var ClaudeCodeTailer = class {
       this.onError?.(err);
     }
   }
-  hasAnyMatchedCursor() {
-    if (this.matchedConvIds.size > 0) return true;
-    for (const c of this.cursors.values()) {
-      if (c.workspaceAffinity === "match") return true;
-    }
-    return false;
-  }
   recordClaudeUsage(cursor, parsed, thinking) {
     const msg = parsed.message;
     const usage = msg?.usage;
@@ -729,8 +727,26 @@ var ClaudeCodeTailer = class {
     const input = typeof usage.input_tokens === "number" && usage.input_tokens >= 0 ? usage.input_tokens : 0;
     const cacheRead = typeof usage.cache_read_input_tokens === "number" && usage.cache_read_input_tokens >= 0 ? usage.cache_read_input_tokens : 0;
     const cacheCreation = typeof usage.cache_creation_input_tokens === "number" && usage.cache_creation_input_tokens >= 0 ? usage.cache_creation_input_tokens : 0;
+    const ephemeral5m = typeof usage.cache_creation?.ephemeral_5m_input_tokens === "number" && usage.cache_creation.ephemeral_5m_input_tokens >= 0 ? usage.cache_creation.ephemeral_5m_input_tokens : void 0;
+    const ephemeral1h = typeof usage.cache_creation?.ephemeral_1h_input_tokens === "number" && usage.cache_creation.ephemeral_1h_input_tokens >= 0 ? usage.cache_creation.ephemeral_1h_input_tokens : 0;
     const totalContext = input + cacheRead + cacheCreation;
     const output = typeof usage.output_tokens === "number" && usage.output_tokens >= 0 ? usage.output_tokens : void 0;
+    if (msg?.id && this.onUsageTurn) {
+      const parsedTs = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+      const ts = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+      this.onUsageTurn({
+        sessionId: this.subagentRegistry?.resolveRootConvId(cursor.convId) ?? cursor.convId,
+        requestId: typeof parsed.requestId === "string" && parsed.requestId ? parsed.requestId : msg.id,
+        messageId: msg.id,
+        model: msg.model || "claude-sonnet",
+        ts,
+        tokensIn: input,
+        tokensOut: output ?? 0,
+        cacheWrite5m: ephemeral5m ?? cacheCreation,
+        cacheWrite1h: ephemeral1h,
+        cacheRead
+      });
+    }
     return this.subagentRegistry?.recordTurnMetrics(cursor.convId, {
       provider: "claude-code",
       isSubagent: cursor.isSubagentFile,
@@ -761,8 +777,7 @@ var ClaudeCodeTailer = class {
     } else if (lineAff === "other" && cursor.workspaceAffinity === "unknown") {
       cursor.workspaceAffinity = "other";
     }
-    if (cursor.workspaceAffinity === "other") return;
-    if (cursor.workspaceAffinity === "unknown" && this.hasAnyMatchedCursor()) return;
+    if (cursor.workspaceAffinity !== "match") return;
     if (parsed.type === "user" && Array.isArray(parsed.message?.content)) {
       for (const block of parsed.message.content) {
         if (block?.type === "tool_result" && block.tool_use_id) {
@@ -1114,6 +1129,7 @@ var CodexTailer = class {
           try {
             const p = JSON.parse(t);
             if (p.type === "session_meta" && p.payload?.cwd) {
+              this.bindCodexParent(cursor, p.payload);
               cursor.cwd = p.payload.cwd;
               affinity = isPathInsideWorkspace(p.payload.cwd, workspaceRoot) ? "match" : isSharedSystemPath(p.payload.cwd) ? "unknown" : "other";
               break;
@@ -1194,6 +1210,23 @@ var CodexTailer = class {
       this.onError?.(err);
     }
   }
+  /**
+   * Codex subagent sessions reference their parent thread id in session_meta.
+   * Map that uuid to the parent's convId (rollout-<ts>-<uuid>) when it is known.
+   */
+  bindCodexParent(cursor, payload) {
+    if (!payload) return;
+    if (typeof payload.id === "string" && payload.id) cursor.sessionUuid = payload.id;
+    const src = payload.source;
+    const parentUuid = src?.subagent?.thread_spawn?.parent_thread_id ?? (typeof payload.forked_from_id === "string" ? payload.forked_from_id : void 0);
+    if (!parentUuid) return;
+    for (const other of this.cursors.values()) {
+      if (other !== cursor && (other.sessionUuid === parentUuid || other.convId.endsWith(`-${parentUuid}`))) {
+        this.subagentRegistry?.registerParent(cursor.convId, other.convId);
+        return;
+      }
+    }
+  }
   hasAnyMatchedCursor() {
     if (this.matchedConvIds.size > 0) return true;
     for (const c of this.cursors.values()) {
@@ -1226,6 +1259,7 @@ var CodexTailer = class {
     }
     const root = this.getWorkspaceRoot();
     if (parsed.type === "session_meta") {
+      this.bindCodexParent(cursor, parsed.payload);
       if (parsed.payload?.cwd) {
         cursor.cwd = parsed.payload.cwd;
         if (root) {
@@ -3863,6 +3897,7 @@ var CommandStore = class {
     const id = `cmd-${++this.seq}-${Date.now()}`;
     const entry = {
       id,
+      ...params.agent.rootConvId ? { rootConvId: params.agent.rootConvId } : {},
       agentId: params.agent.id,
       agentRole: params.agent.role,
       ...params.agent.model ? { agentModel: params.agent.model } : {},
@@ -3936,15 +3971,22 @@ var CommandStore = class {
     return Array.from(this.commands.values()).map((c) => ({ ...c })).sort((a, b) => a.startedAt - b.startedAt);
   }
   trimToMax() {
-    while (this.commands.size > MAX_COMMANDS) {
-      const oldestKey = this.commands.keys().next().value;
-      if (oldestKey === void 0) break;
-      const timer = this.safetyTimers.get(oldestKey);
+    const counts = /* @__PURE__ */ new Map();
+    const toDelete = [];
+    const newestFirst = Array.from(this.commands.entries()).reverse();
+    for (const [key, entry] of newestFirst) {
+      const rootKey = entry.rootConvId ?? "__none__";
+      const n = (counts.get(rootKey) ?? 0) + 1;
+      counts.set(rootKey, n);
+      if (n > MAX_COMMANDS) toDelete.push(key);
+    }
+    for (const key of toDelete) {
+      const timer = this.safetyTimers.get(key);
       if (timer) {
         clearTimeout(timer);
-        this.safetyTimers.delete(oldestKey);
+        this.safetyTimers.delete(key);
       }
-      this.commands.delete(oldestKey);
+      this.commands.delete(key);
     }
   }
   reset() {
@@ -5282,6 +5324,7 @@ var IpcBridge = class {
           tree: info.tree,
           treeMeta: info.treeMeta,
           statuses: stateMachine.getStatuses(),
+          fileStatuses: stateMachine.getStatusEntries(),
           gitChanges: this.deps.getGitChanges?.() ?? {},
           pinnedFiles: stateMachine.getPinnedFiles(),
           lastModifiedFile: stateMachine.getLastModifiedFile(),
@@ -5425,6 +5468,7 @@ var IpcBridge = class {
     const { orca, stateMachine } = this.deps;
     const payload = {
       statuses: stateMachine.getStatuses(),
+      fileStatuses: stateMachine.getStatusEntries(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
@@ -5457,6 +5501,7 @@ var IpcBridge = class {
       tree: [],
       treeMeta: info.treeMeta,
       statuses: stateMachine.getStatuses(),
+      fileStatuses: stateMachine.getStatusEntries(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
@@ -5496,7 +5541,7 @@ var PRIORITY = {
   recently_modified: 1,
   idle: 0
 };
-var FileStateMachine = class {
+var FileStateMachine = class _FileStateMachine {
   minDisplayMs;
   readDisplayMs;
   decayMs;
@@ -5516,10 +5561,14 @@ var FileStateMachine = class {
     this.settings = options.settings ?? { ...DEFAULT_PLUGIN_SETTINGS };
     this.onChange = options.onChange;
   }
+  static keyOf(rootConvId, relPath) {
+    return `${rootConvId ?? "__fs__"}::${relPath}`;
+  }
   updateSettings(next) {
     this.settings = next;
     const changed = [];
-    for (const [relPath, entry] of this.entries) {
+    for (const entry of this.entries.values()) {
+      const relPath = entry.relPath;
       const isGuarded = isGuardedPath(relPath, next.guardedPaths);
       if (entry.isGuarded !== isGuarded) {
         entry.isGuarded = isGuarded;
@@ -5531,7 +5580,8 @@ var FileStateMachine = class {
   applyEvent(ev) {
     const relPath = ev.relPath;
     const now = ev.timestamp || Date.now();
-    const existing = this.entries.get(relPath);
+    const key = _FileStateMachine.keyOf(ev.rootConvId, relPath);
+    const existing = this.entries.get(key);
     const entry = existing ?? {
       relPath,
       state: "idle",
@@ -5552,15 +5602,16 @@ var FileStateMachine = class {
     if (ev.agentModel !== void 0) entry.agentModel = ev.agentModel;
     if (ev.agentColor !== void 0) entry.agentColor = ev.agentColor;
     if (ev.provider !== void 0) entry.provider = ev.provider;
+    if (ev.rootConvId !== void 0) entry.rootConvId = ev.rootConvId;
     if (ev.kind === "tool_start") {
-      this.clearTimers(relPath);
+      this.clearTimers(key);
       entry.state = ev.action;
       entry.startedAt = now;
-      this.entries.set(relPath, entry);
+      this.entries.set(key, entry);
       if (ev.action === "writing" || ev.action === "creating") {
         this.lastModifiedFile = relPath;
       }
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       this.onChange?.([relPath]);
       return;
     }
@@ -5573,32 +5624,32 @@ var FileStateMachine = class {
       if (entry.state === "idle") {
         entry.state = ev.action;
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
+        this.entries.set(key, entry);
         this.onChange?.([relPath]);
       }
       const targetDisplayMs = ev.action === "deleting" ? this.decayMs : isMutating ? this.minDisplayMs : this.readDisplayMs;
       const remainingMin = Math.max(0, targetDisplayMs - elapsed);
-      this.clearTimers(relPath);
-      const t = this.getOrCreateTimers(relPath);
+      this.clearTimers(key);
+      const t = this.getOrCreateTimers(key);
       t.decayTimer = setTimeout(() => {
         if (isMutating) {
-          this.transitionTo(relPath, "recently_modified");
-          this.scheduleIdleAfterDecay(relPath);
+          this.transitionTo(key, "recently_modified");
+          this.scheduleIdleAfterDecay(key);
         } else {
-          this.transitionTo(relPath, "idle");
+          this.transitionTo(key, "idle");
         }
       }, remainingMin);
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       return;
     }
     if (ev.kind === "fs_change") {
       if (ev.action === "deleting") {
-        this.clearTimers(relPath);
+        this.clearTimers(key);
         entry.state = "deleting";
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
-        this.scheduleIdleAfterDecay(relPath);
-        this.scheduleSafetyTimeout(relPath);
+        this.entries.set(key, entry);
+        this.scheduleIdleAfterDecay(key);
+        this.scheduleSafetyTimeout(key);
         this.onChange?.([relPath]);
         return;
       }
@@ -5606,72 +5657,77 @@ var FileStateMachine = class {
       if ((entry.state === "writing" || entry.state === "creating") && now - entry.startedAt < this.minDisplayMs) {
         return;
       }
-      this.clearTimers(relPath);
+      this.clearTimers(key);
       entry.state = ev.action === "creating" ? "creating" : "recently_modified";
       if (entry.state === "creating") {
         entry.startedAt = now;
-        this.entries.set(relPath, entry);
-        const t = this.getOrCreateTimers(relPath);
+        this.entries.set(key, entry);
+        const t = this.getOrCreateTimers(key);
         t.decayTimer = setTimeout(() => {
-          this.transitionTo(relPath, "recently_modified");
-          this.scheduleIdleAfterDecay(relPath);
+          this.transitionTo(key, "recently_modified");
+          this.scheduleIdleAfterDecay(key);
         }, this.minDisplayMs);
       } else {
-        this.entries.set(relPath, entry);
-        this.scheduleIdleAfterDecay(relPath);
+        this.entries.set(key, entry);
+        this.scheduleIdleAfterDecay(key);
       }
-      this.scheduleSafetyTimeout(relPath);
+      this.scheduleSafetyTimeout(key);
       this.onChange?.([relPath]);
     }
   }
-  transitionTo(relPath, nextState) {
-    const entry = this.entries.get(relPath);
+  transitionTo(key, nextState) {
+    const entry = this.entries.get(key);
     if (!entry) return;
     entry.state = nextState;
     entry.updatedAt = Date.now();
     if (nextState === "idle") {
-      this.clearTimers(relPath);
+      this.clearTimers(key);
     }
-    this.onChange?.([relPath]);
+    this.onChange?.([entry.relPath]);
   }
-  scheduleIdleAfterDecay(relPath) {
-    const t = this.getOrCreateTimers(relPath);
+  scheduleIdleAfterDecay(key) {
+    const t = this.getOrCreateTimers(key);
     if (t.idleTimer) clearTimeout(t.idleTimer);
     t.idleTimer = setTimeout(() => {
-      this.transitionTo(relPath, "idle");
+      this.transitionTo(key, "idle");
     }, this.decayMs);
   }
-  scheduleSafetyTimeout(relPath) {
-    const t = this.getOrCreateTimers(relPath);
+  scheduleSafetyTimeout(key) {
+    const t = this.getOrCreateTimers(key);
     if (t.safetyTimer) clearTimeout(t.safetyTimer);
     t.safetyTimer = setTimeout(() => {
-      this.transitionTo(relPath, "idle");
+      this.transitionTo(key, "idle");
     }, this.safetyTimeoutMs);
   }
-  getOrCreateTimers(relPath) {
-    let t = this.timers.get(relPath);
+  getOrCreateTimers(key) {
+    let t = this.timers.get(key);
     if (!t) {
       t = {};
-      this.timers.set(relPath, t);
+      this.timers.set(key, t);
     }
     return t;
   }
-  clearTimers(relPath) {
-    const t = this.timers.get(relPath);
+  clearTimers(key) {
+    const t = this.timers.get(key);
     if (!t) return;
     if (t.decayTimer) clearTimeout(t.decayTimer);
     if (t.safetyTimer) clearTimeout(t.safetyTimer);
     if (t.idleTimer) clearTimeout(t.idleTimer);
-    this.timers.delete(relPath);
+    this.timers.delete(key);
   }
+  /** One entry per relPath (most recently updated owner wins) for legacy/global consumers. */
   getStatuses() {
     const out = {};
-    for (const [k, v] of this.entries) {
-      if (v.state !== "idle") {
-        out[k] = { ...v };
-      }
+    for (const v of this.entries.values()) {
+      if (v.state === "idle") continue;
+      const prev = out[v.relPath];
+      if (!prev || v.updatedAt >= prev.updatedAt) out[v.relPath] = { ...v };
     }
     return out;
+  }
+  /** All non-idle entries including per-conversation owners (for panel-side filtering). */
+  getStatusEntries() {
+    return Array.from(this.entries.values()).filter((e) => e.state !== "idle").map((e) => ({ ...e }));
   }
   getPinnedFiles() {
     return Array.from(this.entries.values()).filter((e) => e.state !== "idle").sort((a, b) => {
@@ -5684,8 +5740,8 @@ var FileStateMachine = class {
     return this.lastModifiedFile;
   }
   reset() {
-    for (const relPath of Array.from(this.timers.keys())) {
-      this.clearTimers(relPath);
+    for (const k of Array.from(this.timers.keys())) {
+      this.clearTimers(k);
     }
     this.entries.clear();
     this.lastModifiedFile = null;
@@ -5870,6 +5926,57 @@ var SmartNotifier = class {
   }
 };
 
+// src/shared/metrics.ts
+function computeTokenMetrics(agents) {
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let totalTurns = 0;
+  let bestWorkingMain;
+  let bestIdleMain;
+  let bestAnyWithCtx;
+  let bestAnyMain;
+  for (const a of agents) {
+    cacheReadTokens += a.cacheReadTokens;
+    outputTokens += a.outputTokens;
+    totalTurns += a.turns;
+    if (a.isMain) {
+      if (!bestAnyMain || a.lastActivityAt >= bestAnyMain.lastActivityAt) {
+        bestAnyMain = a;
+      }
+      if (a.contextTokens > 0) {
+        if (a.status === "working") {
+          if (!bestWorkingMain || a.lastActivityAt >= bestWorkingMain.lastActivityAt) {
+            bestWorkingMain = a;
+          }
+        } else if (!bestIdleMain || a.lastActivityAt >= bestIdleMain.lastActivityAt) {
+          bestIdleMain = a;
+        }
+      }
+    }
+    if (a.contextTokens > 0) {
+      if (!bestAnyWithCtx || a.lastActivityAt >= bestAnyWithCtx.lastActivityAt) {
+        bestAnyWithCtx = a;
+      }
+    }
+  }
+  const focusAgent = bestWorkingMain ?? bestIdleMain ?? bestAnyWithCtx ?? bestAnyMain;
+  const contextTokens = focusAgent?.contextTokens ?? 0;
+  const latestCacheReadTokens = focusAgent?.latestCacheReadTokens ?? 0;
+  const activeModel = focusAgent?.model;
+  const activeProvider = focusAgent?.provider;
+  const cacheHitPct = contextTokens > 0 ? Math.min(100, Math.round(latestCacheReadTokens / contextTokens * 100)) : 0;
+  return {
+    contextTokens,
+    ...activeModel ? { activeModel } : {},
+    ...activeProvider ? { activeProvider } : {},
+    latestCacheReadTokens,
+    cacheHitPct,
+    cacheReadTokens,
+    outputTokens,
+    totalTurns
+  };
+}
+
 // src/worker/subagent-registry.ts
 var PROVIDER_MAIN_COLORS = {
   antigravity: "#f59e0b",
@@ -5917,9 +6024,41 @@ var SubagentRegistry = class {
   seenSteps = /* @__PURE__ */ new Set();
   touchedFilesByAgent = /* @__PURE__ */ new Map();
   timeline = [];
-  mainConvIdByProvider = /* @__PURE__ */ new Map();
+  mainConvIdByRoot = /* @__PURE__ */ new Map();
+  parentByConv = /* @__PURE__ */ new Map();
   subagentCounter = 0;
   timelineCounter = 0;
+  /**
+   * Declares that `convId` is a child (subagent) of `parentConvId`. Its `rootConvId` becomes the
+   * parent's root. Safe to call before the agent exists or repeatedly.
+   */
+  registerParent(convId, parentConvId) {
+    if (!convId || !parentConvId || convId === parentConvId) return;
+    this.parentByConv.set(convId, parentConvId);
+    const existing = this.agents.get(convId);
+    if (existing) {
+      if (this.mainConvIdByRoot.get(existing.rootConvId ?? convId) === convId) {
+        this.mainConvIdByRoot.delete(existing.rootConvId ?? convId);
+      }
+      existing.parentConvId = parentConvId;
+      existing.rootConvId = this.resolveRootConvId(convId);
+      existing.isMain = false;
+    }
+  }
+  /** Follows parent links to the conversation root (cycle-safe). */
+  resolveRootConvId(convId) {
+    let cur = convId;
+    const seen = /* @__PURE__ */ new Set();
+    while (this.parentByConv.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.parentByConv.get(cur);
+    }
+    return cur;
+  }
+  getRootConvId(agentId) {
+    if (!agentId) return void 0;
+    return this.agents.get(agentId)?.rootConvId ?? this.resolveRootConvId(agentId);
+  }
   ensureAgent(convId, isMainHint = false, provider = "antigravity", isSubagentHint = false) {
     const existing = this.agents.get(convId);
     if (existing) {
@@ -5927,14 +6066,16 @@ var SubagentRegistry = class {
       return existing;
     }
     const now = Date.now();
+    const rootConvId = this.resolveRootConvId(convId);
     const recentPendingIdx = !isMainHint ? this.pendingInvokes.findIndex(
       (p) => p.provider === provider && p.parentConvId !== convId && now - p.createdAt <= 3e3
     ) : -1;
-    let isMain = isMainHint && !isSubagentHint;
-    if (!isSubagentHint && !this.mainConvIdByProvider.has(provider) && recentPendingIdx === -1) {
+    let isMain = isMainHint && !isSubagentHint && rootConvId === convId;
+    if (!isSubagentHint && rootConvId === convId && !this.mainConvIdByRoot.has(rootConvId) && recentPendingIdx === -1) {
       isMain = true;
-      this.mainConvIdByProvider.set(provider, convId);
     }
+    if (isMain) this.mainConvIdByRoot.set(rootConvId, convId);
+    let parentConvId = this.parentByConv.get(convId);
     let role = isMain ? PROVIDER_MAIN_ROLES[provider] : `Subagent #${++this.subagentCounter}`;
     let typeName = isMain ? "main" : "subagent";
     let model;
@@ -5944,13 +6085,18 @@ var SubagentRegistry = class {
       typeName = pending.typeName || typeName;
       model = pending.model;
       isMain = false;
+      parentConvId = pending.parentConvId;
+      this.parentByConv.set(convId, parentConvId);
     }
+    const finalRoot = this.resolveRootConvId(convId);
     const color = isMain ? PROVIDER_MAIN_COLORS[provider] : SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length];
     const info = {
       id: convId,
       role,
       typeName,
       provider,
+      rootConvId: finalRoot,
+      ...parentConvId ? { parentConvId } : {},
       ...model ? { model } : {},
       color,
       isMain,
@@ -5969,7 +6115,7 @@ var SubagentRegistry = class {
     return info;
   }
   registerPendingInvoke(parentConvId, role, typeName, model, provider = "antigravity") {
-    this.ensureAgent(parentConvId, !this.mainConvIdByProvider.has(provider), provider);
+    this.ensureAgent(parentConvId, true, provider);
     this.pendingInvokes.push({
       parentConvId,
       provider,
@@ -5988,6 +6134,7 @@ var SubagentRegistry = class {
     const idx = this.pendingInvokes.findIndex((p) => p.parentConvId === parentConvId);
     if (idx === -1) return null;
     const [pending] = this.pendingInvokes.splice(idx, 1);
+    this.registerParent(targetConvId, pending.parentConvId);
     const existing = this.agents.get(targetConvId);
     if (existing) {
       existing.role = pending.role || existing.role;
@@ -6005,6 +6152,8 @@ var SubagentRegistry = class {
       role: pending.role || `Subagent #${this.subagentCounter}`,
       typeName: pending.typeName || "subagent",
       provider: pending.provider,
+      rootConvId: this.resolveRootConvId(targetConvId),
+      parentConvId: pending.parentConvId,
       ...pending.model ? { model: pending.model } : {},
       color: SUBAGENT_PALETTE[(this.subagentCounter - 1) % SUBAGENT_PALETTE.length],
       isMain: false,
@@ -6126,6 +6275,7 @@ var SubagentRegistry = class {
   recordTimelineEvent(ev, explicitId) {
     const id = explicitId || `tl-${ev.agentId}-${ev.kind}-${ev.timestamp}-${++this.timelineCounter}`;
     if (this.timeline.some((t) => t.id === id)) return;
+    const rootConvId = ev.rootConvId ?? this.agents.get(ev.agentId)?.rootConvId;
     const item = {
       id,
       timestamp: ev.timestamp,
@@ -6133,15 +6283,29 @@ var SubagentRegistry = class {
       agentRole: ev.agentRole,
       agentColor: ev.agentColor,
       ...ev.provider ? { provider: ev.provider } : {},
+      ...rootConvId ? { rootConvId } : {},
       kind: ev.kind,
       title: ev.title,
       ...ev.detail ? { detail: ev.detail } : {}
     };
     this.timeline.unshift(item);
-    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
-      this.timeline.length = MAX_TIMELINE_EVENTS;
-    }
+    this.trimTimelinePerRoot();
     this.onTimelinePersist?.(item);
+  }
+  /** Keeps at most MAX_TIMELINE_EVENTS newest events per conversation root. */
+  trimTimelinePerRoot() {
+    const counts = /* @__PURE__ */ new Map();
+    const kept = [];
+    for (const t of this.timeline) {
+      const key = t.rootConvId ?? "__none__";
+      const n = (counts.get(key) ?? 0) + 1;
+      counts.set(key, n);
+      if (n <= MAX_TIMELINE_EVENTS) kept.push(t);
+    }
+    if (kept.length !== this.timeline.length) {
+      this.timeline.length = 0;
+      this.timeline.push(...kept);
+    }
   }
   hydrateAgents(agents) {
     const now = Date.now();
@@ -6151,7 +6315,7 @@ var SubagentRegistry = class {
       const outputTokens = Number.isFinite(ag.outputTokens) ? Number(ag.outputTokens) : 0;
       const cacheReadTokens = Number.isFinite(ag.cacheReadTokens) ? Number(ag.cacheReadTokens) : 0;
       const latestCacheReadTokens = Number.isFinite(ag.latestCacheReadTokens) ? Number(ag.latestCacheReadTokens) : 0;
-      const contextTokens = Number.isFinite(ag.contextTokens) ? Number(ag.contextTokens) : inputTokens + cacheReadTokens;
+      const contextTokens = Number.isFinite(ag.contextTokens) ? Number(ag.contextTokens) : 0;
       const startedAt = Number.isFinite(ag.startedAt) ? Number(ag.startedAt) : now;
       const lastActivityAt = Number.isFinite(ag.lastActivityAt) ? Number(ag.lastActivityAt) : Number.isFinite(ag.updatedAt) ? Number(ag.updatedAt) : startedAt;
       this.agents.set(ag.id, {
@@ -6159,6 +6323,8 @@ var SubagentRegistry = class {
         role: ag.role || "Agent",
         typeName: ag.typeName || "agent",
         ...ag.provider ? { provider: ag.provider } : {},
+        rootConvId: ag.rootConvId ?? this.resolveRootConvId(ag.id),
+        ...ag.parentConvId ? { parentConvId: ag.parentConvId } : {},
         ...ag.model ? { model: ag.model } : {},
         color: ag.color || "#f59e0b",
         isMain: Boolean(ag.isMain),
@@ -6183,59 +6349,11 @@ var SubagentRegistry = class {
       this.timeline.push(ev);
     }
     this.timeline.sort((a, b) => b.timestamp - a.timestamp);
-    if (this.timeline.length > MAX_TIMELINE_EVENTS) {
-      this.timeline.length = MAX_TIMELINE_EVENTS;
-    }
+    this.trimTimelinePerRoot();
     this.onChange?.();
   }
   getTokenMetrics() {
-    let cacheReadTokens = 0;
-    let outputTokens = 0;
-    let totalTurns = 0;
-    let bestWorkingMain;
-    let bestIdleMain;
-    let bestAnyWithCtx;
-    let bestAnyMain;
-    for (const a of this.agents.values()) {
-      cacheReadTokens += a.cacheReadTokens;
-      outputTokens += a.outputTokens;
-      totalTurns += a.turns;
-      if (a.isMain) {
-        if (!bestAnyMain || a.lastActivityAt >= bestAnyMain.lastActivityAt) {
-          bestAnyMain = a;
-        }
-        if (a.contextTokens > 0) {
-          if (a.status === "working") {
-            if (!bestWorkingMain || a.lastActivityAt >= bestWorkingMain.lastActivityAt) {
-              bestWorkingMain = a;
-            }
-          } else if (!bestIdleMain || a.lastActivityAt >= bestIdleMain.lastActivityAt) {
-            bestIdleMain = a;
-          }
-        }
-      }
-      if (a.contextTokens > 0) {
-        if (!bestAnyWithCtx || a.lastActivityAt >= bestAnyWithCtx.lastActivityAt) {
-          bestAnyWithCtx = a;
-        }
-      }
-    }
-    const focusAgent = bestWorkingMain ?? bestIdleMain ?? bestAnyWithCtx ?? bestAnyMain;
-    const contextTokens = focusAgent?.contextTokens ?? 0;
-    const latestCacheReadTokens = focusAgent?.latestCacheReadTokens ?? 0;
-    const activeModel = focusAgent?.model;
-    const activeProvider = focusAgent?.provider;
-    const cacheHitPct = contextTokens > 0 ? Math.min(100, Math.round(latestCacheReadTokens / contextTokens * 100)) : 0;
-    return {
-      contextTokens,
-      ...activeModel ? { activeModel } : {},
-      ...activeProvider ? { activeProvider } : {},
-      latestCacheReadTokens,
-      cacheHitPct,
-      cacheReadTokens,
-      outputTokens,
-      totalTurns
-    };
+    return computeTokenMetrics(this.agents.values());
   }
   getTimeline() {
     return this.timeline.map((t) => ({ ...t }));
@@ -6267,7 +6385,8 @@ var SubagentRegistry = class {
     this.seenSteps.clear();
     this.touchedFilesByAgent.clear();
     this.timeline.length = 0;
-    this.mainConvIdByProvider.clear();
+    this.mainConvIdByRoot.clear();
+    this.parentByConv.clear();
     this.subagentCounter = 0;
     this.timelineCounter = 0;
   }
@@ -6277,6 +6396,16 @@ var SubagentRegistry = class {
 };
 
 // src/worker/index.ts
+function formatLocalDay(ts) {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+function getProjectKey(workspaceRoot, workspaceName) {
+  return workspaceRoot ? normalizeWindowsPath(workspaceRoot) : workspaceName || "default";
+}
 var SETTINGS_STORAGE_KEY = "agent-live-explorer.settings";
 var cleanupFn = null;
 async function activate(orca) {
@@ -6383,13 +6512,12 @@ async function activate(orca) {
       const metrics = subagentRegistry.getTokenMetrics();
       void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
       if (coreClient.isReady()) {
-        const nowMs = Date.now();
-        const dayStr = new Date(nowMs).toISOString().slice(0, 10);
-        const proj = workspaceName || workspaceRoot || "default";
+        const proj = getProjectKey(workspaceRoot, workspaceName);
         for (const ag of subagentRegistry.getAgents()) {
           void coreClient.request("upsert_agent", {
             id: ag.id,
             project: proj,
+            sessionId: ag.rootConvId ?? ag.id,
             role: ag.role,
             typeName: ag.typeName,
             provider: ag.provider ?? "",
@@ -6407,34 +6535,15 @@ async function activate(orca) {
             lastThinking: ag.lastThinking ?? ""
           }).catch(() => {
           });
-          if (ag.turns <= 0 || ag.inputTokens <= 0 && ag.outputTokens <= 0 && ag.cacheReadTokens <= 0) {
-            continue;
-          }
-          void coreClient.request("record_usage", {
-            sessionId: ag.id,
-            requestId: `turn-${ag.turns}`,
-            messageId: `ag-${ag.id}-t${ag.turns}`,
-            project: proj,
-            model: ag.model || metrics.activeModel || "claude-sonnet",
-            day: dayStr,
-            ts: nowMs,
-            tokensIn: ag.inputTokens,
-            tokensOut: ag.outputTokens,
-            cacheWrite5m: 0,
-            cacheWrite1h: 0,
-            cacheRead: ag.cacheReadTokens,
-            customRates: settings.customModelRates ?? {}
-          }).catch(() => {
-          });
         }
       }
     },
     (ev) => {
       if (!coreClient.isReady()) return;
-      const proj = workspaceName || workspaceRoot || "default";
-      const dayStr = new Date(ev.timestamp).toISOString().slice(0, 10);
+      const proj = getProjectKey(workspaceRoot, workspaceName);
+      const dayStr = formatLocalDay(ev.timestamp);
       void coreClient.request("record_log", {
-        sessionId: ev.agentId,
+        sessionId: ev.rootConvId ?? ev.agentId,
         project: proj,
         kind: ev.kind,
         day: dayStr,
@@ -6456,10 +6565,10 @@ async function activate(orca) {
     },
     (cmd) => {
       if (!coreClient.isReady()) return;
-      const proj = workspaceName || workspaceRoot || "default";
+      const proj = getProjectKey(workspaceRoot, workspaceName);
       void coreClient.request("upsert_command", {
         id: cmd.id,
-        sessionId: cmd.agentId,
+        sessionId: cmd.rootConvId ?? cmd.agentId,
         agentId: cmd.agentId,
         project: proj,
         commandLine: cmd.commandLine,
@@ -6531,6 +6640,10 @@ async function activate(orca) {
   };
   const recentHookEvents = /* @__PURE__ */ new Map();
   const handleEvent = (ev) => {
+    if (!ev.rootConvId) {
+      const resolvedRoot = subagentRegistry.getRootConvId(ev.agentId);
+      if (resolvedRoot) ev.rootConvId = resolvedRoot;
+    }
     const now = Date.now();
     if (ev.kind === "fs_change") {
       const startKey = `${ev.relPath}|${ev.action}|tool_start`;
@@ -6567,10 +6680,10 @@ async function activate(orca) {
     }
     if (coreClient.isReady() && ev.kind !== "tool_start") {
       const nowMs = ev.timestamp || Date.now();
-      const dayStr = new Date(nowMs).toISOString().slice(0, 10);
-      const proj = workspaceName || workspaceRoot || "default";
+      const dayStr = formatLocalDay(nowMs);
+      const proj = getProjectKey(workspaceRoot, workspaceName);
       void coreClient.request("record_log", {
-        sessionId: ev.agentId || "main",
+        sessionId: ev.rootConvId ?? (ev.agentId || "main"),
         project: proj,
         kind: `${ev.source}:${ev.toolName}`,
         day: dayStr,
@@ -6666,6 +6779,26 @@ async function activate(orca) {
     subagentRegistry,
     commandStore,
     onEvent: handleEvent,
+    onUsageTurn: (turn) => {
+      if (!coreClient.isReady()) return;
+      const proj = getProjectKey(workspaceRoot, workspaceName);
+      void coreClient.request("record_usage", {
+        sessionId: turn.sessionId,
+        requestId: turn.requestId,
+        messageId: turn.messageId,
+        project: proj,
+        model: turn.model,
+        day: formatLocalDay(turn.ts),
+        ts: turn.ts,
+        tokensIn: turn.tokensIn,
+        tokensOut: turn.tokensOut,
+        cacheWrite5m: turn.cacheWrite5m,
+        cacheWrite1h: turn.cacheWrite1h,
+        cacheRead: turn.cacheRead,
+        customRates: settings.customModelRates ?? {}
+      }).catch(() => {
+      });
+    },
     onError: (err) => {
       orca.log(`[agent-live-explorer] Claude Code tailer error: ${String(err)}`);
     }
@@ -6769,7 +6902,9 @@ async function activate(orca) {
     getUsageSummary: async () => {
       if (!coreClient.isReady()) return null;
       try {
-        return await coreClient.request("query_summary", {});
+        return await coreClient.request("query_summary", {
+          today: formatLocalDay(Date.now())
+        });
       } catch {
         return null;
       }
@@ -6847,16 +6982,12 @@ async function activate(orca) {
         gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
         if (coreClient.isReady() && workspaceRoot) {
-          const proj = workspaceName || workspaceRoot;
+          const proj = getProjectKey(workspaceRoot, workspaceName);
           try {
-            const [agRes, cmdRes, logRes] = await Promise.all([
-              coreClient.request("query_agents", { project: proj, limit: 30 }),
+            const [cmdRes, logRes] = await Promise.all([
               coreClient.request("query_commands", { project: proj, limit: 30 }),
               coreClient.request("query_logs", { project: proj, limit: 50 })
             ]);
-            if (Array.isArray(agRes?.rows)) {
-              subagentRegistry.hydrateAgents(agRes.rows);
-            }
             if (Array.isArray(cmdRes?.rows)) {
               commandStore.hydrateCommands(cmdRes.rows);
             }

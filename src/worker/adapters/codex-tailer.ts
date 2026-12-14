@@ -33,6 +33,8 @@ type CodexLine = {
   payload?: {
     type?: string;
     id?: string;
+    forked_from_id?: string;
+    source?: unknown;
     cwd?: string;
     model?: string;
     name?: string;
@@ -52,6 +54,7 @@ type CodexCursor = {
   offset: number;
   partialLine: string;
   convId: string;
+  sessionUuid?: string;
   model?: string;
   cwd?: string;
   workspaceAffinity: WorkspaceAffinity;
@@ -309,6 +312,7 @@ export class CodexTailer {
           try {
             const p = JSON.parse(t) as CodexLine;
             if (p.type === 'session_meta' && p.payload?.cwd) {
+              this.bindCodexParent(cursor, p.payload);
               cursor.cwd = p.payload.cwd;
               affinity = isPathInsideWorkspace(p.payload.cwd, workspaceRoot)
                 ? 'match'
@@ -404,6 +408,31 @@ export class CodexTailer {
     }
   }
 
+  /**
+   * Codex subagent sessions reference their parent thread id in session_meta.
+   * Map that uuid to the parent's convId (rollout-<ts>-<uuid>) when it is known.
+   */
+  private bindCodexParent(cursor: CodexCursor, payload: CodexLine['payload']): void {
+    if (!payload) return;
+    if (typeof payload.id === 'string' && payload.id) cursor.sessionUuid = payload.id;
+    const src = payload.source as
+      | { subagent?: { thread_spawn?: { parent_thread_id?: string } } }
+      | undefined;
+    const parentUuid =
+      src?.subagent?.thread_spawn?.parent_thread_id ??
+      (typeof payload.forked_from_id === 'string' ? payload.forked_from_id : undefined);
+    if (!parentUuid) return;
+    for (const other of this.cursors.values()) {
+      if (
+        other !== cursor &&
+        (other.sessionUuid === parentUuid || other.convId.endsWith(`-${parentUuid}`))
+      ) {
+        this.subagentRegistry?.registerParent(cursor.convId, other.convId);
+        return;
+      }
+    }
+  }
+
   private hasAnyMatchedCursor(): boolean {
     if (this.matchedConvIds.size > 0) return true;
     for (const c of this.cursors.values()) {
@@ -449,6 +478,7 @@ export class CodexTailer {
 
     const root = this.getWorkspaceRoot();
     if (parsed.type === 'session_meta') {
+      this.bindCodexParent(cursor, parsed.payload);
       if (parsed.payload?.cwd) {
         cursor.cwd = parsed.payload.cwd;
         if (root) {

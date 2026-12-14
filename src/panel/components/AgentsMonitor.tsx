@@ -25,24 +25,6 @@ type Props = {
   onClearCommands: () => Promise<void>;
 };
 
-const STANDBY_MAIN_AGENT: AgentInfo = {
-  id: 'standby-main',
-  role: 'Main Agent',
-  typeName: 'main',
-  color: '#d97757',
-  isMain: true,
-  status: 'idle',
-  lastActivityAt: 0,
-  startedAt: 0,
-  inputTokens: 0,
-  contextTokens: 0,
-  latestCacheReadTokens: 0,
-  cacheReadTokens: 0,
-  outputTokens: 0,
-  turns: 0,
-  filesTouched: 0,
-};
-
 export function AgentsMonitor({
   agents,
   commands,
@@ -69,11 +51,7 @@ export function AgentsMonitor({
     return map;
   }, [commands]);
 
-  const effectiveAgents = useMemo(() => {
-    if (agents.length > 0) return agents;
-    if (inspectedFile || lastModifiedFile) return [STANDBY_MAIN_AGENT];
-    return [];
-  }, [agents, inspectedFile, lastModifiedFile]);
+  const effectiveAgents = agents;
 
   const visibleAgents = useMemo(() => {
     if (!selectedAgentId) return effectiveAgents;

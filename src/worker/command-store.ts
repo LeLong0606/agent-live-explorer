@@ -46,6 +46,7 @@ export class CommandStore {
     const id = `cmd-${++this.seq}-${Date.now()}`;
     const entry: CommandWindowEntry = {
       id,
+      ...(params.agent.rootConvId ? { rootConvId: params.agent.rootConvId } : {}),
       agentId: params.agent.id,
       agentRole: params.agent.role,
       ...(params.agent.model ? { agentModel: params.agent.model } : {}),
@@ -137,15 +138,23 @@ export class CommandStore {
   }
 
   private trimToMax(): void {
-    while (this.commands.size > MAX_COMMANDS) {
-      const oldestKey = this.commands.keys().next().value;
-      if (oldestKey === undefined) break;
-      const timer = this.safetyTimers.get(oldestKey);
+    // Per-conversation cap so a noisy chat cannot evict another chat's history
+    const counts = new Map<string, number>();
+    const toDelete: string[] = [];
+    const newestFirst = Array.from(this.commands.entries()).reverse();
+    for (const [key, entry] of newestFirst) {
+      const rootKey = entry.rootConvId ?? '__none__';
+      const n = (counts.get(rootKey) ?? 0) + 1;
+      counts.set(rootKey, n);
+      if (n > MAX_COMMANDS) toDelete.push(key);
+    }
+    for (const key of toDelete) {
+      const timer = this.safetyTimers.get(key);
       if (timer) {
         clearTimeout(timer);
-        this.safetyTimers.delete(oldestKey);
+        this.safetyTimers.delete(key);
       }
-      this.commands.delete(oldestKey);
+      this.commands.delete(key);
     }
   }
 

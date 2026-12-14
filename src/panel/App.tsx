@@ -18,11 +18,20 @@ import {
 import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
 import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
+import { ConversationSwitcher } from './components/ConversationSwitcher.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
 import { applyDirChildren, collectLoadedDirs, preserveLoadedChildren } from './utils/tree-merge.ts';
+import {
+  INITIAL_FOLLOW,
+  activeRootOf,
+  buildConversations,
+  filterForConversation,
+  resolveAutoFollow,
+  type FollowState,
+} from './utils/conversations.ts';
 import { playChime } from './utils/sound.ts';
 
 const EMPTY_METRICS: TokenMetrics = {
@@ -87,19 +96,62 @@ export function App() {
   const [treeMeta, setTreeMeta] = useState<TreeScanMeta | null>(null);
   const [treeLoading, setTreeLoading] = useState<boolean>(true);
   const [treeError, setTreeError] = useState<string | null>(null);
-  const [statuses, setStatuses] = useState<Record<string, FileStatusEntry>>({});
+  const [rawStatuses, setStatuses] = useState<Record<string, FileStatusEntry>>({});
+  const [fileStatuses, setFileStatuses] = useState<FileStatusEntry[] | undefined>(undefined);
   const [gitChanges, setGitChanges] = useState<Record<string, GitFileChange>>({});
-  const [pinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [commands, setCommands] = useState<CommandWindowEntry[]>([]);
-  const [tokenMetrics, setTokenMetrics] = useState<TokenMetrics>(EMPTY_METRICS);
-  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [rawPinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
+  const [allAgents, setAgents] = useState<AgentInfo[]>([]);
+  const [allCommands, setCommands] = useState<CommandWindowEntry[]>([]);
+  const [globalMetrics, setTokenMetrics] = useState<TokenMetrics>(EMPTY_METRICS);
+  const [allTimeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [follow, setFollow] = useState<FollowState>(INITIAL_FOLLOW);
   const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
+
+  const conversations = useMemo(() => buildConversations(allAgents), [allAgents]);
+  const activeRootId = activeRootOf(follow);
+  const {
+    agents,
+    commands,
+    timeline,
+    statuses,
+    pinnedFiles,
+    tokenMetrics,
+  } = useMemo(
+    () =>
+      filterForConversation(activeRootId, {
+        agents: allAgents,
+        commands: allCommands,
+        timeline: allTimeline,
+        statuses: rawStatuses,
+        fileStatuses,
+        pinnedFiles: rawPinnedFiles,
+        tokenMetrics: globalMetrics,
+      }),
+    [
+      activeRootId,
+      allAgents,
+      allCommands,
+      allTimeline,
+      rawStatuses,
+      fileStatuses,
+      rawPinnedFiles,
+      globalMetrics,
+    ]
+  );
+
+  // Auto-follow: re-evaluate on data change and once per second (time-based anti-thrash windows)
+  useEffect(() => {
+    setFollow((prev) => resolveAutoFollow(prev, conversations, Date.now()));
+    const timer = setInterval(() => {
+      setFollow((prev) => resolveAutoFollow(prev, conversations, Date.now()));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [conversations]);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -118,6 +170,8 @@ export function App() {
       setTreeLoading(false);
     }
     setStatuses(snap.statuses);
+    setFileStatuses(snap.fileStatuses);
+    setFollow(INITIAL_FOLLOW);
     setGitChanges(snap.gitChanges ?? {});
     setPinnedFiles(snap.pinnedFiles);
     setAgents(snap.agents ?? []);
@@ -236,6 +290,7 @@ export function App() {
 
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
       setStatuses(delta.statuses);
+      setFileStatuses(delta.fileStatuses);
       if (delta.gitChanges) setGitChanges(delta.gitChanges);
       setPinnedFiles(delta.pinnedFiles);
       if (delta.agents) setAgents(delta.agents);
@@ -481,6 +536,14 @@ export function App() {
               {timeline.length > 0 && <span className="ag-tab-badge">{timeline.length}</span>}
             </button>
           </div>
+
+          <ConversationSwitcher
+            conversations={conversations}
+            follow={follow}
+            activeRootId={activeRootId}
+            onPin={(id) => setFollow({ mode: 'pinned', pinnedId: id, autoId: id, lastSwitchAt: Date.now() })}
+            onAuto={() => setFollow({ ...INITIAL_FOLLOW, lastSwitchAt: Date.now() })}
+          />
 
           <SettingsPopover
             settings={settings}

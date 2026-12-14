@@ -62,6 +62,8 @@ pub struct LogInput {
 pub struct AgentInput {
     pub id: String,
     pub project: String,
+    #[serde(default)]
+    pub session_id: String,
     pub role: String,
     #[serde(default)]
     pub type_name: String,
@@ -96,6 +98,7 @@ pub struct AgentInput {
 pub struct AgentRow {
     pub id: String,
     pub project: String,
+    pub session_id: String,
     pub role: String,
     pub type_name: String,
     pub provider: String,
@@ -240,6 +243,18 @@ fn today_utc_strings() -> (String, String) {
     (day, month)
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    let found = rows.flatten().any(|n| n == column);
+    found
+}
+
 fn open_connection(data_dir: &Path) -> Result<Connection, String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let probe = data_dir.join(".ale-write-probe");
@@ -370,6 +385,41 @@ fn open_connection(data_dir: &Path) -> Result<Connection, String> {
         mig_tx.commit().map_err(|e| format!("Migration commit failed: {e}"))?;
     }
 
+    // Schema v3 migration: clear inflated usage_events & daily_rollups from v0.8.0-v0.8.2
+    let user_ver_v3: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    if user_ver_v3 < 3 {
+        let mig3_tx = conn.transaction().map_err(|e| format!("Migration v3 tx failed: {e}"))?;
+        mig3_tx
+            .execute_batch(
+                "DELETE FROM usage_events;
+                 DELETE FROM daily_rollups;
+                 PRAGMA user_version = 3;",
+            )
+            .map_err(|e| format!("Migration v3 failed: {e}"))?;
+        mig3_tx.commit().map_err(|e| format!("Migration v3 commit failed: {e}"))?;
+    }
+
+    // Schema v4 migration (non-destructive): bind agents to their conversation session id
+    let user_ver_v4: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    if user_ver_v4 < 4 {
+        let has_session_col = has_column(&conn, "agents", "session_id");
+        let mig4_tx = conn.transaction().map_err(|e| format!("Migration v4 tx failed: {e}"))?;
+        if !has_session_col {
+            mig4_tx
+                .execute_batch("ALTER TABLE agents ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+                .map_err(|e| format!("Alter agents failed: {e}"))?;
+        }
+        mig4_tx
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_agents_sess_upd ON agents(session_id, updated_at DESC, id);
+                 CREATE INDEX IF NOT EXISTS idx_logs_sess_ts ON activity_logs(session_id, ts DESC, id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_cmds_sess_ts ON commands(session_id, started_at DESC, id DESC);
+                 PRAGMA user_version = 4;",
+            )
+            .map_err(|e| format!("Migration v4 DDL failed: {e}"))?;
+        mig4_tx.commit().map_err(|e| format!("Migration v4 commit failed: {e}"))?;
+    }
+
     // Retention cleanup (90 days)
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -385,7 +435,15 @@ fn open_connection(data_dir: &Path) -> Result<Connection, String> {
 }
 
 fn load_cache_from_db(conn: &Connection) -> RollupCache {
-    let (today_day, month_prefix) = today_utc_strings();
+    load_cache_from_db_for_day(conn, None)
+}
+
+fn load_cache_from_db_for_day(conn: &Connection, today_override: Option<&str>) -> RollupCache {
+    let (utc_today, utc_month) = today_utc_strings();
+    let (today_day, month_prefix) = match today_override.filter(|d| d.len() == 10) {
+        Some(td) => (td.to_string(), td[..7].to_string()),
+        None => (utc_today, utc_month),
+    };
     let mut cache = RollupCache {
         today_day: today_day.clone(),
         month_prefix: month_prefix.clone(),
@@ -566,9 +624,10 @@ fn flush_batch(
                     "INSERT INTO agents(
                        id, project, role, type_name, provider, model, color, is_main, status,
                        started_at, updated_at, turns, files_touched, input_tokens, output_tokens,
-                       cache_read_tokens, last_thinking
-                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                       cache_read_tokens, last_thinking, session_id
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                      ON CONFLICT(id) DO UPDATE SET
+                       session_id=CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE agents.session_id END,
                        project=excluded.project,
                        role=excluded.role,
                        type_name=excluded.type_name,
@@ -600,7 +659,8 @@ fn flush_batch(
                         a.input_tokens as i64,
                         a.output_tokens as i64,
                         a.cache_read_tokens as i64,
-                        clean_thinking
+                        clean_thinking,
+                        a.session_id
                     ],
                 );
             }
@@ -724,7 +784,26 @@ impl DbHandle {
     }
 
     pub fn query_summary(&self) -> UsageSummary {
+        self.query_summary_for_day(None)
+    }
+
+    pub fn query_summary_for_day(&self, today_day: Option<&str>) -> UsageSummary {
         self.flush();
+        let target_day = today_day.filter(|d| d.len() == 10);
+        if let Some(td) = target_day {
+            let needs_reload = {
+                let c = self.cache.lock().unwrap();
+                c.today_day != td
+            };
+            if needs_reload {
+                if let Ok(conn) = Connection::open(self.data_dir.join("ale.db")) {
+                    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+                    let fresh = load_cache_from_db_for_day(&conn, Some(td));
+                    let mut c = self.cache.lock().unwrap();
+                    *c = fresh;
+                }
+            }
+        }
         let c = self.cache.lock().unwrap();
         UsageSummary {
             data_dir: self.data_dir.to_string_lossy().into_owned(),
@@ -820,14 +899,14 @@ impl DbHandle {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_agents_on_conn(&conn, project, limit)
+        query_agents_on_conn(&conn, project, None, limit)
     }
 
     pub fn query_commands(&self, project: Option<&str>, limit: usize) -> Result<Vec<CommandRow>, String> {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_commands_on_conn(&conn, project, None, limit)
+        query_commands_on_conn(&conn, project, None, None, limit)
     }
 
     pub fn shutdown(&mut self) {
@@ -896,56 +975,53 @@ pub fn switch_data_dir(
 fn query_agents_on_conn(
     conn: &Connection,
     project: Option<&str>,
+    session: Option<&str>,
     limit: usize,
 ) -> Result<Vec<AgentRow>, String> {
     let lim = limit.clamp(1, 200) as i64;
+    let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
+    let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
+    let has_session = has_column(conn, "agents", "session_id");
+    if !sess.is_empty() && !has_session {
+        return Ok(Vec::new());
+    }
+    let sess_expr = if has_session { "session_id" } else { "''" };
+    let sql = format!(
+        "SELECT id, project, {sess_expr}, role, type_name, provider, model, color, is_main, status,
+                started_at, updated_at, turns, files_touched, input_tokens, output_tokens,
+                cache_read_tokens, last_thinking
+         FROM agents
+         WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR {sess_expr} = ?2)
+         ORDER BY updated_at DESC, id LIMIT ?3"
+    );
     let mut out = Vec::new();
-    let map_row = |r: &rusqlite::Row| -> rusqlite::Result<AgentRow> {
-        Ok(AgentRow {
-            id: r.get(0)?,
-            project: r.get(1)?,
-            role: r.get(2)?,
-            type_name: r.get(3)?,
-            provider: r.get(4)?,
-            model: r.get(5)?,
-            color: r.get(6)?,
-            is_main: r.get::<_, i64>(7)? != 0,
-            status: r.get(8)?,
-            started_at: r.get(9)?,
-            updated_at: r.get(10)?,
-            turns: r.get::<_, i64>(11)? as u64,
-            files_touched: r.get::<_, i64>(12)? as u64,
-            input_tokens: r.get::<_, i64>(13)? as u64,
-            output_tokens: r.get::<_, i64>(14)? as u64,
-            cache_read_tokens: r.get::<_, i64>(15)? as u64,
-            last_thinking: r.get(16)?,
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![proj, sess, lim], |r| {
+            Ok(AgentRow {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                session_id: r.get(2)?,
+                role: r.get(3)?,
+                type_name: r.get(4)?,
+                provider: r.get(5)?,
+                model: r.get(6)?,
+                color: r.get(7)?,
+                is_main: r.get::<_, i64>(8)? != 0,
+                status: r.get(9)?,
+                started_at: r.get(10)?,
+                updated_at: r.get(11)?,
+                turns: r.get::<_, i64>(12)? as u64,
+                files_touched: r.get::<_, i64>(13)? as u64,
+                input_tokens: r.get::<_, i64>(14)? as u64,
+                output_tokens: r.get::<_, i64>(15)? as u64,
+                cache_read_tokens: r.get::<_, i64>(16)? as u64,
+                last_thinking: r.get(17)?,
+            })
         })
-    };
-
-    if let Some(proj) = project.filter(|p| !p.is_empty()) {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, project, role, type_name, provider, model, color, is_main, status,
-                        started_at, updated_at, turns, files_touched, input_tokens, output_tokens,
-                        cache_read_tokens, last_thinking
-                 FROM agents WHERE project = ?1 ORDER BY updated_at DESC, id LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        for r in stmt.query_map(params![proj, lim], map_row).map_err(|e| e.to_string())?.flatten() {
-            out.push(r);
-        }
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, project, role, type_name, provider, model, color, is_main, status,
-                        started_at, updated_at, turns, files_touched, input_tokens, output_tokens,
-                        cache_read_tokens, last_thinking
-                 FROM agents ORDER BY updated_at DESC, id LIMIT ?1",
-            )
-            .map_err(|e| e.to_string())?;
-        for r in stmt.query_map(params![lim], map_row).map_err(|e| e.to_string())?.flatten() {
-            out.push(r);
-        }
+        .map_err(|e| e.to_string())?;
+    for r in rows.flatten() {
+        out.push(r);
     }
     Ok(out)
 }
@@ -953,54 +1029,43 @@ fn query_agents_on_conn(
 fn query_commands_on_conn(
     conn: &Connection,
     project: Option<&str>,
+    session: Option<&str>,
     since_ms: Option<i64>,
     limit: usize,
 ) -> Result<Vec<CommandRow>, String> {
     let lim = limit.clamp(1, 200) as i64;
     let min_ts = since_ms.unwrap_or(0);
+    let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
+    let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
     let mut out = Vec::new();
-    let map_row = |r: &rusqlite::Row| -> rusqlite::Result<CommandRow> {
-        Ok(CommandRow {
-            id: r.get(0)?,
-            session_id: r.get(1)?,
-            agent_id: r.get(2)?,
-            project: r.get(3)?,
-            command_line: r.get(4)?,
-            tool_summary: r.get(5)?,
-            status: r.get(6)?,
-            exit_code: r.get(7)?,
-            output_preview: r.get(8)?,
-            started_at: r.get(9)?,
-            finished_at: r.get(10)?,
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, agent_id, project, command_line, tool_summary,
+                    status, exit_code, output_preview, started_at, finished_at
+             FROM commands
+             WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR session_id = ?2) AND started_at >= ?3
+             ORDER BY started_at DESC, id DESC LIMIT ?4",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![proj, sess, min_ts, lim], |r| {
+            Ok(CommandRow {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                agent_id: r.get(2)?,
+                project: r.get(3)?,
+                command_line: r.get(4)?,
+                tool_summary: r.get(5)?,
+                status: r.get(6)?,
+                exit_code: r.get(7)?,
+                output_preview: r.get(8)?,
+                started_at: r.get(9)?,
+                finished_at: r.get(10)?,
+            })
         })
-    };
-
-    if let Some(proj) = project.filter(|p| !p.is_empty()) {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, session_id, agent_id, project, command_line, tool_summary,
-                        status, exit_code, output_preview, started_at, finished_at
-                 FROM commands
-                 WHERE project = ?1 AND started_at >= ?2
-                 ORDER BY started_at DESC, id DESC LIMIT ?3",
-            )
-            .map_err(|e| e.to_string())?;
-        for r in stmt.query_map(params![proj, min_ts, lim], map_row).map_err(|e| e.to_string())?.flatten() {
-            out.push(r);
-        }
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, session_id, agent_id, project, command_line, tool_summary,
-                        status, exit_code, output_preview, started_at, finished_at
-                 FROM commands
-                 WHERE started_at >= ?1
-                 ORDER BY started_at DESC, id DESC LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        for r in stmt.query_map(params![min_ts, lim], map_row).map_err(|e| e.to_string())?.flatten() {
-            out.push(r);
-        }
+        .map_err(|e| e.to_string())?;
+    for r in rows.flatten() {
+        out.push(r);
     }
     Ok(out)
 }
@@ -1009,6 +1074,7 @@ pub fn query_cli(
     data_dir: &Path,
     kind: &str,
     project: Option<&str>,
+    session: Option<&str>,
     since_ms: Option<i64>,
     limit: usize,
 ) -> Result<serde_json::Value, String> {
@@ -1023,12 +1089,12 @@ pub fn query_cli(
 
     match kind {
         "commands" => {
-            let rows = query_commands_on_conn(&conn, project, since_ms, lim)?;
+            let rows = query_commands_on_conn(&conn, project, session, since_ms, lim)?;
             let truncated = rows.len() == lim;
             Ok(json!({ "ok": true, "kind": "commands", "rows": rows, "truncated": truncated }))
         }
         "agents" => {
-            let rows = query_agents_on_conn(&conn, project, lim)?;
+            let rows = query_agents_on_conn(&conn, project, session, lim)?;
             let truncated = rows.len() == lim;
             Ok(json!({ "ok": true, "kind": "agents", "rows": rows, "truncated": truncated }))
         }
@@ -1051,31 +1117,63 @@ pub fn query_cli(
                     detail: r.get(11)?,
                 })
             };
-            if let Some(proj) = project.filter(|p| !p.is_empty()) {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-                         FROM activity_logs WHERE project = ?1 AND ts >= ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
-                    )
-                    .map_err(|e| e.to_string())?;
-                for r in stmt.query_map(params![proj, min_ts, lim as i64], map_row).map_err(|e| e.to_string())?.flatten() {
-                    rows.push(r);
-                }
-            } else {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-                         FROM activity_logs WHERE ts >= ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
-                    )
-                    .map_err(|e| e.to_string())?;
-                for r in stmt.query_map(params![min_ts, lim as i64], map_row).map_err(|e| e.to_string())?.flatten() {
-                    rows.push(r);
-                }
+            let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
+            let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
+                     FROM activity_logs
+                     WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR session_id = ?2) AND ts >= ?3
+                     ORDER BY ts DESC, id DESC LIMIT ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            for r in stmt.query_map(params![proj, sess, min_ts, lim as i64], map_row).map_err(|e| e.to_string())?.flatten() {
+                rows.push(r);
             }
             let truncated = rows.len() == lim;
             Ok(json!({ "ok": true, "kind": "timeline", "rows": rows, "truncated": truncated }))
         }
         "summary" => {
+            if let Some(sess) = session.filter(|s| !s.is_empty()) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT day, SUM(tokens_in), SUM(tokens_out), SUM(cache_write), SUM(cache_read), SUM(cost_usd)
+                         FROM usage_events WHERE session_id = ?1 GROUP BY day ORDER BY day DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut total = RollupBucket::default();
+                let mut by_day: HashMap<String, RollupBucket> = HashMap::new();
+                let rows = stmt
+                    .query_map(params![sess], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, i64>(3)? as u64,
+                            r.get::<_, i64>(4)? as u64,
+                            r.get::<_, f64>(5)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for (day, ti, to, cw, cr, cost) in rows.flatten() {
+                    total.tokens_in += ti;
+                    total.tokens_out += to;
+                    total.cache_write += cw;
+                    total.cache_read += cr;
+                    total.cost_usd += cost;
+                    by_day.insert(
+                        day,
+                        RollupBucket { tokens_in: ti, tokens_out: to, cache_write: cw, cache_read: cr, cost_usd: cost },
+                    );
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "kind": "summary",
+                    "sessionId": sess,
+                    "total": total,
+                    "byDay": by_day
+                }));
+            }
             let cache = load_cache_from_db(&conn);
             Ok(json!({
                 "ok": true,
@@ -1148,6 +1246,7 @@ mod tests {
         db.as_ref().unwrap().upsert_agent(AgentInput {
             id: "ag1".into(),
             project: "projA".into(),
+            session_id: "root-1".into(),
             role: "Coder".into(),
             type_name: "self".into(),
             provider: "claude-code".into(),
@@ -1191,8 +1290,16 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert!(!cmds[0].command_line.contains("secret12345"));
 
-        let cli_res = query_cli(&dir1, "commands", Some("projA"), None, 10).unwrap();
+        let cli_res = query_cli(&dir1, "commands", Some("projA"), None, None, 10).unwrap();
         assert_eq!(cli_res["rows"].as_array().unwrap().len(), 1);
+        let by_sess = query_cli(&dir1, "commands", None, Some("s1"), None, 10).unwrap();
+        assert_eq!(by_sess["rows"].as_array().unwrap().len(), 1);
+        let other_sess = query_cli(&dir1, "commands", None, Some("nope"), None, 10).unwrap();
+        assert_eq!(other_sess["rows"].as_array().unwrap().len(), 0);
+        let ag_sess = query_cli(&dir1, "agents", None, Some("root-1"), None, 10).unwrap();
+        assert_eq!(ag_sess["rows"].as_array().unwrap().len(), 1);
+        let sum_sess = query_cli(&dir1, "summary", None, Some("s1"), None, 10).unwrap();
+        assert_eq!(sum_sess["total"]["tokensIn"].as_u64().unwrap(), 100_000);
 
         switch_data_dir(&mut db, &dir2, true).unwrap();
         let sum2 = db.as_ref().unwrap().query_summary();

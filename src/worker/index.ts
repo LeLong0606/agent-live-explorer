@@ -8,7 +8,6 @@ import {
 } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
-  type AgentInfo,
   type AgentProvider,
   type CommandWindowEntry,
   type GitFileChange,
@@ -17,6 +16,18 @@ import {
   type TreeNode,
   type TreeScanMeta,
 } from '../shared/types.ts';
+function formatLocalDay(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getProjectKey(workspaceRoot: string | null, workspaceName: string | null): string {
+  return workspaceRoot ? normalizeWindowsPath(workspaceRoot) : workspaceName || 'default';
+}
+
 import { ClaudeCodeTailer } from './adapters/claude-code-tailer.ts';
 import { CodexTailer } from './adapters/codex-tailer.ts';
 import { FsFallbackAdapter } from './adapters/fs-fallback-adapter.ts';
@@ -163,14 +174,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void smartNotifier.checkContextThreshold(metrics.contextTokens, metrics.activeModel);
 
       if (coreClient.isReady()) {
-        const nowMs = Date.now();
-        const dayStr = new Date(nowMs).toISOString().slice(0, 10);
-        const proj = workspaceName || workspaceRoot || 'default';
+        const proj = getProjectKey(workspaceRoot, workspaceName);
         for (const ag of subagentRegistry.getAgents()) {
           void coreClient
             .request('upsert_agent', {
               id: ag.id,
               project: proj,
+              sessionId: ag.rootConvId ?? ag.id,
               role: ag.role,
               typeName: ag.typeName,
               provider: ag.provider ?? '',
@@ -188,37 +198,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               lastThinking: ag.lastThinking ?? '',
             })
             .catch(() => {});
-
-          if (ag.turns <= 0 || (ag.inputTokens <= 0 && ag.outputTokens <= 0 && ag.cacheReadTokens <= 0)) {
-            continue;
-          }
-          void coreClient
-            .request('record_usage', {
-              sessionId: ag.id,
-              requestId: `turn-${ag.turns}`,
-              messageId: `ag-${ag.id}-t${ag.turns}`,
-              project: proj,
-              model: ag.model || metrics.activeModel || 'claude-sonnet',
-              day: dayStr,
-              ts: nowMs,
-              tokensIn: ag.inputTokens,
-              tokensOut: ag.outputTokens,
-              cacheWrite5m: 0,
-              cacheWrite1h: 0,
-              cacheRead: ag.cacheReadTokens,
-              customRates: settings.customModelRates ?? {},
-            })
-            .catch(() => {});
         }
       }
     },
     (ev) => {
       if (!coreClient.isReady()) return;
-      const proj = workspaceName || workspaceRoot || 'default';
-      const dayStr = new Date(ev.timestamp).toISOString().slice(0, 10);
+      const proj = getProjectKey(workspaceRoot, workspaceName);
+      const dayStr = formatLocalDay(ev.timestamp);
       void coreClient
         .request('record_log', {
-          sessionId: ev.agentId,
+          sessionId: ev.rootConvId ?? ev.agentId,
           project: proj,
           kind: ev.kind,
           day: dayStr,
@@ -241,11 +230,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     (cmd) => {
       if (!coreClient.isReady()) return;
-      const proj = workspaceName || workspaceRoot || 'default';
+      const proj = getProjectKey(workspaceRoot, workspaceName);
       void coreClient
         .request('upsert_command', {
           id: cmd.id,
-          sessionId: cmd.agentId,
+          sessionId: cmd.rootConvId ?? cmd.agentId,
           agentId: cmd.agentId,
           project: proj,
           commandLine: cmd.commandLine,
@@ -325,6 +314,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const recentHookEvents = new Map<string, { source: NormalizedToolEvent['source']; at: number }>();
 
   const handleEvent = (ev: NormalizedToolEvent) => {
+    if (!ev.rootConvId) {
+      const resolvedRoot = subagentRegistry.getRootConvId(ev.agentId);
+      if (resolvedRoot) ev.rootConvId = resolvedRoot;
+    }
     const now = Date.now();
     // Only suppress duplicate events of the same kind (or noisy fs_change right after an authoritative tool event)
     // Never drop tool_end after tool_start across sources so stateMachine and agentModel always resolve cleanly
@@ -367,11 +360,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     if (coreClient.isReady() && ev.kind !== 'tool_start') {
       const nowMs = ev.timestamp || Date.now();
-      const dayStr = new Date(nowMs).toISOString().slice(0, 10);
-      const proj = workspaceName || workspaceRoot || 'default';
+      const dayStr = formatLocalDay(nowMs);
+      const proj = getProjectKey(workspaceRoot, workspaceName);
       void coreClient
         .request('record_log', {
-          sessionId: ev.agentId || 'main',
+          sessionId: ev.rootConvId ?? (ev.agentId || 'main'),
           project: proj,
           kind: `${ev.source}:${ev.toolName}`,
           day: dayStr,
@@ -476,6 +469,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     subagentRegistry,
     commandStore,
     onEvent: handleEvent,
+    onUsageTurn: (turn) => {
+      if (!coreClient.isReady()) return;
+      const proj = getProjectKey(workspaceRoot, workspaceName);
+      void coreClient
+        .request('record_usage', {
+          sessionId: turn.sessionId,
+          requestId: turn.requestId,
+          messageId: turn.messageId,
+          project: proj,
+          model: turn.model,
+          day: formatLocalDay(turn.ts),
+          ts: turn.ts,
+          tokensIn: turn.tokensIn,
+          tokensOut: turn.tokensOut,
+          cacheWrite5m: turn.cacheWrite5m,
+          cacheWrite1h: turn.cacheWrite1h,
+          cacheRead: turn.cacheRead,
+          customRates: settings.customModelRates ?? {},
+        })
+        .catch(() => {});
+    },
     onError: (err) => {
       orca.log(`[agent-live-explorer] Claude Code tailer error: ${String(err)}`);
     },
@@ -585,7 +599,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     getUsageSummary: async () => {
       if (!coreClient.isReady()) return null;
       try {
-        return await coreClient.request('query_summary', {});
+        return await coreClient.request('query_summary', {
+          today: formatLocalDay(Date.now()),
+        });
       } catch {
         return null;
       }
@@ -670,18 +686,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
 
-        // Hydrate persisted Agents, Commands, and Timeline before live tailers run
+        // Hydrate persisted Commands and Timeline before live tailers run (keep Agents tab strictly live)
         if (coreClient.isReady() && workspaceRoot) {
-          const proj = workspaceName || workspaceRoot;
+          const proj = getProjectKey(workspaceRoot, workspaceName);
           try {
-            const [agRes, cmdRes, logRes] = await Promise.all([
-              coreClient.request<{ rows?: AgentInfo[] }>('query_agents', { project: proj, limit: 30 }),
+            const [cmdRes, logRes] = await Promise.all([
               coreClient.request<{ rows?: CommandWindowEntry[] }>('query_commands', { project: proj, limit: 30 }),
               coreClient.request<{ rows?: Array<{ id: number; kind: string; ts: number; payload: string; agentId: string; agentRole: string; agentColor: string; title: string; detail: string }> }>('query_logs', { project: proj, limit: 50 }),
             ]);
-            if (Array.isArray(agRes?.rows)) {
-              subagentRegistry.hydrateAgents(agRes.rows);
-            }
             if (Array.isArray(cmdRes?.rows)) {
               commandStore.hydrateCommands(cmdRes.rows);
             }

@@ -87,6 +87,7 @@ export class IpcBridge {
           tree: info.tree,
           treeMeta: info.treeMeta,
           statuses: stateMachine.getStatuses(),
+          fileStatuses: stateMachine.getStatusEntries(),
           gitChanges: this.deps.getGitChanges?.() ?? {},
           pinnedFiles: stateMachine.getPinnedFiles(),
           lastModifiedFile: stateMachine.getLastModifiedFile(),
@@ -244,6 +245,7 @@ export class IpcBridge {
     const { orca, stateMachine } = this.deps;
     const payload: DeltaPanelEvent = {
       statuses: stateMachine.getStatuses(),
+          fileStatuses: stateMachine.getStatusEntries(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),
@@ -277,6 +279,7 @@ export class IpcBridge {
       tree: [],
       treeMeta: info.treeMeta,
       statuses: stateMachine.getStatuses(),
+          fileStatuses: stateMachine.getStatusEntries(),
       gitChanges: this.deps.getGitChanges?.() ?? {},
       pinnedFiles: stateMachine.getPinnedFiles(),
       lastModifiedFile: stateMachine.getLastModifiedFile(),

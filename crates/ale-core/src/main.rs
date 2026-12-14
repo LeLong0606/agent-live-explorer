@@ -115,7 +115,8 @@ fn handle_request(
             let Some(ref db) = db_handle else {
                 return Response::err(req.id, "DB not initialized");
             };
-            let summary = db.query_summary();
+            let today = req.args["today"].as_str();
+            let summary = db.query_summary_for_day(today);
             Response::ok(req.id, serde_json::to_value(summary).unwrap_or_default())
         }
         "query_logs" => {
@@ -210,6 +211,7 @@ fn parse_since_ms(raw: &str) -> Result<i64, String> {
 fn run_cli_query(args: &[String]) -> i32 {
     let mut kind = "summary".to_string();
     let mut project: Option<String> = None;
+    let mut session: Option<String> = None;
     let mut limit: usize = 20;
     let mut since_ms: Option<i64> = None;
     let mut data_dir = default_orca_data_dir();
@@ -237,6 +239,7 @@ fn run_cli_query(args: &[String]) -> i32 {
         let res: Result<(), String> = match flag {
             "--kind" => next_val(&mut i, val_opt).map(|v| kind = v),
             "--project" => next_val(&mut i, val_opt).map(|v| project = Some(v)),
+            "--session" => next_val(&mut i, val_opt).map(|v| session = Some(v)),
             "--limit" => next_val(&mut i, val_opt).and_then(|v| {
                 limit = v.parse().map_err(|_| format!("Invalid --limit: {v}"))?;
                 Ok(())
@@ -255,7 +258,7 @@ fn run_cli_query(args: &[String]) -> i32 {
         i += 1;
     }
 
-    match query_cli(&data_dir, &kind, project.as_deref(), since_ms, limit) {
+    match query_cli(&data_dir, &kind, project.as_deref(), session.as_deref(), since_ms, limit) {
         Ok(val) => {
             println!("{val}");
             0

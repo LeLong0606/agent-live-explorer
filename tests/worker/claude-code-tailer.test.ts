@@ -263,5 +263,7 @@ describe('ClaudeCodeTailer', () => {
     expect(agents).toHaveLength(1);
     expect(agents[0].isMain).toBe(false);
     expect(agents[0].provider).toBe('claude-code');
+    expect(agents[0].rootConvId).toBe('claude:sess-main');
+    expect(agents[0].parentConvId).toBe('claude:sess-main');
   });
 });

@@ -5,6 +5,17 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-14
+
+### Added
+- **Per-conversation binding (`rootConvId`)** across Antigravity, Claude Code and Codex CLI. Subagents inherit their parent chat's root; concurrent chats of the same provider each get their own main agent. Agents, Timeline, Commands, file highlights and Ctx/Cache/Out/Turns are filtered per conversation.
+- **Header Conversation Switcher:** `Auto` follows the most active chat (anti-thrash: 2.5s quiet + 3s cooldown) or pin a chat manually; fixed-position dropdown never clips in narrow sidebars.
+- **SQLite v4 + CLI:** non-destructive migration adds `agents.session_id` and session indexes; `ale-core query --session <id>` filters agents, commands, timeline and summary.
+
+### Fixed
+- Claude Code billing is recorded per turn (4-bucket, local-day rollups); v3 migration clears previously inflated usage totals.
+- Agents tab no longer shows a phantom standby agent or stale agents from other projects; context no longer sums cumulative cache reads.
+- Settings popover is clamped inside the panel viewport; the top bar now wraps instead of hiding the switcher, settings and status when the sidebar is shrunk.
 ## [0.8.2] - 2026-12-14
 
 ### Fixed

@@ -87,6 +87,7 @@ describe('SubagentRegistry', () => {
     expect(metrics.totalTurns).toBe(2);
 
     // Subagent running another model must not hijack Main Agent's activeModel in global TokenMetrics
+    reg.registerPendingInvoke('aaaaaaaa-1111-2222-3333-444444444444', 'Flash Helper', 'research', undefined, 'antigravity');
     reg.recordTurnMetrics('bbbbbbbb-1111-2222-3333-444444444444', {
       stepIndex: 1,
       model: 'gemini-2.5-flash-lite',
@@ -202,8 +203,55 @@ describe('SubagentRegistry', () => {
     const ag = reg.getAgents().find((a) => a.id === 'db-ag-1');
     expect(ag).toBeDefined();
     expect(ag?.status).toBe('idle');
-    expect(ag?.contextTokens).toBe(2000);
+    expect(ag?.contextTokens).toBe(0);
     expect(ag?.latestCacheReadTokens).toBe(0);
     expect(ag?.lastActivityAt).toBe(2000);
+  });
+});
+
+describe('SubagentRegistry per-conversation roots', () => {
+  it('gives each concurrent same-provider conversation its own main agent and caps timeline per root', () => {
+    const reg = new SubagentRegistry();
+    const a = reg.touchAgent('claude:aaa', 'claude-sonnet-4-6', 'claude-code');
+    const b = reg.touchAgent('claude:bbb', 'claude-sonnet-4-6', 'claude-code');
+    expect(a.isMain).toBe(true);
+    expect(b.isMain).toBe(true);
+    expect(a.rootConvId).toBe('claude:aaa');
+    expect(b.rootConvId).toBe('claude:bbb');
+
+    reg.registerParent('claude:aaa-sub', 'claude:aaa');
+    const sub = reg.touchAgent('claude:aaa-sub', undefined, 'claude-code', true);
+    expect(sub.isMain).toBe(false);
+    expect(sub.rootConvId).toBe('claude:aaa');
+    expect(reg.resolveRootConvId('claude:aaa-sub')).toBe('claude:aaa');
+
+    for (let i = 0; i < 60; i++) {
+      reg.recordTimelineEvent({
+        timestamp: 1000 + i,
+        agentId: 'claude:aaa',
+        agentRole: 'Claude Code',
+        agentColor: '#d97757',
+        kind: 'tool',
+        title: `A${i}`,
+      });
+    }
+    reg.recordTimelineEvent({
+      timestamp: 5000,
+      agentId: 'claude:bbb',
+      agentRole: 'Claude Code',
+      agentColor: '#d97757',
+      kind: 'tool',
+      title: 'B0',
+    });
+    const tl = reg.getTimeline();
+    expect(tl.filter((t) => t.rootConvId === 'claude:aaa')).toHaveLength(50);
+    expect(tl.filter((t) => t.rootConvId === 'claude:bbb')).toHaveLength(1);
+  });
+
+  it('survives parent cycles when resolving the root', () => {
+    const reg = new SubagentRegistry();
+    reg.registerParent('x', 'y');
+    reg.registerParent('y', 'x');
+    expect(['x', 'y']).toContain(reg.resolveRootConvId('x'));
   });
 });
