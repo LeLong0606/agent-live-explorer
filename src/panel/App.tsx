@@ -133,11 +133,23 @@ export function App() {
     [transport]
   );
 
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     if (reloadTick === 0) return;
-    for (const relPath of collectLoadedDirs(treeRef.current)) {
-      void handleExpandDir(relPath);
-    }
+    if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null;
+      for (const relPath of collectLoadedDirs(treeRef.current)) {
+        void handleExpandDir(relPath);
+      }
+    }, 1500);
+    return () => {
+      if (reloadTimerRef.current) {
+        clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = null;
+      }
+    };
   }, [reloadTick, handleExpandDir]);
 
   useEffect(() => {

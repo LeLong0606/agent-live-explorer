@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  package-and-upload:
-    name: Package & Attach Release Artifacts
+  build-js:
+    name: Build & Test JS/TS
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -30,7 +30,95 @@ jobs:
           npm run typecheck
           npm run test
           npm run build
-          npm run package
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist/
+
+  build-core:
+    name: Build ale-core (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: ale-core.exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: ale-core
+          - os: macos-14
+            target: x86_64-apple-darwin
+            bin: ale-core
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: ale-core
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools (Linux)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run cargo test
+        if: matrix.target != 'x86_64-unknown-linux-musl' && matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --manifest-path crates/ale-core/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path crates/ale-core/Cargo.toml
+
+      - name: Ad-hoc codesign (macOS)
+        if: runner.os == 'macOS'
+        run: codesign -s - "crates/ale-core/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+      - name: Upload core binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ale-core-${{ matrix.target }}
+          path: crates/ale-core/target/${{ matrix.target }}/release/${{ matrix.bin }}
+
+  package:
+    name: Package & Publish Release
+    needs: [build-js, build-core]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Download dist
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist/
+
+      - name: Download core binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ale-core-*
+          path: core-bins/
+
+      - name: Package per-OS bundles
+        run: |
+          rm -rf release-artifacts
+          node scripts/package-release.mjs --target x86_64-pc-windows-msvc --binary core-bins/ale-core-x86_64-pc-windows-msvc/ale-core.exe
+          node scripts/package-release.mjs --target aarch64-apple-darwin --binary core-bins/ale-core-aarch64-apple-darwin/ale-core
+          node scripts/package-release.mjs --target x86_64-apple-darwin --binary core-bins/ale-core-x86_64-apple-darwin/ale-core
+          node scripts/package-release.mjs --target x86_64-unknown-linux-musl --binary core-bins/ale-core-x86_64-unknown-linux-musl/ale-core
 
       - name: Upload artifacts to GitHub Release
         env:
@@ -38,9 +126,9 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/SHA256SUMS.txt --clobber
+            gh release upload "$TAG_NAME" release-artifacts/*.zip release-artifacts/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG_NAME" release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/SHA256SUMS.txt \
+            gh release create "$TAG_NAME" release-artifacts/*.zip release-artifacts/SHA256SUMS.txt \
               --title "$TAG_NAME" \
               --generate-notes
           fi

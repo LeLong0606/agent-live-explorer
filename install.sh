@@ -305,6 +305,15 @@ else
     cp "$REPO_DIR/package.json" "$STAGE_DIR/"
   fi
   cp -R "$REPO_DIR/dist" "$STAGE_DIR/dist"
+  if [[ -d "$REPO_DIR/bin" ]]; then
+    cp -R "$REPO_DIR/bin" "$STAGE_DIR/bin"
+    if [[ -f "$STAGE_DIR/bin/ale-core" ]]; then
+      chmod +x "$STAGE_DIR/bin/ale-core" || true
+    fi
+  fi
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    xattr -dr com.apple.quarantine "$STAGE_DIR" 2>/dev/null || true
+  fi
   info "Step 4/5: Installing plugin [Standard mode (install)]..."
   CMD_ARGS=("plugin" "install" "$STAGE_DIR")
 fi

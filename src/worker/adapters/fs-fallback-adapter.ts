@@ -4,7 +4,21 @@ import type { NormalizedToolEvent } from '../../shared/types.ts';
 import { toWorkspaceRelative } from '../path-utils.ts';
 import { IGNORED_DIR_NAMES } from '../workspace-tree.ts';
 
-const IGNORED_DIRS = Array.from(IGNORED_DIR_NAMES, (dir) => `**/${dir}/**`);
+export function isIgnoredPath(filePath: string, root?: string): boolean {
+  let target = filePath;
+  if (root) {
+    const rel = path.relative(root, filePath);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      target = rel;
+    }
+  }
+  const parts = target.split(/[\\/]/);
+  for (const part of parts) {
+    if (part && IGNORED_DIR_NAMES.has(part)) return true;
+  }
+  return false;
+}
+
 const WATCH_MAX_DEPTH = 8;
 
 export type TreeChangeCallback = (kind: 'add' | 'unlink' | 'addDir' | 'unlinkDir', relPath: string) => void;
@@ -26,14 +40,10 @@ export class FsFallbackAdapter {
     const root = this.workspaceRoot;
 
     this.watcher = chokidar.watch(root, {
-      ignored: IGNORED_DIRS,
+      ignored: (p) => isIgnoredPath(p, root),
       ignoreInitial: true,
       persistent: true,
       depth: WATCH_MAX_DEPTH,
-      awaitWriteFinish: {
-        stabilityThreshold: 80,
-        pollInterval: 30,
-      },
     });
     this.watcher.on('error', () => {
       // Ignore EMFILE/EPERM/ENOSPC watcher errors so the worker stays healthy
@@ -86,10 +96,6 @@ export class FsFallbackAdapter {
       this.gitMetaWatcher = chokidar.watch(gitTargets, {
         ignoreInitial: true,
         persistent: true,
-        awaitWriteFinish: {
-          stabilityThreshold: 120,
-          pollInterval: 40,
-        },
       });
       this.gitMetaWatcher.on('change', () => this.onGitMetaChange?.());
       this.gitMetaWatcher.on('add', () => this.onGitMetaChange?.());

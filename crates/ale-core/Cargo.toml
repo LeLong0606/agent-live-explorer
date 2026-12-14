@@ -1,0 +1,22 @@
+[package]
+name = "ale-core"
+version = "0.7.0"
+edition = "2021"
+
+[dependencies]
+crossbeam-channel = "0.5"
+# Pure-Rust Git engine; minimal features to keep compile fast and binary small
+gix = { version = "0.70", default-features = false, features = ["status", "index", "revision", "blob-diff"] }
+ignore = "0.4"
+notify = "8.0"
+notify-debouncer-mini = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

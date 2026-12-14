@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { diffLines } from 'diff';
 import type { DiffHunk, DiffPayload, FileActivityState, HunkLine } from '../shared/types.ts';
+import type { CoreClient } from './core-client.ts';
 import { detectLanguage } from '../shared/languages.ts';
 import { isGuardedPath, isSecretPath } from './path-utils.ts';
 
@@ -112,6 +113,11 @@ export function computeFocusedDiff(
 export class DiffEngine {
   private readonly cache = new Map<string, string>();
   private readonly revealedPaths = new Set<string>();
+  private coreClient: CoreClient | null = null;
+
+  setCoreClient(client: CoreClient | null): void {
+    this.coreClient = client;
+  }
 
   revealPath(relPath: string): void {
     this.revealedPaths.add(relPath);
@@ -240,6 +246,37 @@ export class DiffEngine {
     }
 
     const newText = buf.toString('utf8');
+
+    // Try Rust ale-core diff when ready (unless baseline is already cached in TS)
+    if (this.coreClient?.isReady() && mode === 'focused' && !this.cache.has(relPath)) {
+      try {
+        const res = await this.coreClient.request<{
+          tooLarge: boolean;
+          isBinary: boolean;
+          added: number;
+          removed: number;
+          hunks: DiffHunk[];
+        }>('file_diff', { root: workspaceRoot, rel: relPath, newText });
+        if (res && Array.isArray(res.hunks)) {
+          return {
+            relPath,
+            state,
+            added: res.added ?? 0,
+            removed: res.removed ?? 0,
+            hunks: res.hunks,
+            isBinary: Boolean(res.isBinary),
+            isTooLarge: Boolean(res.tooLarge),
+            sizeBytes: buf.length,
+            isMasked: false,
+            isGuarded,
+            language,
+          };
+        }
+      } catch {
+        // Fallback to JS diff below
+      }
+    }
+
     let oldText = this.cache.get(relPath);
     if (oldText === undefined) {
       const headText = await this.readGitHead(workspaceRoot, relPath);

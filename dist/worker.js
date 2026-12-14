@@ -1,5 +1,9 @@
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 
+// src/worker/index.ts
+import path12 from "node:path";
+import { fileURLToPath } from "node:url";
+
 // src/shared/model-context.ts
 var LEGACY_DEFAULT_CONTEXT_WARN_TOKENS = 16e4;
 var MIN_CUSTOM_CONTEXT_MAX = 16e3;
@@ -1480,7 +1484,7 @@ var ReaddirpStream = class extends Readable {
     this._directoryFilter = normalizeFilter(opts.directoryFilter);
     const statMethod = opts.lstat ? lstat : stat;
     if (wantBigintFsStats) {
-      this._stat = (path11) => statMethod(path11, { bigint: true });
+      this._stat = (path13) => statMethod(path13, { bigint: true });
     } else {
       this._stat = statMethod;
     }
@@ -1505,8 +1509,8 @@ var ReaddirpStream = class extends Readable {
         const par = this.parent;
         const fil = par && par.files;
         if (fil && fil.length > 0) {
-          const { path: path11, depth } = par;
-          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path11));
+          const { path: path13, depth } = par;
+          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path13));
           const awaited = await Promise.all(slice);
           for (const entry of awaited) {
             if (!entry)
@@ -1546,20 +1550,20 @@ var ReaddirpStream = class extends Readable {
       this.reading = false;
     }
   }
-  async _exploreDir(path11, depth) {
+  async _exploreDir(path13, depth) {
     let files;
     try {
-      files = await readdir(path11, this._rdOptions);
+      files = await readdir(path13, this._rdOptions);
     } catch (error) {
       this._onError(error);
     }
-    return { files, depth, path: path11 };
+    return { files, depth, path: path13 };
   }
-  async _formatEntry(dirent, path11) {
+  async _formatEntry(dirent, path13) {
     let entry;
     const basename3 = this._isDirent ? dirent.name : dirent;
     try {
-      const fullPath = presolve(pjoin(path11, basename3));
+      const fullPath = presolve(pjoin(path13, basename3));
       entry = { path: prelative(this._root, fullPath), fullPath, basename: basename3 };
       entry[this._statsProp] = this._isDirent ? dirent : await this._stat(fullPath);
     } catch (err) {
@@ -1959,16 +1963,16 @@ var delFromSet = (main, prop, item) => {
 };
 var isEmptySet = (val) => val instanceof Set ? val.size === 0 : !val;
 var FsWatchInstances = /* @__PURE__ */ new Map();
-function createFsWatchInstance(path11, options, listener, errHandler, emitRaw) {
+function createFsWatchInstance(path13, options, listener, errHandler, emitRaw) {
   const handleEvent = (rawEvent, evPath) => {
-    listener(path11);
-    emitRaw(rawEvent, evPath, { watchedPath: path11 });
-    if (evPath && path11 !== evPath) {
-      fsWatchBroadcast(sysPath.resolve(path11, evPath), KEY_LISTENERS, sysPath.join(path11, evPath));
+    listener(path13);
+    emitRaw(rawEvent, evPath, { watchedPath: path13 });
+    if (evPath && path13 !== evPath) {
+      fsWatchBroadcast(sysPath.resolve(path13, evPath), KEY_LISTENERS, sysPath.join(path13, evPath));
     }
   };
   try {
-    return fs_watch(path11, {
+    return fs_watch(path13, {
       persistent: options.persistent
     }, handleEvent);
   } catch (error) {
@@ -1984,12 +1988,12 @@ var fsWatchBroadcast = (fullPath, listenerType, val1, val2, val3) => {
     listener(val1, val2, val3);
   });
 };
-var setFsWatchListener = (path11, fullPath, options, handlers) => {
+var setFsWatchListener = (path13, fullPath, options, handlers) => {
   const { listener, errHandler, rawEmitter } = handlers;
   let cont = FsWatchInstances.get(fullPath);
   let watcher;
   if (!options.persistent) {
-    watcher = createFsWatchInstance(path11, options, listener, errHandler, rawEmitter);
+    watcher = createFsWatchInstance(path13, options, listener, errHandler, rawEmitter);
     if (!watcher)
       return;
     return watcher.close.bind(watcher);
@@ -2000,7 +2004,7 @@ var setFsWatchListener = (path11, fullPath, options, handlers) => {
     addAndConvert(cont, KEY_RAW, rawEmitter);
   } else {
     watcher = createFsWatchInstance(
-      path11,
+      path13,
       options,
       fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
       errHandler,
@@ -2015,7 +2019,7 @@ var setFsWatchListener = (path11, fullPath, options, handlers) => {
         cont.watcherUnusable = true;
       if (isWindows && error.code === "EPERM") {
         try {
-          const fd = await open(path11, "r");
+          const fd = await open(path13, "r");
           await fd.close();
           broadcastErr(error);
         } catch (err) {
@@ -2046,7 +2050,7 @@ var setFsWatchListener = (path11, fullPath, options, handlers) => {
   };
 };
 var FsWatchFileInstances = /* @__PURE__ */ new Map();
-var setFsWatchFileListener = (path11, fullPath, options, handlers) => {
+var setFsWatchFileListener = (path13, fullPath, options, handlers) => {
   const { listener, rawEmitter } = handlers;
   let cont = FsWatchFileInstances.get(fullPath);
   const copts = cont && cont.options;
@@ -2068,7 +2072,7 @@ var setFsWatchFileListener = (path11, fullPath, options, handlers) => {
         });
         const currmtime = curr.mtimeMs;
         if (curr.size !== prev.size || currmtime > prev.mtimeMs || currmtime === 0) {
-          foreach(cont.listeners, (listener2) => listener2(path11, curr));
+          foreach(cont.listeners, (listener2) => listener2(path13, curr));
         }
       })
     };
@@ -2096,13 +2100,13 @@ var NodeFsHandler = class {
    * @param listener on fs change
    * @returns closer for the watcher instance
    */
-  _watchWithNodeFs(path11, listener) {
+  _watchWithNodeFs(path13, listener) {
     const opts = this.fsw.options;
-    const directory = sysPath.dirname(path11);
-    const basename3 = sysPath.basename(path11);
+    const directory = sysPath.dirname(path13);
+    const basename3 = sysPath.basename(path13);
     const parent = this.fsw._getWatchedDir(directory);
     parent.add(basename3);
-    const absolutePath = sysPath.resolve(path11);
+    const absolutePath = sysPath.resolve(path13);
     const options = {
       persistent: opts.persistent
     };
@@ -2112,12 +2116,12 @@ var NodeFsHandler = class {
     if (opts.usePolling) {
       const enableBin = opts.interval !== opts.binaryInterval;
       options.interval = enableBin && isBinaryPath(basename3) ? opts.binaryInterval : opts.interval;
-      closer = setFsWatchFileListener(path11, absolutePath, options, {
+      closer = setFsWatchFileListener(path13, absolutePath, options, {
         listener,
         rawEmitter: this.fsw._emitRaw
       });
     } else {
-      closer = setFsWatchListener(path11, absolutePath, options, {
+      closer = setFsWatchListener(path13, absolutePath, options, {
         listener,
         errHandler: this._boundHandleError,
         rawEmitter: this.fsw._emitRaw
@@ -2139,7 +2143,7 @@ var NodeFsHandler = class {
     let prevStats = stats;
     if (parent.has(basename3))
       return;
-    const listener = async (path11, newStats) => {
+    const listener = async (path13, newStats) => {
       if (!this.fsw._throttle(THROTTLE_MODE_WATCH, file, 5))
         return;
       if (!newStats || newStats.mtimeMs === 0) {
@@ -2153,11 +2157,11 @@ var NodeFsHandler = class {
             this.fsw._emit(EV.CHANGE, file, newStats2);
           }
           if ((isMacos || isLinux || isFreeBSD) && prevStats.ino !== newStats2.ino) {
-            this.fsw._closeFile(path11);
+            this.fsw._closeFile(path13);
             prevStats = newStats2;
             const closer2 = this._watchWithNodeFs(file, listener);
             if (closer2)
-              this.fsw._addPathCloser(path11, closer2);
+              this.fsw._addPathCloser(path13, closer2);
           } else {
             prevStats = newStats2;
           }
@@ -2189,7 +2193,7 @@ var NodeFsHandler = class {
    * @param item basename of this item
    * @returns true if no more processing is needed for this entry.
    */
-  async _handleSymlink(entry, directory, path11, item) {
+  async _handleSymlink(entry, directory, path13, item) {
     if (this.fsw.closed) {
       return;
     }
@@ -2199,7 +2203,7 @@ var NodeFsHandler = class {
       this.fsw._incrReadyCount();
       let linkPath;
       try {
-        linkPath = await fsrealpath(path11);
+        linkPath = await fsrealpath(path13);
       } catch (e) {
         this.fsw._emitReady();
         return true;
@@ -2209,12 +2213,12 @@ var NodeFsHandler = class {
       if (dir.has(item)) {
         if (this.fsw._symlinkPaths.get(full) !== linkPath) {
           this.fsw._symlinkPaths.set(full, linkPath);
-          this.fsw._emit(EV.CHANGE, path11, entry.stats);
+          this.fsw._emit(EV.CHANGE, path13, entry.stats);
         }
       } else {
         dir.add(item);
         this.fsw._symlinkPaths.set(full, linkPath);
-        this.fsw._emit(EV.ADD, path11, entry.stats);
+        this.fsw._emit(EV.ADD, path13, entry.stats);
       }
       this.fsw._emitReady();
       return true;
@@ -2243,9 +2247,9 @@ var NodeFsHandler = class {
         return;
       }
       const item = entry.path;
-      let path11 = sysPath.join(directory, item);
+      let path13 = sysPath.join(directory, item);
       current.add(item);
-      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path11, item)) {
+      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path13, item)) {
         return;
       }
       if (this.fsw.closed) {
@@ -2254,8 +2258,8 @@ var NodeFsHandler = class {
       }
       if (item === target || !target && !previous.has(item)) {
         this.fsw._incrReadyCount();
-        path11 = sysPath.join(dir, sysPath.relative(dir, path11));
-        this._addToNodeFs(path11, initialAdd, wh, depth + 1);
+        path13 = sysPath.join(dir, sysPath.relative(dir, path13));
+        this._addToNodeFs(path13, initialAdd, wh, depth + 1);
       }
     }).on(EV.ERROR, this._boundHandleError);
     return new Promise((resolve3, reject) => {
@@ -2324,13 +2328,13 @@ var NodeFsHandler = class {
    * @param depth Child path actually targeted for watch
    * @param target Child path actually targeted for watch
    */
-  async _addToNodeFs(path11, initialAdd, priorWh, depth, target) {
+  async _addToNodeFs(path13, initialAdd, priorWh, depth, target) {
     const ready = this.fsw._emitReady;
-    if (this.fsw._isIgnored(path11) || this.fsw.closed) {
+    if (this.fsw._isIgnored(path13) || this.fsw.closed) {
       ready();
       return false;
     }
-    const wh = this.fsw._getWatchHelpers(path11);
+    const wh = this.fsw._getWatchHelpers(path13);
     if (priorWh) {
       wh.filterPath = (entry) => priorWh.filterPath(entry);
       wh.filterDir = (entry) => priorWh.filterDir(entry);
@@ -2346,8 +2350,8 @@ var NodeFsHandler = class {
       const follow = this.fsw.options.followSymlinks;
       let closer;
       if (stats.isDirectory()) {
-        const absPath = sysPath.resolve(path11);
-        const targetPath = follow ? await fsrealpath(path11) : path11;
+        const absPath = sysPath.resolve(path13);
+        const targetPath = follow ? await fsrealpath(path13) : path13;
         if (this.fsw.closed)
           return;
         closer = await this._handleDir(wh.watchPath, stats, initialAdd, depth, target, wh, targetPath);
@@ -2357,29 +2361,29 @@ var NodeFsHandler = class {
           this.fsw._symlinkPaths.set(absPath, targetPath);
         }
       } else if (stats.isSymbolicLink()) {
-        const targetPath = follow ? await fsrealpath(path11) : path11;
+        const targetPath = follow ? await fsrealpath(path13) : path13;
         if (this.fsw.closed)
           return;
         const parent = sysPath.dirname(wh.watchPath);
         this.fsw._getWatchedDir(parent).add(wh.watchPath);
         this.fsw._emit(EV.ADD, wh.watchPath, stats);
-        closer = await this._handleDir(parent, stats, initialAdd, depth, path11, wh, targetPath);
+        closer = await this._handleDir(parent, stats, initialAdd, depth, path13, wh, targetPath);
         if (this.fsw.closed)
           return;
         if (targetPath !== void 0) {
-          this.fsw._symlinkPaths.set(sysPath.resolve(path11), targetPath);
+          this.fsw._symlinkPaths.set(sysPath.resolve(path13), targetPath);
         }
       } else {
         closer = this._handleFile(wh.watchPath, stats, initialAdd);
       }
       ready();
       if (closer)
-        this.fsw._addPathCloser(path11, closer);
+        this.fsw._addPathCloser(path13, closer);
       return false;
     } catch (error) {
       if (this.fsw._handleError(error)) {
         ready();
-        return path11;
+        return path13;
       }
     }
   }
@@ -2422,26 +2426,26 @@ function createPattern(matcher) {
   }
   return () => false;
 }
-function normalizePath(path11) {
-  if (typeof path11 !== "string")
+function normalizePath(path13) {
+  if (typeof path13 !== "string")
     throw new Error("string expected");
-  path11 = sysPath2.normalize(path11);
-  path11 = path11.replace(/\\/g, "/");
+  path13 = sysPath2.normalize(path13);
+  path13 = path13.replace(/\\/g, "/");
   let prepend = false;
-  if (path11.startsWith("//"))
+  if (path13.startsWith("//"))
     prepend = true;
   const DOUBLE_SLASH_RE2 = /\/\//;
-  while (path11.match(DOUBLE_SLASH_RE2))
-    path11 = path11.replace(DOUBLE_SLASH_RE2, "/");
+  while (path13.match(DOUBLE_SLASH_RE2))
+    path13 = path13.replace(DOUBLE_SLASH_RE2, "/");
   if (prepend)
-    path11 = "/" + path11;
-  return path11;
+    path13 = "/" + path13;
+  return path13;
 }
 function matchPatterns(patterns, testString, stats) {
-  const path11 = normalizePath(testString);
+  const path13 = normalizePath(testString);
   for (let index = 0; index < patterns.length; index++) {
     const pattern = patterns[index];
-    if (pattern(path11, stats)) {
+    if (pattern(path13, stats)) {
       return true;
     }
   }
@@ -2481,19 +2485,19 @@ var toUnix = (string) => {
   }
   return str;
 };
-var normalizePathToUnix = (path11) => toUnix(sysPath2.normalize(toUnix(path11)));
-var normalizeIgnored = (cwd = "") => (path11) => {
-  if (typeof path11 === "string") {
-    return normalizePathToUnix(sysPath2.isAbsolute(path11) ? path11 : sysPath2.join(cwd, path11));
+var normalizePathToUnix = (path13) => toUnix(sysPath2.normalize(toUnix(path13)));
+var normalizeIgnored = (cwd = "") => (path13) => {
+  if (typeof path13 === "string") {
+    return normalizePathToUnix(sysPath2.isAbsolute(path13) ? path13 : sysPath2.join(cwd, path13));
   } else {
-    return path11;
+    return path13;
   }
 };
-var getAbsolutePath = (path11, cwd) => {
-  if (sysPath2.isAbsolute(path11)) {
-    return path11;
+var getAbsolutePath = (path13, cwd) => {
+  if (sysPath2.isAbsolute(path13)) {
+    return path13;
   }
-  return sysPath2.join(cwd, path11);
+  return sysPath2.join(cwd, path13);
 };
 var EMPTY_SET = Object.freeze(/* @__PURE__ */ new Set());
 var DirEntry = class {
@@ -2548,10 +2552,10 @@ var DirEntry = class {
 var STAT_METHOD_F = "stat";
 var STAT_METHOD_L = "lstat";
 var WatchHelper = class {
-  constructor(path11, follow, fsw) {
+  constructor(path13, follow, fsw) {
     this.fsw = fsw;
-    const watchPath = path11;
-    this.path = path11 = path11.replace(REPLACER_RE, "");
+    const watchPath = path13;
+    this.path = path13 = path13.replace(REPLACER_RE, "");
     this.watchPath = watchPath;
     this.fullWatchPath = sysPath2.resolve(watchPath);
     this.dirParts = [];
@@ -2673,20 +2677,20 @@ var FSWatcher = class extends EventEmitter {
     this._closePromise = void 0;
     let paths = unifyPaths(paths_);
     if (cwd) {
-      paths = paths.map((path11) => {
-        const absPath = getAbsolutePath(path11, cwd);
+      paths = paths.map((path13) => {
+        const absPath = getAbsolutePath(path13, cwd);
         return absPath;
       });
     }
-    paths.forEach((path11) => {
-      this._removeIgnoredPath(path11);
+    paths.forEach((path13) => {
+      this._removeIgnoredPath(path13);
     });
     this._userIgnored = void 0;
     if (!this._readyCount)
       this._readyCount = 0;
     this._readyCount += paths.length;
-    Promise.all(paths.map(async (path11) => {
-      const res = await this._nodeFsHandler._addToNodeFs(path11, !_internal, void 0, 0, _origAdd);
+    Promise.all(paths.map(async (path13) => {
+      const res = await this._nodeFsHandler._addToNodeFs(path13, !_internal, void 0, 0, _origAdd);
       if (res)
         this._emitReady();
       return res;
@@ -2708,17 +2712,17 @@ var FSWatcher = class extends EventEmitter {
       return this;
     const paths = unifyPaths(paths_);
     const { cwd } = this.options;
-    paths.forEach((path11) => {
-      if (!sysPath2.isAbsolute(path11) && !this._closers.has(path11)) {
+    paths.forEach((path13) => {
+      if (!sysPath2.isAbsolute(path13) && !this._closers.has(path13)) {
         if (cwd)
-          path11 = sysPath2.join(cwd, path11);
-        path11 = sysPath2.resolve(path11);
+          path13 = sysPath2.join(cwd, path13);
+        path13 = sysPath2.resolve(path13);
       }
-      this._closePath(path11);
-      this._addIgnoredPath(path11);
-      if (this._watched.has(path11)) {
+      this._closePath(path13);
+      this._addIgnoredPath(path13);
+      if (this._watched.has(path13)) {
         this._addIgnoredPath({
-          path: path11,
+          path: path13,
           recursive: true
         });
       }
@@ -2782,38 +2786,38 @@ var FSWatcher = class extends EventEmitter {
    * @param stats arguments to be passed with event
    * @returns the error if defined, otherwise the value of the FSWatcher instance's `closed` flag
    */
-  async _emit(event, path11, stats) {
+  async _emit(event, path13, stats) {
     if (this.closed)
       return;
     const opts = this.options;
     if (isWindows)
-      path11 = sysPath2.normalize(path11);
+      path13 = sysPath2.normalize(path13);
     if (opts.cwd)
-      path11 = sysPath2.relative(opts.cwd, path11);
-    const args = [path11];
+      path13 = sysPath2.relative(opts.cwd, path13);
+    const args = [path13];
     if (stats != null)
       args.push(stats);
     const awf = opts.awaitWriteFinish;
     let pw;
-    if (awf && (pw = this._pendingWrites.get(path11))) {
+    if (awf && (pw = this._pendingWrites.get(path13))) {
       pw.lastChange = /* @__PURE__ */ new Date();
       return this;
     }
     if (opts.atomic) {
       if (event === EVENTS.UNLINK) {
-        this._pendingUnlinks.set(path11, [event, ...args]);
+        this._pendingUnlinks.set(path13, [event, ...args]);
         setTimeout(() => {
-          this._pendingUnlinks.forEach((entry, path12) => {
+          this._pendingUnlinks.forEach((entry, path14) => {
             this.emit(...entry);
             this.emit(EVENTS.ALL, ...entry);
-            this._pendingUnlinks.delete(path12);
+            this._pendingUnlinks.delete(path14);
           });
         }, typeof opts.atomic === "number" ? opts.atomic : 100);
         return this;
       }
-      if (event === EVENTS.ADD && this._pendingUnlinks.has(path11)) {
+      if (event === EVENTS.ADD && this._pendingUnlinks.has(path13)) {
         event = EVENTS.CHANGE;
-        this._pendingUnlinks.delete(path11);
+        this._pendingUnlinks.delete(path13);
       }
     }
     if (awf && (event === EVENTS.ADD || event === EVENTS.CHANGE) && this._readyEmitted) {
@@ -2831,16 +2835,16 @@ var FSWatcher = class extends EventEmitter {
           this.emitWithAll(event, args);
         }
       };
-      this._awaitWriteFinish(path11, awf.stabilityThreshold, event, awfEmit);
+      this._awaitWriteFinish(path13, awf.stabilityThreshold, event, awfEmit);
       return this;
     }
     if (event === EVENTS.CHANGE) {
-      const isThrottled = !this._throttle(EVENTS.CHANGE, path11, 50);
+      const isThrottled = !this._throttle(EVENTS.CHANGE, path13, 50);
       if (isThrottled)
         return this;
     }
     if (opts.alwaysStat && stats === void 0 && (event === EVENTS.ADD || event === EVENTS.ADD_DIR || event === EVENTS.CHANGE)) {
-      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path11) : path11;
+      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path13) : path13;
       let stats2;
       try {
         stats2 = await stat3(fullPath);
@@ -2871,23 +2875,23 @@ var FSWatcher = class extends EventEmitter {
    * @param timeout duration of time to suppress duplicate actions
    * @returns tracking object or false if action should be suppressed
    */
-  _throttle(actionType, path11, timeout) {
+  _throttle(actionType, path13, timeout) {
     if (!this._throttled.has(actionType)) {
       this._throttled.set(actionType, /* @__PURE__ */ new Map());
     }
     const action = this._throttled.get(actionType);
     if (!action)
       throw new Error("invalid throttle");
-    const actionPath = action.get(path11);
+    const actionPath = action.get(path13);
     if (actionPath) {
       actionPath.count++;
       return false;
     }
     let timeoutObject;
     const clear = () => {
-      const item = action.get(path11);
+      const item = action.get(path13);
       const count = item ? item.count : 0;
-      action.delete(path11);
+      action.delete(path13);
       clearTimeout(timeoutObject);
       if (item)
         clearTimeout(item.timeoutObject);
@@ -2895,7 +2899,7 @@ var FSWatcher = class extends EventEmitter {
     };
     timeoutObject = setTimeout(clear, timeout);
     const thr = { timeoutObject, clear, count: 0 };
-    action.set(path11, thr);
+    action.set(path13, thr);
     return thr;
   }
   _incrReadyCount() {
@@ -2909,44 +2913,44 @@ var FSWatcher = class extends EventEmitter {
    * @param event
    * @param awfEmit Callback to be called when ready for event to be emitted.
    */
-  _awaitWriteFinish(path11, threshold, event, awfEmit) {
+  _awaitWriteFinish(path13, threshold, event, awfEmit) {
     const awf = this.options.awaitWriteFinish;
     if (typeof awf !== "object")
       return;
     const pollInterval = awf.pollInterval;
     let timeoutHandler;
-    let fullPath = path11;
-    if (this.options.cwd && !sysPath2.isAbsolute(path11)) {
-      fullPath = sysPath2.join(this.options.cwd, path11);
+    let fullPath = path13;
+    if (this.options.cwd && !sysPath2.isAbsolute(path13)) {
+      fullPath = sysPath2.join(this.options.cwd, path13);
     }
     const now = /* @__PURE__ */ new Date();
     const writes = this._pendingWrites;
     function awaitWriteFinishFn(prevStat) {
       statcb(fullPath, (err, curStat) => {
-        if (err || !writes.has(path11)) {
+        if (err || !writes.has(path13)) {
           if (err && err.code !== "ENOENT")
             awfEmit(err);
           return;
         }
         const now2 = Number(/* @__PURE__ */ new Date());
         if (prevStat && curStat.size !== prevStat.size) {
-          writes.get(path11).lastChange = now2;
+          writes.get(path13).lastChange = now2;
         }
-        const pw = writes.get(path11);
+        const pw = writes.get(path13);
         const df = now2 - pw.lastChange;
         if (df >= threshold) {
-          writes.delete(path11);
+          writes.delete(path13);
           awfEmit(void 0, curStat);
         } else {
           timeoutHandler = setTimeout(awaitWriteFinishFn, pollInterval, curStat);
         }
       });
     }
-    if (!writes.has(path11)) {
-      writes.set(path11, {
+    if (!writes.has(path13)) {
+      writes.set(path13, {
         lastChange: now,
         cancelWait: () => {
-          writes.delete(path11);
+          writes.delete(path13);
           clearTimeout(timeoutHandler);
           return event;
         }
@@ -2957,8 +2961,8 @@ var FSWatcher = class extends EventEmitter {
   /**
    * Determines whether user has asked to ignore this path.
    */
-  _isIgnored(path11, stats) {
-    if (this.options.atomic && DOT_RE.test(path11))
+  _isIgnored(path13, stats) {
+    if (this.options.atomic && DOT_RE.test(path13))
       return true;
     if (!this._userIgnored) {
       const { cwd } = this.options;
@@ -2968,17 +2972,17 @@ var FSWatcher = class extends EventEmitter {
       const list = [...ignoredPaths.map(normalizeIgnored(cwd)), ...ignored];
       this._userIgnored = anymatch(list, void 0);
     }
-    return this._userIgnored(path11, stats);
+    return this._userIgnored(path13, stats);
   }
-  _isntIgnored(path11, stat4) {
-    return !this._isIgnored(path11, stat4);
+  _isntIgnored(path13, stat4) {
+    return !this._isIgnored(path13, stat4);
   }
   /**
    * Provides a set of common helpers and properties relating to symlink handling.
    * @param path file or directory pattern being watched
    */
-  _getWatchHelpers(path11) {
-    return new WatchHelper(path11, this.options.followSymlinks, this);
+  _getWatchHelpers(path13) {
+    return new WatchHelper(path13, this.options.followSymlinks, this);
   }
   // Directory helpers
   // -----------------
@@ -3010,63 +3014,63 @@ var FSWatcher = class extends EventEmitter {
    * @param item      base path of item/directory
    */
   _remove(directory, item, isDirectory) {
-    const path11 = sysPath2.join(directory, item);
-    const fullPath = sysPath2.resolve(path11);
-    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path11) || this._watched.has(fullPath);
-    if (!this._throttle("remove", path11, 100))
+    const path13 = sysPath2.join(directory, item);
+    const fullPath = sysPath2.resolve(path13);
+    isDirectory = isDirectory != null ? isDirectory : this._watched.has(path13) || this._watched.has(fullPath);
+    if (!this._throttle("remove", path13, 100))
       return;
     if (!isDirectory && this._watched.size === 1) {
       this.add(directory, item, true);
     }
-    const wp = this._getWatchedDir(path11);
+    const wp = this._getWatchedDir(path13);
     const nestedDirectoryChildren = wp.getChildren();
-    nestedDirectoryChildren.forEach((nested) => this._remove(path11, nested));
+    nestedDirectoryChildren.forEach((nested) => this._remove(path13, nested));
     const parent = this._getWatchedDir(directory);
     const wasTracked = parent.has(item);
     parent.remove(item);
     if (this._symlinkPaths.has(fullPath)) {
       this._symlinkPaths.delete(fullPath);
     }
-    let relPath = path11;
+    let relPath = path13;
     if (this.options.cwd)
-      relPath = sysPath2.relative(this.options.cwd, path11);
+      relPath = sysPath2.relative(this.options.cwd, path13);
     if (this.options.awaitWriteFinish && this._pendingWrites.has(relPath)) {
       const event = this._pendingWrites.get(relPath).cancelWait();
       if (event === EVENTS.ADD)
         return;
     }
-    this._watched.delete(path11);
+    this._watched.delete(path13);
     this._watched.delete(fullPath);
     const eventName = isDirectory ? EVENTS.UNLINK_DIR : EVENTS.UNLINK;
-    if (wasTracked && !this._isIgnored(path11))
-      this._emit(eventName, path11);
-    this._closePath(path11);
+    if (wasTracked && !this._isIgnored(path13))
+      this._emit(eventName, path13);
+    this._closePath(path13);
   }
   /**
    * Closes all watchers for a path
    */
-  _closePath(path11) {
-    this._closeFile(path11);
-    const dir = sysPath2.dirname(path11);
-    this._getWatchedDir(dir).remove(sysPath2.basename(path11));
+  _closePath(path13) {
+    this._closeFile(path13);
+    const dir = sysPath2.dirname(path13);
+    this._getWatchedDir(dir).remove(sysPath2.basename(path13));
   }
   /**
    * Closes only file-specific watchers
    */
-  _closeFile(path11) {
-    const closers = this._closers.get(path11);
+  _closeFile(path13) {
+    const closers = this._closers.get(path13);
     if (!closers)
       return;
     closers.forEach((closer) => closer());
-    this._closers.delete(path11);
+    this._closers.delete(path13);
   }
-  _addPathCloser(path11, closer) {
+  _addPathCloser(path13, closer) {
     if (!closer)
       return;
-    let list = this._closers.get(path11);
+    let list = this._closers.get(path13);
     if (!list) {
       list = [];
-      this._closers.set(path11, list);
+      this._closers.set(path13, list);
     }
     list.push(closer);
   }
@@ -3260,7 +3264,20 @@ function injectPathsIntoTree(nodes, extraRelPaths) {
 }
 
 // src/worker/adapters/fs-fallback-adapter.ts
-var IGNORED_DIRS = Array.from(IGNORED_DIR_NAMES, (dir) => `**/${dir}/**`);
+function isIgnoredPath(filePath, root) {
+  let target = filePath;
+  if (root) {
+    const rel = path6.relative(root, filePath);
+    if (!rel.startsWith("..") && !path6.isAbsolute(rel)) {
+      target = rel;
+    }
+  }
+  const parts = target.split(/[\\/]/);
+  for (const part of parts) {
+    if (part && IGNORED_DIR_NAMES.has(part)) return true;
+  }
+  return false;
+}
 var WATCH_MAX_DEPTH = 8;
 var FsFallbackAdapter = class {
   constructor(workspaceRoot, onEvent, onTreeChange, onGitMetaChange) {
@@ -3276,14 +3293,10 @@ var FsFallbackAdapter = class {
     this.stop();
     const root = this.workspaceRoot;
     this.watcher = esm_default.watch(root, {
-      ignored: IGNORED_DIRS,
+      ignored: (p) => isIgnoredPath(p, root),
       ignoreInitial: true,
       persistent: true,
-      depth: WATCH_MAX_DEPTH,
-      awaitWriteFinish: {
-        stabilityThreshold: 80,
-        pollInterval: 30
-      }
+      depth: WATCH_MAX_DEPTH
     });
     this.watcher.on("error", () => {
     });
@@ -3328,11 +3341,7 @@ var FsFallbackAdapter = class {
       ];
       this.gitMetaWatcher = esm_default.watch(gitTargets, {
         ignoreInitial: true,
-        persistent: true,
-        awaitWriteFinish: {
-          stabilityThreshold: 120,
-          pollInterval: 40
-        }
+        persistent: true
       });
       this.gitMetaWatcher.on("change", () => this.onGitMetaChange?.());
       this.gitMetaWatcher.on("add", () => this.onGitMetaChange?.());
@@ -3928,10 +3937,186 @@ var CommandStore = class {
   }
 };
 
+// src/worker/core-client.ts
+import { spawn } from "node:child_process";
+import fs7 from "node:fs";
+import path8 from "node:path";
+import readline from "node:readline";
+function resolveCoreBinaryPath(pluginRoot) {
+  const override = process.env.ALE_CORE_PATH;
+  if (override && override.trim().length > 0) return override;
+  const binName = process.platform === "win32" ? "ale-core.exe" : "ale-core";
+  return path8.join(pluginRoot, "bin", binName);
+}
+var CoreClient = class {
+  constructor(pluginRoot) {
+    this.pluginRoot = pluginRoot;
+  }
+  child = null;
+  rl = null;
+  ready = false;
+  stopping = false;
+  crashCount = 0;
+  nextId = 1;
+  pending = /* @__PURE__ */ new Map();
+  eventHandlers = /* @__PURE__ */ new Set();
+  isReady() {
+    return this.ready && this.child !== null;
+  }
+  onEvent(handler) {
+    this.eventHandlers.add(handler);
+    return () => {
+      this.eventHandlers.delete(handler);
+    };
+  }
+  async start() {
+    this.stopping = false;
+    const binPath = resolveCoreBinaryPath(this.pluginRoot);
+    if (!fs7.existsSync(binPath)) {
+      this.ready = false;
+      return false;
+    }
+    const ok = await this.spawnAndHandshake(binPath);
+    this.ready = ok;
+    return ok;
+  }
+  async spawnAndHandshake(binPath) {
+    this.cleanupChild();
+    try {
+      const child = spawn(binPath, [], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+      this.child = child;
+      if (!child.stdout || !child.stdin) {
+        this.cleanupChild();
+        return false;
+      }
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      this.rl = rl;
+      rl.on("line", (line) => this.handleLine(line));
+      child.stderr?.on("data", () => {
+      });
+      child.on("exit", () => {
+        const wasReady = this.ready;
+        this.ready = false;
+        this.rejectAllPending(new Error("ale-core exited"));
+        this.cleanupChild();
+        if (!this.stopping && wasReady && this.crashCount < 1) {
+          this.crashCount += 1;
+          void this.spawnAndHandshake(binPath).then((restarted) => {
+            this.ready = restarted;
+          });
+        }
+      });
+      child.on("error", () => {
+        this.ready = false;
+        this.rejectAllPending(new Error("ale-core spawn error"));
+      });
+      const res = await this.request("ping", {}, 2e3);
+      return Boolean(res && typeof res.version === "string");
+    } catch {
+      this.cleanupChild();
+      return false;
+    }
+  }
+  handleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (typeof parsed.id === "number") {
+      const entry = this.pending.get(parsed.id);
+      if (!entry) return;
+      this.pending.delete(parsed.id);
+      clearTimeout(entry.timer);
+      if (parsed.ok) {
+        entry.resolve(parsed.data);
+      } else {
+        entry.reject(new Error(parsed.error ?? "ale-core request failed"));
+      }
+      return;
+    }
+    if (typeof parsed.event === "string") {
+      for (const handler of this.eventHandlers) {
+        try {
+          handler(parsed.event, parsed.data);
+        } catch {
+        }
+      }
+    }
+  }
+  request(cmd, args = {}, timeoutMs = 5e3) {
+    const child = this.child;
+    if (!child || !child.stdin || child.killed) {
+      return Promise.reject(new Error("ale-core not running"));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve3, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ale-core timeout for ${cmd}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolve3,
+        reject,
+        timer
+      });
+      try {
+        child.stdin.write(`${JSON.stringify({ id, cmd, args })}
+`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+  rejectAllPending(err) {
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+  cleanupChild() {
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    if (this.child) {
+      this.child.removeAllListeners();
+      this.child = null;
+    }
+  }
+  stop() {
+    this.stopping = true;
+    this.ready = false;
+    this.rejectAllPending(new Error("ale-core stopped"));
+    const child = this.child;
+    if (!child) return;
+    try {
+      child.stdin?.end();
+    } catch {
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        if (!child.killed) child.kill();
+      } catch {
+      }
+    }, 1e3);
+    child.once("exit", () => clearTimeout(killTimer));
+  }
+};
+
 // src/worker/diff-engine.ts
 import { execFile } from "node:child_process";
-import fs7 from "node:fs/promises";
-import path8 from "node:path";
+import fs8 from "node:fs/promises";
+import path9 from "node:path";
 import { promisify } from "node:util";
 
 // node_modules/diff/lib/index.mjs
@@ -4036,11 +4221,11 @@ Diff.prototype = {
       }
     }
   },
-  addToPath: function addToPath(path11, added, removed, oldPosInc, options) {
-    var last = path11.lastComponent;
+  addToPath: function addToPath(path13, added, removed, oldPosInc, options) {
+    var last = path13.lastComponent;
     if (last && !options.oneChangePerToken && last.added === added && last.removed === removed) {
       return {
-        oldPos: path11.oldPos + oldPosInc,
+        oldPos: path13.oldPos + oldPosInc,
         lastComponent: {
           count: last.count + 1,
           added,
@@ -4050,7 +4235,7 @@ Diff.prototype = {
       };
     } else {
       return {
-        oldPos: path11.oldPos + oldPosInc,
+        oldPos: path13.oldPos + oldPosInc,
         lastComponent: {
           count: 1,
           added,
@@ -4670,6 +4855,10 @@ function computeFocusedDiff(oldText, newText, contextLines = 10) {
 var DiffEngine = class {
   cache = /* @__PURE__ */ new Map();
   revealedPaths = /* @__PURE__ */ new Set();
+  coreClient = null;
+  setCoreClient(client) {
+    this.coreClient = client;
+  }
   revealPath(relPath) {
     this.revealedPaths.add(relPath);
   }
@@ -4679,11 +4868,11 @@ var DiffEngine = class {
   async captureBaseline(workspaceRoot, relPath) {
     if (isSecretPath(relPath) && !this.revealedPaths.has(relPath)) return;
     if (this.cache.has(relPath)) return;
-    const absPath = path8.join(workspaceRoot, relPath);
+    const absPath = path9.join(workspaceRoot, relPath);
     try {
-      const stat4 = await fs7.stat(absPath);
+      const stat4 = await fs8.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) return;
-      const buf = await fs7.readFile(absPath);
+      const buf = await fs8.readFile(absPath);
       if (isBinaryBuffer(buf)) return;
       this.setCache(relPath, buf.toString("utf8"));
     } catch {
@@ -4729,10 +4918,10 @@ var DiffEngine = class {
         language
       };
     }
-    const absPath = path8.join(workspaceRoot, relPath);
+    const absPath = path9.join(workspaceRoot, relPath);
     let buf;
     try {
-      const stat4 = await fs7.stat(absPath);
+      const stat4 = await fs8.stat(absPath);
       if (stat4.size > MAX_DIFF_FILE_BYTES) {
         return {
           relPath,
@@ -4748,7 +4937,7 @@ var DiffEngine = class {
           language
         };
       }
-      buf = await fs7.readFile(absPath);
+      buf = await fs8.readFile(absPath);
     } catch (err) {
       return {
         relPath,
@@ -4780,6 +4969,27 @@ var DiffEngine = class {
       };
     }
     const newText = buf.toString("utf8");
+    if (this.coreClient?.isReady() && mode === "focused" && !this.cache.has(relPath)) {
+      try {
+        const res = await this.coreClient.request("file_diff", { root: workspaceRoot, rel: relPath, newText });
+        if (res && Array.isArray(res.hunks)) {
+          return {
+            relPath,
+            state,
+            added: res.added ?? 0,
+            removed: res.removed ?? 0,
+            hunks: res.hunks,
+            isBinary: Boolean(res.isBinary),
+            isTooLarge: Boolean(res.tooLarge),
+            sizeBytes: buf.length,
+            isMasked: false,
+            isGuarded,
+            language
+          };
+        }
+      } catch {
+      }
+    }
     let oldText = this.cache.get(relPath);
     if (oldText === void 0) {
       const headText = await this.readGitHead(workspaceRoot, relPath);
@@ -4808,14 +5018,14 @@ var DiffEngine = class {
 
 // src/worker/file-actions.ts
 import { execFile as execFile2 } from "node:child_process";
-import path9 from "node:path";
+import path10 from "node:path";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
 async function openFileInOrca(orca, workspaceId, workspaceRoot, relPath) {
   if (!workspaceId || !workspaceRoot) {
     return { opened: false, error: "No active workspace" };
   }
-  const absPath = path9.resolve(workspaceRoot, relPath);
+  const absPath = path10.resolve(workspaceRoot, relPath);
   if (!isInsideWorkspace(absPath, workspaceRoot)) {
     return { opened: false, error: "Path outside workspace" };
   }
@@ -4834,7 +5044,7 @@ async function revertWorkspaceFile(workspaceRoot, relPath) {
   if (!workspaceRoot) {
     return { reverted: false, error: "No active workspace" };
   }
-  const absPath = path9.resolve(workspaceRoot, relPath);
+  const absPath = path10.resolve(workspaceRoot, relPath);
   if (!isInsideWorkspace(absPath, workspaceRoot)) {
     return { reverted: false, error: "Path outside workspace" };
   }
@@ -4856,7 +5066,7 @@ async function revertWorkspaceFile(workspaceRoot, relPath) {
 
 // src/worker/git-changes.ts
 import { execFile as execFile3 } from "node:child_process";
-import path10 from "node:path";
+import path11 from "node:path";
 import { promisify as promisify3 } from "node:util";
 var execFileAsync3 = promisify3(execFile3);
 function normalizeGitPath(rawPath, workspaceRoot) {
@@ -4870,7 +5080,7 @@ function normalizeGitPath(rawPath, workspaceRoot) {
   cleaned = cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
   if (!cleaned) return null;
   if (workspaceRoot) {
-    return toWorkspaceRelative(path10.resolve(workspaceRoot, cleaned), workspaceRoot);
+    return toWorkspaceRelative(path11.resolve(workspaceRoot, cleaned), workspaceRoot);
   }
   return cleaned;
 }
@@ -5918,6 +6128,7 @@ async function activate(orca) {
   let treeRefreshTimer = null;
   let gitRefreshTimer = null;
   let gitRefreshInFlight = false;
+  let gitRefreshQueued = false;
   try {
     const saved = await orca.storage.get(SETTINGS_STORAGE_KEY);
     if (saved && typeof saved === "object" && !Array.isArray(saved)) {
@@ -5967,7 +6178,14 @@ async function activate(orca) {
     }
   } catch {
   }
+  const pluginRoot = path12.resolve(path12.dirname(fileURLToPath(import.meta.url)), "..");
+  const coreClient = new CoreClient(pluginRoot);
+  const coreReady = await coreClient.start();
+  orca.log(`[agent-live-explorer] ale-core ${coreReady ? "active" : "unavailable, using JS fallback"}`);
   const diffEngine = new DiffEngine();
+  if (coreReady) {
+    diffEngine.setCoreClient(coreClient);
+  }
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
   statusBarUpdater.updateSettings(settings);
@@ -5996,18 +6214,46 @@ async function activate(orca) {
       stateMachine.getLastModifiedFile()
     );
   }
-  const scheduleGitRefresh = () => {
-    if (gitRefreshTimer) return;
-    gitRefreshTimer = setTimeout(async () => {
-      gitRefreshTimer = null;
-      if (gitRefreshInFlight) return;
-      gitRefreshInFlight = true;
+  const fetchGitChanges = async (root) => {
+    if (!root) return {};
+    if (coreClient.isReady()) {
       try {
-        gitChanges = await readGitChanges(workspaceRoot);
-        ipcBridge?.scheduleDelta(false);
-      } finally {
-        gitRefreshInFlight = false;
+        const res = await coreClient.request(
+          "git_status",
+          { root }
+        );
+        if (res?.changes) return res.changes;
+      } catch {
       }
+    }
+    return readGitChanges(root);
+  };
+  const runGitRefresh = async () => {
+    if (gitRefreshInFlight) {
+      gitRefreshQueued = true;
+      return;
+    }
+    gitRefreshInFlight = true;
+    try {
+      gitChanges = await fetchGitChanges(workspaceRoot);
+      ipcBridge?.scheduleDelta(false);
+    } finally {
+      gitRefreshInFlight = false;
+      if (gitRefreshQueued) {
+        gitRefreshQueued = false;
+        void runGitRefresh();
+      }
+    }
+  };
+  const scheduleGitRefresh = () => {
+    if (gitRefreshInFlight) {
+      gitRefreshQueued = true;
+      return;
+    }
+    if (gitRefreshTimer) return;
+    gitRefreshTimer = setTimeout(() => {
+      gitRefreshTimer = null;
+      void runGitRefresh();
     }, 400);
   };
   const recentHookEvents = /* @__PURE__ */ new Map();
@@ -6059,7 +6305,25 @@ async function activate(orca) {
   };
   const rebuildTree = async (targetRoot) => {
     const seq = ++treeScanSeq;
-    const scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    let scanned = null;
+    if (targetRoot && coreClient.isReady()) {
+      try {
+        const res = await coreClient.request("read_dir", {
+          root: targetRoot,
+          rel: ""
+        });
+        if (Array.isArray(res?.nodes)) {
+          scanned = {
+            nodes: res.nodes,
+            meta: { truncated: false, scannedCount: res.nodes.length }
+          };
+        }
+      } catch {
+      }
+    }
+    if (!scanned) {
+      scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    }
     if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
       return { tree, treeMeta };
     }
@@ -6142,6 +6406,18 @@ async function activate(orca) {
     expandDir: async (relPath) => {
       if (!workspaceRoot) return { relPath, children: [], error: "No active workspace" };
       try {
+        if (coreClient.isReady()) {
+          try {
+            const res = await coreClient.request("read_dir", {
+              root: workspaceRoot,
+              rel: relPath
+            });
+            if (Array.isArray(res?.nodes)) {
+              return { relPath, children: res.nodes };
+            }
+          } catch {
+          }
+        }
         return { relPath, children: await readDirectoryChildren(workspaceRoot, relPath) };
       } catch (err) {
         return {
@@ -6235,7 +6511,7 @@ async function activate(orca) {
         commandStore.reset();
         smartNotifier.resetWorkspace();
         diffEngine.clearRevealed();
-        gitChanges = await readGitChanges(workspaceRoot);
+        gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
@@ -6245,7 +6521,13 @@ async function activate(orca) {
         if (treeMeta.truncated) {
           tree = injectPathsIntoTree(tree, collectPinnedTreePaths());
         }
-        fsAdapter.setWorkspaceRoot(workspaceRoot);
+        if (coreClient.isReady() && workspaceRoot) {
+          void coreClient.request("watch", { root: workspaceRoot }).catch(() => {
+            fsAdapter.setWorkspaceRoot(workspaceRoot);
+          });
+        } else {
+          fsAdapter.setWorkspaceRoot(workspaceRoot);
+        }
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();
       } else {
@@ -6264,7 +6546,30 @@ async function activate(orca) {
   const agentStatusSub = orca.events.on("agent.status.changed", (payload) => {
     void smartNotifier.onAgentStatusChanged(payload.state, payload.title);
   });
+  const unsubCoreEvents = coreClient.onEvent((event, data) => {
+    if (event === "rescan") {
+      scheduleTreeRefresh();
+      scheduleGitRefresh();
+      return;
+    }
+    if (event === "fs" && data && typeof data === "object") {
+      const d = data;
+      if (!d.relPath || !workspaceRoot) return;
+      scheduleTreeRefresh();
+      handleEvent({
+        kind: "fs_change",
+        toolName: "ale_core_watch",
+        filePath: path12.join(workspaceRoot, d.relPath),
+        relPath: d.relPath,
+        action: d.kind === "unlink" ? "deleting" : "recently_modified",
+        timestamp: Date.now(),
+        source: "fs-watch"
+      });
+    }
+  });
   cleanupFn = () => {
+    unsubCoreEvents();
+    coreClient.stop();
     wsSub.dispose();
     agentStatusSub.dispose();
     statusBarUpdater.dispose();

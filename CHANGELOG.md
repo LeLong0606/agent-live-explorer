@@ -5,6 +5,17 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Pure-Rust `ale-core` sidecar (`crates/ale-core`):** Offloads recursive filesystem watching (`notify` + `notify-debouncer-mini`), 1-level directory scanning (`ignore`), in-process Git status (`gix`), and line diffing (`similar`) over NDJSON/stdio with automatic `stdin`-EOF shutdown.
+- **Automatic JS fallback (`src/worker/core-client.ts`):** Worker spawns `ale-core` when present and seamlessly falls back to JS/Chokidar/`git` CLI if the binary is missing or blocked.
+- **4-target CI & per-OS release zips (`.github/workflows/release.yml`):** Automated builds for `windows-x64`, `macos-arm64`, `macos-x64` (ad-hoc `codesign`), and `linux-x64` (`musl`), plus updated `install.sh` and `install.ps1` to preserve `bin/`.
+
+### Fixed
+- **Chokidar v4 `ignored` bug (`src/worker/adapters/fs-fallback-adapter.ts`):** Replaced ignored glob strings with `isIgnoredPath` segment matching and removed `awaitWriteFinish` 30ms/40ms stat polling.
+- **Panel reload storm & Git spawn overlap:** Added 1500ms trailing debounce to `reloadTick` in `src/panel/App.tsx` and single-flight coalescing to `scheduleGitRefresh` in `src/worker/index.ts`.
+
 ## [0.6.3] - 2026-12-14
 
 ### Changed

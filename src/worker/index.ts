@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
 import type { JsonValue } from 'orca/host';
 import {
@@ -19,6 +21,7 @@ import { FsFallbackAdapter } from './adapters/fs-fallback-adapter.ts';
 import { OrcaHookAdapter } from './adapters/orca-hook-adapter.ts';
 import { TranscriptTailer } from './adapters/transcript-tailer.ts';
 import { CommandStore } from './command-store.ts';
+import { CoreClient } from './core-client.ts';
 import { DiffEngine } from './diff-engine.ts';
 import { openFileInOrca, revertWorkspaceFile } from './file-actions.ts';
 import { readGitChanges } from './git-changes.ts';
@@ -50,6 +53,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let treeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let gitRefreshInFlight = false;
+  let gitRefreshQueued = false;
 
   try {
     const saved = await orca.storage.get(SETTINGS_STORAGE_KEY);
@@ -106,7 +110,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // Use default settings
   }
 
+  const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const coreClient = new CoreClient(pluginRoot);
+  const coreReady = await coreClient.start();
+  orca.log(`[agent-live-explorer] ale-core ${coreReady ? 'active' : 'unavailable, using JS fallback'}`);
+
   const diffEngine = new DiffEngine();
+  if (coreReady) {
+    diffEngine.setCoreClient(coreClient);
+  }
   const statusBarUpdater = new StatusBarUpdater(orca);
   const smartNotifier = new SmartNotifier(orca);
   statusBarUpdater.updateSettings(settings);
@@ -140,18 +152,49 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     );
   }
 
-  const scheduleGitRefresh = () => {
-    if (gitRefreshTimer) return;
-    gitRefreshTimer = setTimeout(async () => {
-      gitRefreshTimer = null;
-      if (gitRefreshInFlight) return;
-      gitRefreshInFlight = true;
+  const fetchGitChanges = async (root: string | null): Promise<Record<string, GitFileChange>> => {
+    if (!root) return {};
+    if (coreClient.isReady()) {
       try {
-        gitChanges = await readGitChanges(workspaceRoot);
-        ipcBridge?.scheduleDelta(false);
-      } finally {
-        gitRefreshInFlight = false;
+        const res = await coreClient.request<{ changes?: Record<string, GitFileChange> }>(
+          'git_status',
+          { root }
+        );
+        if (res?.changes) return res.changes;
+      } catch {
+        // Fallback to git CLI
       }
+    }
+    return readGitChanges(root);
+  };
+
+  const runGitRefresh = async () => {
+    if (gitRefreshInFlight) {
+      gitRefreshQueued = true;
+      return;
+    }
+    gitRefreshInFlight = true;
+    try {
+      gitChanges = await fetchGitChanges(workspaceRoot);
+      ipcBridge?.scheduleDelta(false);
+    } finally {
+      gitRefreshInFlight = false;
+      if (gitRefreshQueued) {
+        gitRefreshQueued = false;
+        void runGitRefresh();
+      }
+    }
+  };
+
+  const scheduleGitRefresh = () => {
+    if (gitRefreshInFlight) {
+      gitRefreshQueued = true;
+      return;
+    }
+    if (gitRefreshTimer) return;
+    gitRefreshTimer = setTimeout(() => {
+      gitRefreshTimer = null;
+      void runGitRefresh();
     }, 400);
   };
 
@@ -215,7 +258,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     targetRoot: string | null
   ): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }> => {
     const seq = ++treeScanSeq;
-    const scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    let scanned: { nodes: TreeNode[]; meta: TreeScanMeta } | null = null;
+    if (targetRoot && coreClient.isReady()) {
+      try {
+        const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
+          root: targetRoot,
+          rel: '',
+        });
+        if (Array.isArray(res?.nodes)) {
+          scanned = {
+            nodes: res.nodes,
+            meta: { truncated: false, scannedCount: res.nodes.length },
+          };
+        }
+      } catch {
+        // Fallback to JS scan
+      }
+    }
+    if (!scanned) {
+      scanned = await buildWorkspaceTreeDetailed(targetRoot);
+    }
     if (seq !== treeScanSeq || targetRoot !== workspaceRoot) {
       return { tree, treeMeta };
     }
@@ -303,6 +365,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     expandDir: async (relPath) => {
       if (!workspaceRoot) return { relPath, children: [], error: 'No active workspace' };
       try {
+        if (coreClient.isReady()) {
+          try {
+            const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
+              root: workspaceRoot,
+              rel: relPath,
+            });
+            if (Array.isArray(res?.nodes)) {
+              return { relPath, children: res.nodes };
+            }
+          } catch {
+            // Fallback to JS readDirectoryChildren
+          }
+        }
         return { relPath, children: await readDirectoryChildren(workspaceRoot, relPath) };
       } catch (err) {
         return {
@@ -406,7 +481,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         commandStore.reset();
         smartNotifier.resetWorkspace();
         diffEngine.clearRevealed();
-        gitChanges = await readGitChanges(workspaceRoot);
+        gitChanges = await fetchGitChanges(workspaceRoot);
         await rebuildTree(workspaceRoot);
         await Promise.all([
           tailer.hydrateForWorkspace(workspaceRoot),
@@ -416,7 +491,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (treeMeta.truncated) {
           tree = injectPathsIntoTree(tree, collectPinnedTreePaths());
         }
-        fsAdapter.setWorkspaceRoot(workspaceRoot);
+        if (coreClient.isReady() && workspaceRoot) {
+          void coreClient.request('watch', { root: workspaceRoot }).catch(() => {
+            fsAdapter.setWorkspaceRoot(workspaceRoot);
+          });
+        } else {
+          fsAdapter.setWorkspaceRoot(workspaceRoot);
+        }
         syncStatusBar();
         ipcBridge?.notifyWorkspaceSwitched();
       } else {
@@ -439,7 +520,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void smartNotifier.onAgentStatusChanged(payload.state, payload.title);
   });
 
+  const unsubCoreEvents = coreClient.onEvent((event, data) => {
+    if (event === 'rescan') {
+      scheduleTreeRefresh();
+      scheduleGitRefresh();
+      return;
+    }
+    if (event === 'fs' && data && typeof data === 'object') {
+      const d = data as { kind?: string; relPath?: string };
+      if (!d.relPath || !workspaceRoot) return;
+      scheduleTreeRefresh();
+      handleEvent({
+        kind: 'fs_change',
+        toolName: 'ale_core_watch',
+        filePath: path.join(workspaceRoot, d.relPath),
+        relPath: d.relPath,
+        action: d.kind === 'unlink' ? 'deleting' : 'recently_modified',
+        timestamp: Date.now(),
+        source: 'fs-watch',
+      });
+    }
+  });
+
   cleanupFn = () => {
+    unsubCoreEvents();
+    coreClient.stop();
     wsSub.dispose();
     agentStatusSub.dispose();
     statusBarUpdater.dispose();

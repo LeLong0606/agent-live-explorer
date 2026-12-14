@@ -453,6 +453,10 @@ try {
       Copy-Item -LiteralPath $pkgFile -Destination $stageDir -Force
     }
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'dist') -Destination $stageDir -Recurse -Force
+    $binDir = Join-Path $RepoRoot 'bin'
+    if (Test-Path -LiteralPath $binDir -PathType Container) {
+      Copy-Item -LiteralPath $binDir -Destination $stageDir -Recurse -Force
+    }
     $installTarget = $stageDir
   }
 

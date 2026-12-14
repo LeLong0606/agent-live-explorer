@@ -1,0 +1,220 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+export type CoreEventHandler = (event: string, data: unknown) => void;
+
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export function resolveCoreBinaryPath(pluginRoot: string): string {
+  const override = process.env.ALE_CORE_PATH;
+  if (override && override.trim().length > 0) return override;
+  const binName = process.platform === 'win32' ? 'ale-core.exe' : 'ale-core';
+  return path.join(pluginRoot, 'bin', binName);
+}
+
+export class CoreClient {
+  private child: ChildProcess | null = null;
+  private rl: readline.Interface | null = null;
+  private ready = false;
+  private stopping = false;
+  private crashCount = 0;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private readonly eventHandlers = new Set<CoreEventHandler>();
+
+  constructor(private readonly pluginRoot: string) {}
+
+  isReady(): boolean {
+    return this.ready && this.child !== null;
+  }
+
+  onEvent(handler: CoreEventHandler): () => void {
+    this.eventHandlers.add(handler);
+    return () => {
+      this.eventHandlers.delete(handler);
+    };
+  }
+
+  async start(): Promise<boolean> {
+    this.stopping = false;
+    const binPath = resolveCoreBinaryPath(this.pluginRoot);
+    if (!fs.existsSync(binPath)) {
+      this.ready = false;
+      return false;
+    }
+
+    const ok = await this.spawnAndHandshake(binPath);
+    this.ready = ok;
+    return ok;
+  }
+
+  private async spawnAndHandshake(binPath: string): Promise<boolean> {
+    this.cleanupChild();
+    try {
+      const child = spawn(binPath, [], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.child = child;
+
+      if (!child.stdout || !child.stdin) {
+        this.cleanupChild();
+        return false;
+      }
+
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      this.rl = rl;
+      rl.on('line', (line) => this.handleLine(line));
+
+      child.stderr?.on('data', () => {
+        // Diagnostics go to stderr; keep pipe drained
+      });
+
+      child.on('exit', () => {
+        const wasReady = this.ready;
+        this.ready = false;
+        this.rejectAllPending(new Error('ale-core exited'));
+        this.cleanupChild();
+
+        if (!this.stopping && wasReady && this.crashCount < 1) {
+          this.crashCount += 1;
+          void this.spawnAndHandshake(binPath).then((restarted) => {
+            this.ready = restarted;
+          });
+        }
+      });
+
+      child.on('error', () => {
+        this.ready = false;
+        this.rejectAllPending(new Error('ale-core spawn error'));
+      });
+
+      const res = await this.request<{ version?: string }>('ping', {}, 2000);
+      return Boolean(res && typeof res.version === 'string');
+    } catch {
+      this.cleanupChild();
+      return false;
+    }
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed: {
+      id?: number;
+      ok?: boolean;
+      data?: unknown;
+      error?: string;
+      event?: string;
+    };
+    try {
+      parsed = JSON.parse(trimmed) as typeof parsed;
+    } catch {
+      return;
+    }
+
+    if (typeof parsed.id === 'number') {
+      const entry = this.pending.get(parsed.id);
+      if (!entry) return;
+      this.pending.delete(parsed.id);
+      clearTimeout(entry.timer);
+      if (parsed.ok) {
+        entry.resolve(parsed.data);
+      } else {
+        entry.reject(new Error(parsed.error ?? 'ale-core request failed'));
+      }
+      return;
+    }
+
+    if (typeof parsed.event === 'string') {
+      for (const handler of this.eventHandlers) {
+        try {
+          handler(parsed.event, parsed.data);
+        } catch {
+          // Keep other listeners healthy
+        }
+      }
+    }
+  }
+
+  request<T = unknown>(
+    cmd: string,
+    args: Record<string, unknown> = {},
+    timeoutMs = 5000
+  ): Promise<T> {
+    const child = this.child;
+    if (!child || !child.stdin || child.killed) {
+      return Promise.reject(new Error('ale-core not running'));
+    }
+
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ale-core timeout for ${cmd}`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        child.stdin!.write(`${JSON.stringify({ id, cmd, args })}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+
+  private cleanupChild(): void {
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    if (this.child) {
+      this.child.removeAllListeners();
+      this.child = null;
+    }
+  }
+
+  stop(): void {
+    this.stopping = true;
+    this.ready = false;
+    this.rejectAllPending(new Error('ale-core stopped'));
+    const child = this.child;
+    if (!child) return;
+
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore closed pipe
+    }
+
+    const killTimer = setTimeout(() => {
+      try {
+        if (!child.killed) child.kill();
+      } catch {
+        // Ignore already-exited child
+      }
+    }, 1000);
+    child.once('exit', () => clearTimeout(killTimer));
+  }
+}
