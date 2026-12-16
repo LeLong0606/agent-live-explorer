@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use super::path_utils::{is_guarded_path, is_secret_file};
 
 pub const READING_TTL_MS: i64 = 20_000;
-pub const WRITING_TTL_MS: i64 = 25_000;
-pub const RECENTLY_MODIFIED_TTL_MS: i64 = 90_000;
+pub const WRITING_TTL_MS: i64 = 12_000;
+pub const RECENTLY_MODIFIED_TTL_MS: i64 = 30_000;
+pub const CREATING_MAX_MS: i64 = 15_000;
 pub const PINNED_MAX: usize = 30;
 
 fn state_priority(state: &str) -> u8 {
@@ -100,6 +101,7 @@ impl FileStateMachine {
             "reading" | "writing" | "creating" | "deleting" | "recently_modified" => {
                 ev.action.clone()
             }
+            "created" => "recently_modified".to_string(),
             _ => return false,
         };
         let is_write = matches!(
@@ -139,6 +141,18 @@ impl FileStateMachine {
         let is_guarded = is_guarded_path(&ev.rel_path, &self.guarded_patterns);
         let is_secret = is_secret_file(&ev.rel_path);
         let started_at = existing.map(|e| e.started_at).unwrap_or(ev.timestamp);
+        // External touches (fs-watch) or follow-up reads that merely reinforce an
+        // existing write-ish state must not restart its TTL clock, otherwise a file
+        // stays pinned in `creating` forever while anything keeps touching it.
+        let keep_clock = existing.is_some_and(|p| {
+            p.state == final_state
+                && (from_watch || (ev.action == "reading" && p.state != "reading"))
+        });
+        let updated_at = if keep_clock {
+            existing.map(|e| e.updated_at).unwrap_or(ev.timestamp)
+        } else {
+            ev.timestamp
+        };
 
         let entry = FileStatusEntry {
             rel_path: ev.rel_path.clone(),
@@ -155,7 +169,7 @@ impl FileStateMachine {
             } else {
                 ev.source.clone()
             },
-            updated_at: ev.timestamp,
+            updated_at,
             started_at,
             agent_id: if preserve_transcript_owner {
                 existing.unwrap().agent_id.clone()
@@ -194,8 +208,10 @@ impl FileStateMachine {
         true
     }
 
-    pub fn tick_expire(&mut self, now_ms: i64) -> bool {
+    /// Returns (changed, deleted_entry_expired).
+    pub fn tick_expire(&mut self, now_ms: i64) -> (bool, bool) {
         let mut changed = false;
+        let mut deleted_expired = false;
         let mut to_remove = Vec::new();
         for (k, entry) in self.entries.iter_mut() {
             let age = now_ms - entry.updated_at;
@@ -207,8 +223,13 @@ impl FileStateMachine {
                 "deleting" if age > WRITING_TTL_MS => {
                     to_remove.push(k.clone());
                     changed = true;
+                    deleted_expired = true;
                 }
-                "writing" | "creating" if age > WRITING_TTL_MS => {
+                "writing" | "creating"
+                    if age > WRITING_TTL_MS
+                        || (entry.state == "creating"
+                            && now_ms - entry.started_at > CREATING_MAX_MS) =>
+                {
                     entry.state = "recently_modified".to_string();
                     entry.updated_at = now_ms;
                     changed = true;
@@ -222,8 +243,11 @@ impl FileStateMachine {
         }
         for k in to_remove {
             self.entries.remove(&k);
+            if self.last_modified_file.as_deref() == Some(k.as_str()) {
+                self.last_modified_file = None;
+            }
         }
-        changed
+        (changed, deleted_expired)
     }
 
     pub fn statuses_map(&self) -> HashMap<String, FileStatusEntry> {
@@ -290,7 +314,7 @@ mod tests {
             root_conv_id: None,
         });
 
-        assert!(fsm.tick_expire(27_000));
+        assert!(fsm.tick_expire(27_000).0);
         let map = fsm.statuses_map();
         assert!(!map.contains_key("a.ts"));
         assert_eq!(map.get("b.ts").map(|e| e.state.as_str()), Some("recently_modified"));
@@ -368,7 +392,60 @@ mod tests {
             provider: None,
             root_conv_id: None,
         });
-        assert!(fsm.tick_expire(30_000));
+        let (changed, deleted_expired) = fsm.tick_expire(30_000);
+        assert!(changed && deleted_expired);
         assert!(!fsm.statuses_map().contains_key("gone.ts"));
+    }
+
+    fn watch_ev(rel: &str, ts: i64) -> NormalizedToolEvent {
+        NormalizedToolEvent {
+            kind: "fs_change".into(),
+            tool_name: "ale_core_watch".into(),
+            file_path: format!("C:/ws/{rel}"),
+            rel_path: rel.into(),
+            action: "writing".into(),
+            timestamp: ts,
+            source: "fs-watch".into(),
+            agent_id: None,
+            agent_role: None,
+            agent_model: None,
+            agent_color: None,
+            provider: None,
+            root_conv_id: None,
+        }
+    }
+
+    #[test]
+    fn repeated_fs_watch_touches_do_not_pin_creating_and_expiry_clears_last_modified() {
+        let mut fsm = FileStateMachine::default();
+        fsm.ingest(&NormalizedToolEvent {
+            kind: "tool_start".into(),
+            tool_name: "write_file".into(),
+            file_path: "C:/ws/new.ts".into(),
+            rel_path: "new.ts".into(),
+            action: "creating".into(),
+            timestamp: 1_000,
+            source: "transcript".into(),
+            agent_id: Some("c1".into()),
+            agent_role: None,
+            agent_model: None,
+            agent_color: None,
+            provider: None,
+            root_conv_id: None,
+        });
+        // Formatter/linter keeps touching the file every 5s.
+        for i in 1..=4 {
+            fsm.ingest(&watch_ev("new.ts", 1_000 + i * 5_000));
+        }
+        assert_eq!(fsm.statuses_map()["new.ts"].state, "creating");
+        // 15s+ after creation it must leave `creating` regardless of touches.
+        let (changed, _) = fsm.tick_expire(1_000 + 16_000);
+        assert!(changed);
+        assert_eq!(fsm.statuses_map()["new.ts"].state, "recently_modified");
+        assert_eq!(fsm.last_modified_file().as_deref(), Some("new.ts"));
+        // ...and is removed (clearing last_modified_file) after the saved TTL.
+        fsm.tick_expire(1_000 + 16_000 + RECENTLY_MODIFIED_TTL_MS + 1);
+        assert!(!fsm.statuses_map().contains_key("new.ts"));
+        assert_eq!(fsm.last_modified_file(), None);
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "agent-live-explorer",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Real-time file explorer, live diff, and multi-agent monitor for Antigravity, Claude Code, and OpenAI Codex CLI in Orca IDE.",
   "license": "MIT",
   "author": "LeLong0606",

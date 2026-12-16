@@ -204,17 +204,17 @@ export function AgentTimeline({
 
       {viewMode === 'persisted' ? (
         <div className="ag-timeline-list">
-          {usageSummary && (
+          {usageSummary?.today && usageSummary?.month && (
             <div className="ag-agent-card" style={{ marginBottom: 8 }}>
               <div className="ag-agent-card-head">
                 <strong>Cost Summary</strong>
-                <span className="ag-model-pill">Today ${usageSummary.today.costUsd.toFixed(4)}</span>
-                <span className="ag-model-pill">Month ${usageSummary.month.costUsd.toFixed(4)}</span>
+                <span className="ag-model-pill">Today ${(usageSummary.today.costUsd ?? 0).toFixed(4)}</span>
+                <span className="ag-model-pill">Month ${(usageSummary.month.costUsd ?? 0).toFixed(4)}</span>
               </div>
               <div className="ag-agent-card-stats">
-                {Object.entries(usageSummary.byProject).map(([proj, b]) => (
+                {Object.entries(usageSummary.byProject ?? {}).map(([proj, b]) => (
                   <span key={proj}>
-                    {proj}: ${b.costUsd.toFixed(4)} ({b.tokensIn + b.tokensOut} tok)
+                    {proj}: ${(b.costUsd ?? 0).toFixed(4)} ({(b.tokensIn ?? 0) + (b.tokensOut ?? 0) + (b.cacheRead ?? 0) + (b.cacheWrite ?? 0)} tok)
                   </span>
                 ))}
               </div>

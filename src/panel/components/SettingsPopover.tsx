@@ -120,20 +120,24 @@ export function SettingsPopover({
     };
   }, [open]);
 
+  const guardedPaths = Array.from(
+    new Set(Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [])
+  );
+
   const handleAddGuarded = () => {
     const trimmed = newPattern.trim();
     if (!trimmed) return;
-    if (settings.guardedPaths.includes(trimmed)) {
+    if (guardedPaths.includes(trimmed)) {
       setNewPattern('');
       return;
     }
-    void onUpdateSettings({ guardedPaths: [...settings.guardedPaths, trimmed] });
+    void onUpdateSettings({ guardedPaths: [...guardedPaths, trimmed] });
     setNewPattern('');
   };
 
   const handleRemoveGuarded = (pattern: string) => {
     void onUpdateSettings({
-      guardedPaths: settings.guardedPaths.filter((p) => p !== pattern),
+      guardedPaths: guardedPaths.filter((p) => p !== pattern),
     });
   };
 
@@ -361,7 +365,7 @@ export function SettingsPopover({
           <div className="ag-settings-section">
             <div className="ag-settings-label">Guarded Paths</div>
             <div className="ag-guarded-chips">
-              {settings.guardedPaths.map((pat) => (
+              {guardedPaths.map((pat) => (
                 <span key={pat} className="ag-guarded-chip">
                   <span>{pat}</span>
                   <button

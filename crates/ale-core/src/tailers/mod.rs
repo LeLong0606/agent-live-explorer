@@ -97,6 +97,22 @@ fn local_day_utc_fallback(ts_ms: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+/// Run a tailer step; a panic is logged and swallowed so it can never kill the
+/// tailer thread or poison the shared StateEngine mutex.
+fn guarded<F: FnOnce()>(label: &str, f: F) {
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        let msg = e
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        eprintln!("[ale-core] tailer step '{label}' panicked: {msg}");
+    }
+}
+
+/// Cap for a transcript line fragment waiting for its newline.
+pub const MAX_PARTIAL_BYTES: usize = 4 * 1024 * 1024;
+
 fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHandle>>>) {
     if state.project_key.is_empty() {
         return;
@@ -121,6 +137,7 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
     if new_logs.is_empty() && live_agents.is_empty() {
         return;
     }
+    let tz_ms = state.settings.tz_offset_minutes * 60_000;
     let project = &state.project_key;
     let custom_rates = if state.settings.custom_model_rates.is_empty() {
         None
@@ -137,14 +154,15 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
                 message_id: "live-cum".to_string(),
                 project: project.clone(),
                 model: model.clone(),
-                day: local_day_utc_fallback(a.last_activity_at),
+                day: local_day_utc_fallback(a.last_activity_at + tz_ms),
                 ts: a.last_activity_at,
                 tokens_in: a.input_tokens,
                 tokens_out: a.output_tokens,
-                cache_write_5m: 0,
-                cache_write_1h: 0,
+                cache_write_5m: a.cache_write_5m_tokens,
+                cache_write_1h: a.cache_write_1h_tokens,
                 cache_read: a.cache_read_tokens,
                 custom_rates: custom_rates.clone(),
+                cost_usd_override: Some(a.cost_usd),
             });
         }
         let _ = db.upsert_agent(AgentInput {
@@ -173,7 +191,7 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
             session_id: ev.root_conv_id.unwrap_or_else(|| ev.agent_id.clone()),
             project: project.clone(),
             kind: ev.kind,
-            day: local_day_utc_fallback(ev.timestamp),
+            day: local_day_utc_fallback(ev.timestamp + tz_ms),
             ts: ev.timestamp,
             payload: ev.title.clone(),
             agent_id: ev.agent_id,
@@ -181,8 +199,17 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
             agent_color: ev.agent_color,
             title: ev.title,
             detail: ev.detail.unwrap_or_default(),
+            provider: ev.provider.unwrap_or_default(),
         });
     }
+}
+
+/// Disk-read result for text tailers; cursor state only advances once apply_lines succeeds.
+pub struct PendingTextBatch {
+    pub path: PathBuf,
+    pub lines: Vec<String>,
+    pub next_offset: u64,
+    pub next_partial: String,
 }
 
 impl TailerHandle {
@@ -193,45 +220,116 @@ impl TailerHandle {
             let mut claude = ClaudeTailer::default();
             let mut codex = CodexTailer::default();
 
+            let mut hydrated_epoch: u64 = 0;
+
             if let Ok(mut st) = state.lock() {
-                agy.hydrate(&mut st);
-                claude.hydrate(&mut st);
-                codex.hydrate(&mut st);
-                persist_live_updates(&mut st, &db);
+                guarded("hydrate", || {
+                    agy.hydrate(&mut st);
+                    claude.hydrate(&mut st);
+                    codex.hydrate(&mut st);
+                    st.subagents.end_hydrate();
+                    persist_live_updates(&mut st, &db);
+                    hydrated_epoch = st.epoch;
+                });
             }
 
             let poll_tick = tick(Duration::from_millis(200));
             let rescan_tick = tick(Duration::from_millis(500));
 
+            let run_hydrate = |ack: Option<Sender<()>>,
+                               hydrated_ep: &mut u64,
+                               agy: &mut AntigravityTailer,
+                               claude: &mut ClaudeTailer,
+                               codex: &mut CodexTailer| {
+                if let Ok(mut st) = state.lock() {
+                    guarded("hydrate", || {
+                        agy.hydrate(&mut st);
+                        claude.hydrate(&mut st);
+                        codex.hydrate(&mut st);
+                        st.subagents.end_hydrate();
+                        persist_live_updates(&mut st, &db);
+                        *hydrated_ep = st.epoch;
+                    });
+                }
+                if let Some(tx_ack) = ack {
+                    let _ = tx_ack.send(());
+                }
+            };
+
             loop {
                 select! {
                     recv(rx) -> msg => match msg {
                         Ok(TailerCmd::Hydrate(ack)) => {
-                            if let Ok(mut st) = state.lock() {
-                                agy.hydrate(&mut st);
-                                claude.hydrate(&mut st);
-                                codex.hydrate(&mut st);
-                                persist_live_updates(&mut st, &db);
-                            }
-                            if let Some(tx_ack) = ack {
-                                let _ = tx_ack.send(());
-                            }
+                            run_hydrate(ack, &mut hydrated_epoch, &mut agy, &mut claude, &mut codex);
                         }
                         Ok(TailerCmd::Shutdown) | Err(_) => break,
                     },
                     recv(poll_tick) -> _ => {
-                        if let Ok(mut st) = state.lock() {
-                            agy.poll(&mut st);
-                            claude.poll(&mut st);
-                            codex.poll(&mut st);
-                            persist_live_updates(&mut st, &db);
+                        // Drain queued Hydrate/Shutdown before polling so an epoch bump never polls stale affinities.
+                        let mut shutdown = false;
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                TailerCmd::Hydrate(ack) => {
+                                    run_hydrate(ack, &mut hydrated_epoch, &mut agy, &mut claude, &mut codex);
+                                }
+                                TailerCmd::Shutdown => {
+                                    shutdown = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if shutdown {
+                            break;
+                        }
+                        // Phase 1: snapshot cheap settings only if this epoch has already been hydrated.
+                        let snap = state.lock().ok().and_then(|st| {
+                            if st.epoch != hydrated_epoch {
+                                None
+                            } else {
+                                Some((
+                                    st.epoch,
+                                    st.settings.enabled_providers.antigravity,
+                                    st.settings.enabled_providers.claude_code,
+                                    st.settings.enabled_providers.codex,
+                                ))
+                            }
+                        });
+                        if let Some((epoch, en_agy, en_claude, en_codex)) = snap {
+                            // Phase 2: disk reads / zstd decompression with NO state lock held.
+                            let mut agy_b = Vec::new();
+                            let mut claude_b = Vec::new();
+                            let mut codex_b = Vec::new();
+                            guarded("read_pending", || {
+                                if en_agy {
+                                    agy_b = agy.read_pending();
+                                }
+                                if en_claude {
+                                    claude_b = claude.read_pending();
+                                }
+                                if en_codex {
+                                    codex_b = codex.read_pending();
+                                }
+                            });
+                            // Phase 3: apply and commit cursor positions only if the epoch matches.
+                            if !(agy_b.is_empty() && claude_b.is_empty() && codex_b.is_empty()) {
+                                if let Ok(mut st) = state.lock() {
+                                    if st.epoch == epoch && st.epoch == hydrated_epoch {
+                                        guarded("agy.apply", || agy.apply_lines(std::mem::take(&mut agy_b), &mut st));
+                                        guarded("claude.apply", || claude.apply_lines(std::mem::take(&mut claude_b), &mut st));
+                                        guarded("codex.apply", || codex.apply_lines(std::mem::take(&mut codex_b), &mut st));
+                                        guarded("persist", || persist_live_updates(&mut st, &db));
+                                    }
+                                }
+                            }
                         }
                     },
                     recv(rescan_tick) -> _ => {
                         let custom_codex = state.lock().ok().and_then(|s| s.settings.custom_codex_path.clone());
-                        agy.discover(false);
-                        claude.discover(false);
-                        codex.discover(custom_codex.as_deref(), false);
+                        guarded("discover", || {
+                            agy.discover(false);
+                            claude.discover(false);
+                            codex.discover(custom_codex.as_deref(), false);
+                        });
                         if let Ok(mut st) = state.lock() {
                             if st.codex_diagnostics.dirs_scanned != codex.diagnostics.dirs_scanned
                                 || st.codex_diagnostics.active_files != codex.diagnostics.active_files

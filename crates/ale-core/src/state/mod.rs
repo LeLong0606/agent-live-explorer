@@ -60,6 +60,9 @@ pub struct PluginSettings {
     pub data_dir: Option<String>,
     #[serde(default)]
     pub custom_model_rates: HashMap<String, CustomRateOverride>,
+    /// Local timezone offset in minutes east of UTC (e.g. 420 for UTC+7).
+    #[serde(default)]
+    pub tz_offset_minutes: i64,
 }
 
 fn default_long_run() -> u64 {
@@ -84,6 +87,7 @@ impl Default for PluginSettings {
             custom_codex_path: None,
             data_dir: None,
             custom_model_rates: HashMap::new(),
+            tz_offset_minutes: 0,
         }
     }
 }
@@ -104,11 +108,12 @@ pub struct DirtyFlags {
     pub timeline: bool,
     pub metrics: bool,
     pub diagnostics: bool,
+    pub tree: bool,
 }
 
 impl DirtyFlags {
     pub fn any(&self) -> bool {
-        self.files || self.agents || self.commands || self.timeline || self.metrics || self.diagnostics
+        self.files || self.agents || self.commands || self.timeline || self.metrics || self.diagnostics || self.tree
     }
 
     pub fn clear(&mut self) {
@@ -179,6 +184,7 @@ impl StateEngine {
 
     pub fn update_settings(&mut self, settings: PluginSettings) {
         self.file_state.set_guarded_patterns(settings.guarded_paths.clone());
+        self.subagents.set_custom_rates(settings.custom_model_rates.clone());
         self.settings = settings;
     }
 
@@ -199,6 +205,8 @@ impl StateEngine {
                 verb,
                 &ev.action,
                 ev.provider.as_deref().unwrap_or("antigravity"),
+                ev.agent_role.as_deref(),
+                ev.agent_model.as_deref(),
                 ev.timestamp,
             );
             self.dirty.agents = true;
@@ -208,8 +216,12 @@ impl StateEngine {
     }
 
     pub fn tick(&mut self, now_ms: i64) {
-        if self.file_state.tick_expire(now_ms) {
+        let (files_changed, deleted_expired) = self.file_state.tick_expire(now_ms);
+        if files_changed {
             self.dirty.files = true;
+        }
+        if deleted_expired {
+            self.dirty.tree = true;
         }
         if self.subagents.expire_stale_working(now_ms) {
             self.dirty.agents = true;
@@ -261,6 +273,9 @@ impl StateEngine {
         }
         if self.dirty.diagnostics {
             obj.insert("codexDiagnostics".into(), json!(self.codex_diagnostics));
+        }
+        if self.dirty.tree {
+            obj.insert("treeChanged".into(), json!(true));
         }
         self.dirty.clear();
         Some(serde_json::Value::Object(obj))

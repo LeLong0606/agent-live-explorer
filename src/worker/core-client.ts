@@ -29,6 +29,8 @@ export class CoreClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly eventHandlers = new Set<CoreEventHandler>();
+  private startPromise: Promise<boolean> | null = null;
+  private readySince = 0;
   private onRestart?: () => void | Promise<void>;
 
   constructor(private readonly pluginRoot: string) {}
@@ -49,6 +51,14 @@ export class CoreClient {
   }
 
   async start(): Promise<boolean> {
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = this.doStart().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async doStart(): Promise<boolean> {
     this.stopping = false;
     const binPath = resolveCoreBinaryPath(this.pluginRoot);
     if (!fs.existsSync(binPath)) {
@@ -58,6 +68,7 @@ export class CoreClient {
 
     const ok = await this.spawnAndHandshake(binPath);
     this.ready = ok;
+    if (ok) this.readySince = Date.now();
     return ok;
   }
 
@@ -82,6 +93,12 @@ export class CoreClient {
       child.stderr?.on('data', () => {
         // Diagnostics go to stderr; keep pipe drained
       });
+      const swallow = () => {
+        this.ready = false;
+      };
+      child.stdin.on('error', swallow);
+      child.stdout.on('error', swallow);
+      child.stderr?.on('error', swallow);
 
       child.on('exit', () => {
         const wasReady = this.ready;
@@ -89,11 +106,15 @@ export class CoreClient {
         this.rejectAllPending(new Error('ale-core exited'));
         this.cleanupChild();
 
-        if (!this.stopping && wasReady && this.crashCount < 1) {
+        if (wasReady && this.readySince > 0 && Date.now() - this.readySince > 60_000) {
+          this.crashCount = 0;
+        }
+        if (!this.stopping && wasReady && this.crashCount < 3) {
           this.crashCount += 1;
           void this.spawnAndHandshake(binPath).then((restarted) => {
             this.ready = restarted;
             if (restarted) {
+              this.readySince = Date.now();
               void this.onRestart?.();
             }
           });
@@ -126,6 +147,7 @@ export class CoreClient {
     try {
       parsed = JSON.parse(trimmed) as typeof parsed;
     } catch {
+      // Malformed sidecar output; the pending request (if any) times out.
       return;
     }
 
@@ -200,7 +222,15 @@ export class CoreClient {
       this.rl = null;
     }
     if (this.child) {
-      this.child.removeAllListeners();
+      const old = this.child;
+      old.removeAllListeners();
+      old.on('error', () => {});
+      old.stdin?.on('error', () => {});
+      try {
+        if (!old.killed && old.exitCode === null) old.kill();
+      } catch {
+        // already exited
+      }
       this.child = null;
     }
   }

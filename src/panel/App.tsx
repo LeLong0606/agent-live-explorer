@@ -171,17 +171,17 @@ export function App() {
     setWorkspaceRoot(snap.workspaceRoot);
     setWorkspaceName(snap.workspaceName);
     setBranch(snap.branch);
-    setTree(snap.tree);
+    setTree(snap.tree ?? []);
     setTreeMeta(snap.treeMeta ?? null);
     setTreeError(null);
-    if (snap.tree.length > 0 || snap.treeMeta?.errorCode) {
+    if ((snap.tree ?? []).length > 0 || snap.treeMeta?.errorCode) {
       setTreeLoading(false);
     }
-    setStatuses(snap.statuses);
+    setStatuses(snap.statuses ?? {});
     setFileStatuses(snap.fileStatuses);
     setFollow(INITIAL_FOLLOW);
     setGitChanges(snap.gitChanges ?? {});
-    setPinnedFiles(snap.pinnedFiles);
+    setPinnedFiles(snap.pinnedFiles ?? []);
     setAgents(snap.agents ?? []);
     setCommands(snap.commands ?? []);
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
@@ -218,73 +218,158 @@ export function App() {
     setReloadTick((t) => t + 1);
   }, []);
 
-  const handleExpandDir = useCallback(
-    async (relPath: string) => {
-      try {
-        const res = await transport.expandDir(relPath);
-        if (res.error) {
-          setTreeError(`Expand ${relPath}: ${res.error}`);
-          return;
-        }
-        const pinned = new Set([
-          ...Object.keys(rawStatusesRef.current),
-          ...Object.keys(gitChangesRef.current),
-        ]);
-        setTree((prev) => applyDirChildren(prev, relPath, res.children, pinned));
-      } catch (err) {
-        setTreeError(err instanceof Error ? err.message : `Failed to expand ${relPath}`);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const syncCountRef = useRef(0);
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const treeErrCountRef = useRef(0);
+  const expandBusyRef = useRef(false);
+  const expandPendingRef = useRef<Set<string>>(new Set());
+
+  // Show the "Syncing" pill only when a refresh takes longer than 250ms (no flicker).
+  const beginSync = useCallback(() => {
+    syncCountRef.current += 1;
+    if (syncCountRef.current === 1 && !syncTimerRef.current) {
+      syncTimerRef.current = setTimeout(() => {
+        syncTimerRef.current = null;
+        if (syncCountRef.current > 0) setIsSyncing(true);
+      }, 250);
+    }
+  }, []);
+  const endSync = useCallback(() => {
+    syncCountRef.current = Math.max(0, syncCountRef.current - 1);
+    if (syncCountRef.current === 0) {
+      if (syncTimerRef.current) {
+        clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
       }
+      setIsSyncing(false);
+    }
+  }, []);
+  useEffect(
+    () => () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     },
-    [transport]
+    []
   );
 
+  const pinnedPathSet = useCallback(
+    () =>
+      new Set([
+        ...Object.entries(rawStatusesRef.current)
+          .filter(([, s]) => s.state !== 'deleting')
+          .map(([p]) => p),
+        ...Object.keys(gitChangesRef.current),
+      ]),
+    []
+  );
+
+  const RETRY_BACKOFF_MS = [400, 800, 1200];
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  const handleExpandDir = useCallback(
+    async (relPath: string) => {
+      beginSync();
+      try {
+        let lastErr = 'Failed to expand folder';
+        for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt += 1) {
+          if (attempt > 0) await sleep(RETRY_BACKOFF_MS[attempt - 1]);
+          try {
+            const res = await transport.expandDir(relPath);
+            if (res.error) {
+              lastErr = `Expand ${relPath}: ${res.error}`;
+              continue;
+            }
+            const pinned = pinnedPathSet();
+            setTree((prev) => applyDirChildren(prev, relPath, res.children ?? [], pinned));
+            treeErrCountRef.current = 0;
+            setTreeError(null);
+            return;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : `Failed to expand ${relPath}`;
+          }
+        }
+        setTreeError(lastErr);
+      } finally {
+        endSync();
+      }
+    },
+    [transport, beginSync, endSync, pinnedPathSet]
+  );
+
+  // Single-flight: concurrent calls only queue directories; one loop drains the queue.
   const handleExpandDirs = useCallback(
     async (relPaths: string[]) => {
       if (relPaths.length === 0) return;
+      for (const p of relPaths) expandPendingRef.current.add(p);
+      if (expandBusyRef.current) return;
+      expandBusyRef.current = true;
+      beginSync();
       try {
-        const res = await transport.expandDirs(relPaths);
-        const map = res?.dirs ?? {};
-        const entries = Object.entries(map);
-        if (entries.length > 0) {
-          entries.sort(([a], [b]) => a.split('/').length - b.split('/').length);
-          const pinned = new Set([
-            ...Object.keys(rawStatusesRef.current),
-            ...Object.keys(gitChangesRef.current),
-          ]);
-          setTree((prev) => {
-            let next = prev;
-            for (const [dirRel, children] of entries) {
-              next = applyDirChildren(next, dirRel, children, pinned);
+        while (expandPendingRef.current.size > 0) {
+          const batch = Array.from(expandPendingRef.current);
+          expandPendingRef.current.clear();
+          let ok = false;
+          let lastErr = 'Could not refresh folders';
+          for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length && !ok; attempt += 1) {
+            if (attempt > 0) await sleep(RETRY_BACKOFF_MS[attempt - 1]);
+            try {
+              const res = await transport.expandDirs(batch);
+              const map = res?.dirs ?? {};
+              const entries = Object.entries(map);
+              if (entries.length === 0 && res?.error) {
+                lastErr = res.error;
+                continue;
+              }
+              if (entries.length > 0) {
+                entries.sort(([a], [b]) => a.split('/').length - b.split('/').length);
+                const pinned = pinnedPathSet();
+                setTree((prev) => {
+                  let next = prev;
+                  for (const [dirRel, children] of entries) {
+                    next = applyDirChildren(next, dirRel, children, pinned);
+                  }
+                  return next;
+                });
+              }
+              // Directories missing from the answer were deleted/not created yet: ignore silently.
+              ok = true;
+            } catch (err) {
+              lastErr = err instanceof Error ? err.message : lastErr;
             }
-            return next;
-          });
+          }
+          if (ok) {
+            treeErrCountRef.current = 0;
+            setTreeError(null);
+          } else {
+            treeErrCountRef.current += 1;
+            setTreeError(lastErr);
+          }
         }
-        const missing = relPaths.filter((d) => !Object.prototype.hasOwnProperty.call(map, d));
-        if (missing.length > 0) {
-          await Promise.all(missing.map((d) => handleExpandDir(d)));
-        }
-        if (res?.error && entries.length === 0 && missing.length === 0) {
-          setTreeError(res.error);
-        }
-      } catch {
-        await Promise.all(relPaths.map((d) => handleExpandDir(d)));
+      } finally {
+        expandBusyRef.current = false;
+        endSync();
       }
     },
-    [transport, handleExpandDir]
+    [transport, beginSync, endSync, pinnedPathSet]
   );
-
   const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reloadStartRef = useRef<number>(0);
 
   useEffect(() => {
     if (reloadTick === 0) return;
     if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+    const now = Date.now();
+    if (reloadStartRef.current === 0) reloadStartRef.current = now;
+    // Debounce 100ms, but never wait longer than 400ms under sustained activity.
+    const delay = now - reloadStartRef.current >= 400 ? 0 : 100;
     reloadTimerRef.current = setTimeout(() => {
       reloadTimerRef.current = null;
+      reloadStartRef.current = 0;
       const dirs = collectLoadedDirs(treeRef.current);
       if (dirs.length > 0) {
         void handleExpandDirs(dirs);
       }
-    }, 300);
+    }, delay);
     return () => {
       if (reloadTimerRef.current) {
         clearTimeout(reloadTimerRef.current);
@@ -312,7 +397,7 @@ export function App() {
         applySnapshot(snap);
 
         const needsRetry =
-          (!snap.workspaceRoot || snap.tree.length === 0) && !snap.treeMeta?.errorCode;
+          (!snap.workspaceRoot || (snap.tree ?? []).length === 0) && !snap.treeMeta?.errorCode;
         if (needsRetry && attempt < RETRY_DELAYS_MS.length) {
           clearRetry();
           retryTimer = setTimeout(() => {
@@ -363,7 +448,7 @@ export function App() {
             .getSnapshot()
             .then((snap) => {
               if (cancelled) return;
-              setTreeFromWorker(snap.tree);
+              setTreeFromWorker(snap.tree ?? []);
               setTreeMeta(snap.treeMeta ?? null);
               setTreeLoading(false);
               setTreeError(null);
@@ -434,7 +519,7 @@ export function App() {
     const unsubSwitch = transport.onWorkspaceSwitched((snap: WorkspaceSnapshot) => {
       clearRetry();
       applySnapshot(snap);
-      if (snap.workspaceRoot && snap.tree.length === 0 && !snap.treeMeta?.errorCode) {
+      if (snap.workspaceRoot && (snap.tree ?? []).length === 0 && !snap.treeMeta?.errorCode) {
         setTreeLoading(true);
         void transport
           .getSnapshot()
@@ -535,21 +620,32 @@ export function App() {
       setSettings({
         ...DEFAULT_PLUGIN_SETTINGS,
         ...updated,
+        guardedPaths: Array.isArray(updated.guardedPaths)
+          ? updated.guardedPaths
+          : DEFAULT_PLUGIN_SETTINGS.guardedPaths,
         enabledProviders: {
           ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
           ...(updated.enabledProviders ?? {}),
         },
       });
+      if (partial.customModelRates !== undefined) {
+        void transport.getUsageSummary().then((s) => {
+          if (s) setUsageSummary(s);
+        });
+      }
     } catch {
       // Keep optimistic update
     }
   };
 
-  const activeCount = Object.values(statuses).filter((s) => s.state !== 'idle').length;
+  const activeCount = Object.values(statuses ?? {}).filter(
+    (s) => s.state !== 'idle' && s.state !== 'recently_modified'
+  ).length;
   const workingAgents = agents.filter((a) => a.status === 'working').length;
 
   return (
     <div className="ag-app">
+      <PanelErrorBoundary resetKey="chrome">
       <div className="ag-topbar">
         <div className="ag-workspace-badge">
           <span className="ag-workspace-name">{workspaceName ?? 'Agent Live Explorer'}</span>
@@ -623,6 +719,7 @@ export function App() {
         settings={settings}
         usageSummary={usageSummary}
       />
+      </PanelErrorBoundary>
 
       <PanelErrorBoundary resetKey={`${activeTab}:${workspaceRoot ?? ''}`}>
       {coreUnavailable ? (
@@ -656,9 +753,19 @@ export function App() {
             autoExpandActiveFolders={settings.autoExpandActiveFolders}
             onSelectFile={handleOpenFile}
             onInspectInAgents={handleInspectInAgents}
+            guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
+            onToggleGuard={(pattern) => {
+              const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
+              const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
+              void handleUpdateSettings({ guardedPaths: next });
+            }}
+            onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
+            onRevertFile={(p) => transport.revertFile(p).catch(() => ({ reverted: false }))}
             onRefreshTree={() => void handleRefreshTree()}
             onExpandDir={handleExpandDir}
             onExpandDirs={handleExpandDirs}
+            isSyncing={isSyncing}
+            onRetryTree={() => void handleRefreshTree()}
           />
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}
@@ -683,7 +790,7 @@ export function App() {
             onOpenInEditor={(p) => transport.openInEditor(p)}
             onRevertFile={(p) => transport.revertFile(p)}
             onClearInspectedFile={() => setInspectedFile(null)}
-            onClearCommands={() => transport.clearCompletedCommands()}
+            onClearCommands={() => transport.clearCompletedCommands().catch(() => undefined)}
           />
         </div>
       ) : (

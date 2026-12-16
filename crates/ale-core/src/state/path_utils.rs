@@ -109,8 +109,20 @@ pub fn to_workspace_relative(target: &str, workspace_root: &str) -> Option<Strin
     if norm_target.len() <= norm_root.len() {
         return Some(String::new());
     }
-    let rel = norm_target[norm_root.len()..].trim_start_matches('/');
-    Some(rel.to_string())
+    let rel = match norm_target.get(norm_root.len()..) {
+        Some(tail) => tail.trim_start_matches('/').to_string(),
+        None => {
+            // Case-folding changed byte lengths; fall back to char-count based slicing.
+            let skip = norm_root.chars().count();
+            norm_target
+                .chars()
+                .skip(skip)
+                .collect::<String>()
+                .trim_start_matches('/')
+                .to_string()
+        }
+    };
+    Some(rel)
 }
 
 pub fn is_shared_system_path(raw: &str) -> bool {

@@ -9,6 +9,7 @@ import type {
 } from '../../shared/types.ts';
 import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
 import { CheckIcon, ChevronIcon, CopyIcon, FileTypeIcon, FolderIcon } from './FileIcon.tsx';
+import { TreeContextMenu, type MenuItem } from './TreeContextMenu.tsx';
 
 type Props = {
   tree: TreeNode[];
@@ -22,7 +23,13 @@ type Props = {
   autoExpandActiveFolders?: boolean;
   onSelectFile: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
+  guardedPaths?: string[];
+  onToggleGuard?: (pattern: string) => void;
+  onRevealInFolder?: (relPath: string) => void | Promise<unknown>;
+  onRevertFile?: (relPath: string) => void | Promise<unknown>;
   onRefreshTree?: () => void;
+  isSyncing?: boolean;
+  onRetryTree?: () => void;
   onExpandDir?: (relPath: string) => void | Promise<void>;
   onExpandDirs?: (relPaths: string[]) => void | Promise<void>;
 };
@@ -75,7 +82,13 @@ export function LiveFileTree({
   autoExpandActiveFolders = true,
   onSelectFile,
   onInspectInAgents,
+  guardedPaths = [],
+  onToggleGuard,
+  onRevealInFolder,
+  onRevertFile,
   onRefreshTree,
+  isSyncing = false,
+  onRetryTree,
   onExpandDir,
   onExpandDirs,
 }: Props) {
@@ -103,20 +116,6 @@ export function LiveFileTree({
       if (copyAllTimerRef.current) clearTimeout(copyAllTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null);
-    };
-    window.addEventListener('mousedown', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [contextMenu]);
 
   const handleCopyPath = async (relPath: string, absolute: boolean) => {
     const text = absolute ? formatAbsolutePath(workspaceRoot, relPath) : relPath;
@@ -380,6 +379,103 @@ export function LiveFileTree({
     }
   };
 
+  const buildMenuItems = (node: TreeNode): MenuItem[] => {
+    const isDir = node.kind === 'dir';
+    const sections: MenuItem[][] = [];
+
+    const nav: MenuItem[] = [];
+    if (isDir) {
+      const expanded = expandedDirs.has(node.relPath);
+      nav.push({
+        kind: 'item',
+        id: 'toggle',
+        label: expanded ? 'Collapse Folder' : 'Expand Folder',
+        onSelect: () => toggleDir(node.relPath),
+      });
+      nav.push({
+        kind: 'item',
+        id: 'filter',
+        label: 'Filter to This Folder',
+        onSelect: () => setFilterText(`${node.relPath}/`),
+      });
+    } else {
+      nav.push({
+        kind: 'item',
+        id: 'open',
+        label: 'Open in Orca',
+        onSelect: () => onSelectFile(node.relPath),
+      });
+      if (onInspectInAgents) {
+        nav.push({
+          kind: 'item',
+          id: 'diff',
+          label: 'View Diff in Agents',
+          onSelect: () => onInspectInAgents(node.relPath),
+        });
+      }
+    }
+    sections.push(nav);
+
+    sections.push([
+      {
+        kind: 'item',
+        id: 'copy-rel',
+        label: 'Copy Relative Path',
+        onSelect: () => void handleCopyPath(node.relPath, false),
+      },
+      {
+        kind: 'item',
+        id: 'copy-abs',
+        label: 'Copy Absolute Path',
+        onSelect: () => void handleCopyPath(node.relPath, true),
+      },
+      {
+        kind: 'item',
+        id: 'copy-name',
+        label: isDir ? 'Copy Folder Name' : 'Copy File Name',
+        onSelect: () => void copyToClipboard(node.name),
+      },
+    ]);
+
+    const tools: MenuItem[] = [];
+    if (onRevealInFolder) {
+      tools.push({
+        kind: 'item',
+        id: 'reveal',
+        label: 'Reveal in Explorer',
+        onSelect: () => void onRevealInFolder(node.relPath),
+      });
+    }
+    if (onToggleGuard) {
+      const pattern = isDir ? `${node.relPath}/**` : node.relPath;
+      const guarded = guardedPaths.includes(pattern);
+      tools.push({
+        kind: 'item',
+        id: 'guard',
+        label: guarded ? 'Remove from Guarded Paths' : isDir ? 'Guard Folder' : 'Guard Path',
+        onSelect: () => onToggleGuard(pattern),
+      });
+    }
+    if (!isDir && onRevertFile && gitChanges[node.relPath]) {
+      tools.push({
+        kind: 'item',
+        id: 'revert',
+        label: 'Revert File Changes',
+        confirmLabel: 'Click again to revert',
+        danger: true,
+        onSelect: () => void onRevertFile(node.relPath),
+      });
+    }
+    if (tools.length > 0) sections.push(tools);
+
+    const out: MenuItem[] = [];
+    sections.forEach((section, i) => {
+      if (i > 0) out.push({ kind: 'divider', id: `div-${i}` });
+      out.push(...section);
+    });
+    return out;
+  };
+
   const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (rows.length === 0) return;
     const current = rows[focusedIndex] ?? rows[0];
@@ -407,6 +503,23 @@ export function LiveFileTree({
       else onSelectFile(current.node.relPath);
     }
   };
+
+  if (tree.length === 0 && treeLoading) {
+    return (
+      <div className="ag-tree-loading" role="status" aria-live="polite">
+        <div className="ag-tree-loading-head">
+          <span className="ag-spinner" aria-hidden="true" />
+          <div>
+            <strong>Loading workspace...</strong>
+            <span>Connecting to ale-core &amp; scanning files</span>
+          </div>
+        </div>
+        {[72, 54, 86, 63, 78, 48].map((w, i) => (
+          <div key={i} className="ag-skeleton-row" style={{ width: `${w}%` }} />
+        ))}
+      </div>
+    );
+  }
 
   if (tree.length === 0) {
     let headline = 'No workspace open or directory is empty.';
@@ -488,6 +601,12 @@ export function LiveFileTree({
         >
           Changed{changedPaths.length > 0 ? ` (${changedPaths.length})` : ''}
         </button>
+        {isSyncing && (
+          <span className="ag-sync-pill" role="status" title="Refreshing the file tree">
+            <span className="ag-spinner small" aria-hidden="true" />
+            Syncing
+          </span>
+        )}
         {changedPaths.length > 0 && (
           <button
             type="button"
@@ -541,6 +660,11 @@ export function LiveFileTree({
       {treeError && (
         <div className="ag-tree-notice" role="alert">
           <span>{treeError}</span>
+          {onRetryTree && (
+            <button type="button" className="ag-btn" onClick={onRetryTree}>
+              Retry
+            </button>
+          )}
         </div>
       )}
 
@@ -575,7 +699,9 @@ export function LiveFileTree({
           }}
         >
           {virtualizer.getVirtualItems().map((vItem) => {
-            const { node, isExpanded, ancestorPaths } = rows[vItem.index];
+            const row = rows[vItem.index];
+            if (!row) return null;
+            const { node, isExpanded, ancestorPaths } = row;
             const status = node.kind === 'file' ? statuses[node.relPath] : undefined;
             const ancestorInfo =
               node.kind === 'dir' ? ancestorStateMap.get(node.relPath) : undefined;
@@ -746,66 +872,12 @@ export function LiveFileTree({
       </div>
 
       {contextMenu && (
-        <div
-          className="ag-context-menu"
-          style={{
-            top: Math.min(contextMenu.y, window.innerHeight - 140),
-            left: Math.min(contextMenu.x, window.innerWidth - 190),
-          }}
-          role="menu"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="ag-popover-item"
-            onClick={() => {
-              void handleCopyPath(contextMenu.node.relPath, false);
-              setContextMenu(null);
-            }}
-          >
-            <span>Copy Relative Path</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="ag-popover-item"
-            onClick={() => {
-              void handleCopyPath(contextMenu.node.relPath, true);
-              setContextMenu(null);
-            }}
-          >
-            <span>Copy Absolute Path</span>
-          </button>
-          {contextMenu.node.kind === 'file' && (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="ag-popover-item"
-                onClick={() => {
-                  onSelectFile(contextMenu.node.relPath);
-                  setContextMenu(null);
-                }}
-              >
-                <span>Open in Orca</span>
-              </button>
-              {onInspectInAgents && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ag-popover-item"
-                  onClick={() => {
-                    onInspectInAgents(contextMenu.node.relPath);
-                    setContextMenu(null);
-                  }}
-                >
-                  <span>View Diff in Agents</span>
-                </button>
-              )}
-            </>
-          )}
-        </div>
+        <TreeContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={buildMenuItems(contextMenu.node)}
+          onClose={() => setContextMenu(null)}
+        />
       )}
     </div>
   );

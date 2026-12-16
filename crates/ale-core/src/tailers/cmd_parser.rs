@@ -48,8 +48,9 @@ pub fn parse_apply_patch_actions(patch_text: &str) -> Vec<ApplyPatchFileAction> 
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -110,8 +111,12 @@ fn tokenize_shell(input: &str) -> Vec<Vec<ShellToken>> {
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'`' && i + 1 < bytes.len() {
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
+                    if let Some(c) = input[i + 1..].chars().next() {
+                        cur.push(c);
+                        i += 1 + c.len_utf8();
+                        continue;
+                    }
+                    i += 1;
                     continue;
                 }
                 let start = i;
@@ -127,8 +132,12 @@ fn tokenize_shell(input: &str) -> Vec<Vec<ShellToken>> {
         }
         if ch == b'`' && i + 1 < bytes.len() {
             has = true;
-            cur.push(bytes[i + 1] as char);
-            i += 2;
+            if let Some(c) = input[i + 1..].chars().next() {
+                cur.push(c);
+                i += 1 + c.len_utf8();
+            } else {
+                i += 1;
+            }
             continue;
         }
         if matches!(ch, b';' | b'|' | b'\n' | b'\r') {
@@ -615,5 +624,29 @@ mod tests {
             "Get-Content -Encoding utf8 README.md; Get-Content -Encoding utf8 web\\src\\hooks\\useProgress.ts"
         );
         assert_eq!(calls[0].workdir.as_deref(), Some("D:\\Miniapp"));
+    }
+}
+
+#[cfg(test)]
+mod utf8_safety_tests {
+    use super::*;
+
+    #[test]
+    fn apply_patch_with_vietnamese_text_does_not_panic() {
+        let patch = "*** Begin Patch\n*** Add File: docs/ghi-chú.md\n+Cập nhật dữ liệu\n*** Update File: src/ổ.rs\n*** End Patch";
+        let actions = parse_apply_patch_actions(patch);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].action, "creating");
+        // Multi-byte char straddling the prefix length must not panic.
+        assert!(strip_prefix_ci("*** Add Fil\u{1EC7}: x", "*** Add File:").is_none());
+    }
+
+    #[test]
+    fn tokenize_shell_handles_backtick_before_multibyte_char() {
+        let segs = tokenize_shell("echo \"`ộ x\" `ệ done");
+        assert!(!segs.is_empty());
+        let texts: Vec<String> = segs[0].iter().map(|t| t.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains('ộ')));
+        assert!(texts.iter().any(|t| t.contains('ệ')));
     }
 }

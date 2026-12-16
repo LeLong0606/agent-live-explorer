@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
@@ -59,6 +60,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let lastMetrics: TokenMetrics = { ...EMPTY_METRICS };
   let lastFile: string | null = null;
   let gitTimer: ReturnType<typeof setTimeout> | null = null;
+  let gitBurstStart = 0;
 
   try {
     const saved = await orca.storage.get(SETTINGS_KEY);
@@ -84,7 +86,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     coreLastSeq = 0;
     try {
       await coreClient.request('db_init', { dataDir: activeDataDir });
-      await coreClient.request('update_settings', { settings });
+      await coreClient.request('update_settings', {
+        settings: { ...settings, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+      });
       const projectKey = workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default';
       const res = await coreClient.request<{ epoch?: number; seq?: number }>('set_workspace', {
         workspaceRoot,
@@ -103,32 +107,62 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   coreClient.setOnRestart(syncCoreContext);
 
+  let treeBusy = false;
+  let treePending = false;
   const refreshTree = async () => {
     if (!workspaceRoot || !coreClient.isReady()) return;
+    if (treeBusy) {
+      treePending = true;
+      return;
+    }
+    treeBusy = true;
     try {
-      const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
-        root: workspaceRoot,
-        rel: '',
-      });
-      tree = Array.isArray(res?.nodes) ? res.nodes : [];
-      treeMeta = { truncated: false, scannedCount: tree.length };
-    } catch {
-      // Keep current tree
+      do {
+        treePending = false;
+        try {
+          const res = await coreClient.request<{ nodes?: TreeNode[] }>('read_dir', {
+            root: workspaceRoot,
+            rel: '',
+          });
+          tree = Array.isArray(res?.nodes) ? res.nodes : [];
+          treeMeta = { truncated: false, scannedCount: tree.length };
+        } catch {
+          // Keep current tree
+        }
+      } while (treePending);
+    } finally {
+      treeBusy = false;
     }
   };
 
+  let gitBusy = false;
+  let gitPending = false;
   const refreshGit = async () => {
     if (!workspaceRoot || !coreClient.isReady()) {
       gitChanges = {};
       return;
     }
+    if (gitBusy) {
+      gitPending = true;
+      return;
+    }
+    gitBusy = true;
     try {
-      const res = await coreClient.request<{ changes?: Record<string, GitFileChange> }>('git_status', {
-        root: workspaceRoot,
-      });
-      gitChanges = res?.changes ?? {};
-    } catch {
-      gitChanges = {};
+      do {
+        gitPending = false;
+        try {
+          const res = await coreClient.request<{ changes?: Record<string, GitFileChange> }>(
+            'git_status',
+            { root: workspaceRoot },
+            15_000
+          );
+          gitChanges = res?.changes ?? {};
+        } catch {
+          // Busy / transient failure: keep the last known git state instead of wiping it.
+        }
+      } while (gitPending);
+    } finally {
+      gitBusy = false;
     }
   };
 
@@ -187,10 +221,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         },
       };
     }
-    const core = await coreClient.request<Partial<WorkspaceSnapshot> & { epoch?: number; seq?: number }>(
-      'get_snapshot',
-      {}
-    );
+    let core: Partial<WorkspaceSnapshot> & { epoch?: number; seq?: number };
+    try {
+      core = await coreClient.request<Partial<WorkspaceSnapshot> & { epoch?: number; seq?: number }>(
+        'get_snapshot',
+        {}
+      );
+    } catch (err) {
+      orca.log(`[agent-live-explorer] get_snapshot failed: ${String(err)}`);
+      core = {};
+    }
     coreEpoch = core.epoch ?? coreEpoch;
     coreLastSeq = core.seq ?? coreLastSeq;
     lastAgents = core.agents ?? [];
@@ -348,50 +388,99 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       statusBar.updateSettings(settings);
       notifier.updateSettings(settings);
       if (coreClient.isReady()) {
-        await coreClient.request('update_settings', { settings });
+        await coreClient
+          .request('update_settings', {
+            settings: { ...settings, tzOffsetMinutes: -new Date().getTimezoneOffset() },
+          })
+          .catch((err) => {
+          orca.log(`[agent-live-explorer] update_settings failed: ${String(err)}`);
+        });
       }
       await orca.storage.set(SETTINGS_KEY, settings as unknown as JsonValue).catch(() => {});
       return settings;
     }),
     orca.panels.handle('clearCompletedCommands', async () => {
-      if (coreClient.isReady()) await coreClient.request('clear_completed_commands', {});
-      return { ok: true };
+      try {
+        if (coreClient.isReady()) await coreClient.request('clear_completed_commands', {});
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     }),
     orca.panels.handle('openInEditor', async (input) => {
       if (!workspaceRoot) return { opened: false, error: 'No workspace' };
-      const target = path.isAbsolute(input.path) ? input.path : path.join(workspaceRoot, input.path);
-      await orca.host.call('editor.open', { path: target, workspaceId: workspaceId ?? undefined });
-      return { opened: true };
+      try {
+        const target = path.isAbsolute(input.path) ? input.path : path.join(workspaceRoot, input.path);
+        await orca.host.call('editor.open', { path: target, workspaceId: workspaceId ?? undefined });
+        return { opened: true };
+      } catch (err) {
+        return { opened: false, error: err instanceof Error ? err.message : String(err) };
+      }
     }),
     orca.panels.handle('revertFile', async (input) => {
       if (!workspaceRoot || !coreClient.isReady()) return { reverted: false, error: 'Core unavailable' };
-      const res = await coreClient.request<{ reverted: boolean; error?: string }>('revert_file', {
-        workspaceRoot,
-        relPath: input.path,
-      });
-      if (res.reverted) void refreshGit();
-      return res;
+      try {
+        const res = await coreClient.request<{ reverted: boolean; error?: string }>('revert_file', {
+          workspaceRoot,
+          relPath: input.path,
+        });
+        if (res.reverted) void refreshGit();
+        return res;
+      } catch (err) {
+        return { reverted: false, error: err instanceof Error ? err.message : String(err) };
+      }
     }),
-    orca.panels.handle('getUsageSummary', () =>
-      coreClient.isReady()
-        ? coreClient.request('query_summary', { today: formatLocalDay(Date.now()) })
-        : null
-    ),
-    orca.panels.handle('queryActivityLogs', (input) =>
-      coreClient.isReady()
-        ? coreClient.request('query_logs', {
-            project: input.project || (workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default'),
-            sessionId: input.sessionId ?? '',
-            query: input.query ?? '',
-            cursorTs: input.cursorTs,
-            cursorId: input.cursorId,
-            limit: input.limit ?? 50,
-          })
-        : { rows: [], nextCursor: null }
-    ),
+    orca.panels.handle('revealInFolder', async (input) => {
+      if (!workspaceRoot) return { ok: false, error: 'No workspace' };
+      const abs = path.resolve(workspaceRoot, input.path || '');
+      const rel = path.relative(workspaceRoot, abs);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return { ok: false, error: 'Outside workspace' };
+      try {
+        let child;
+        if (process.platform === 'win32') {
+          child = spawn('explorer.exe', [`/select,${abs}`], { detached: true, stdio: 'ignore' });
+        } else if (process.platform === 'darwin') {
+          child = spawn('open', ['-R', abs], { detached: true, stdio: 'ignore' });
+        } else {
+          child = spawn('xdg-open', [path.dirname(abs)], { detached: true, stdio: 'ignore' });
+        }
+        child.on('error', () => {});
+        child.unref();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }),
+    orca.panels.handle('getUsageSummary', async () => {
+      if (!coreClient.isReady()) return null;
+      try {
+        return await coreClient.request('query_summary', { today: formatLocalDay(Date.now()) });
+      } catch {
+        return null;
+      }
+    }),
+    orca.panels.handle('queryActivityLogs', async (input) => {
+      if (!coreClient.isReady()) return { rows: [], nextCursor: null };
+      try {
+        return await coreClient.request('query_logs', {
+          project: input.project || (workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default'),
+          sessionId: input.sessionId ?? '',
+          query: input.query ?? '',
+          cursorTs: input.cursorTs,
+          cursorId: input.cursorId,
+          limit: input.limit ?? 50,
+        });
+      } catch {
+        return { rows: [], nextCursor: null };
+      }
+    }),
     orca.panels.handle('switchDataDir', async (input) => {
       if (!coreClient.isReady()) return { ok: false, dataDir: activeDataDir, error: 'Core unavailable' };
-      await coreClient.request('switch_data_dir', input);
+      try {
+        await coreClient.request('switch_data_dir', input);
+      } catch (err) {
+        return { ok: false, dataDir: activeDataDir, error: err instanceof Error ? err.message : String(err) };
+      }
       activeDataDir = input.dataDir;
       settings = { ...settings, dataDir: input.dataDir };
       await orca.storage.set(SETTINGS_KEY, settings as unknown as JsonValue).catch(() => {});
@@ -408,6 +497,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return;
       }
       coreLastSeq = d.seq ?? coreLastSeq;
+      if ((d.epoch ?? 0) > coreEpoch) coreEpoch = d.epoch ?? coreEpoch;
       if (d.agents) lastAgents = d.agents;
       if (d.tokenMetrics) lastMetrics = d.tokenMetrics;
       if (d.lastModifiedFile !== undefined) lastFile = d.lastModifiedFile;
@@ -416,8 +506,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return;
     }
     if ((event === 'fs' || event === 'rescan') && workspaceRoot) {
-      if (gitTimer) clearTimeout(gitTimer);
-      gitTimer = setTimeout(() => {
+      const run = () => {
+        gitTimer = null;
+        gitBurstStart = 0;
         void refreshTree().then(() => {
           orca.panels.post('state:delta', {
             treeChanged: true,
@@ -430,7 +521,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             gitChanges,
           } as unknown as DeltaPanelEvent);
         });
-      }, 120);
+      };
+      if (gitTimer) clearTimeout(gitTimer);
+      const now = Date.now();
+      if (gitBurstStart === 0) gitBurstStart = now;
+      // Debounce 120ms, but flush at least every 250ms under bursty writes.
+      gitTimer = setTimeout(run, now - gitBurstStart >= 250 ? 0 : 120);
     }
   });
 

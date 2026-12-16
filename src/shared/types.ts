@@ -348,6 +348,10 @@ declare module 'orca' {
       input: { path: string };
       output: { reverted: boolean; error?: string };
     };
+    revealInFolder: {
+      input: { path: string };
+      output: { ok: boolean; error?: string };
+    };
     getUsageSummary: {
       input: undefined;
       output: UsageSummaryPayload | null;

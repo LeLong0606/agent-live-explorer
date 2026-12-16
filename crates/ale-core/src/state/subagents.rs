@@ -2,9 +2,17 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::db::{ActivityLogRow, AgentRow};
+use crate::pricing::{calculate_cost, CustomRateOverride};
 
 const AGENT_IDLE_TTL_MS: i64 = 25_000;
 const TIMELINE_MAX: usize = 200;
+const AGENTS_MAX: usize = 40;
+const AGENT_EVICT_IDLE_MS: i64 = 10 * 60 * 1000;
+const SEEN_STEP_KEYS_MAX: usize = 50_000;
+
+fn is_generic_role(role: &str) -> bool {
+    matches!(role, "Antigravity" | "Claude Code" | "Codex CLI" | "Agent" | "")
+}
 
 const PALETTE: &[&str] = &[
     "#6366f1", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6", "#f97316", "#14b8a6",
@@ -38,6 +46,12 @@ pub struct AgentInfo {
     pub output_tokens: u64,
     pub turns: u64,
     pub files_touched: u64,
+    /// Cumulative cost, billed per turn (long-context multiplier applies per request).
+    pub cost_usd: f64,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    #[serde(skip)]
+    pub cur_step_out: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,15 +103,53 @@ pub struct SubagentRegistry {
     timeline_seq: u64,
     persisted_seq: u64,
     color_idx: usize,
+    custom_rates: HashMap<String, CustomRateOverride>,
+    hydrate_skip: HashSet<String>,
+    spawn_meta: HashMap<String, (Option<String>, Option<String>)>,
 }
 
 impl SubagentRegistry {
+    /// Role / model hint taken from the parent's `invoke_subagent` call, bound to
+    /// the child conversation id once the parent reports it.
+    pub fn register_spawn_meta(&mut self, child_id: &str, role: Option<String>, model: Option<String>) {
+        if role.is_none() && model.is_none() {
+            return;
+        }
+        if let Some(a) = self.agents.get_mut(child_id) {
+            if let Some(r) = role.as_deref().filter(|r| !r.is_empty()) {
+                if is_generic_role(&a.role) {
+                    a.role = r.to_string();
+                }
+            }
+            if a.model.is_none() {
+                a.model = model.clone();
+            }
+        }
+        self.spawn_meta.insert(child_id.to_string(), (role, model));
+    }
+
+    pub fn role_of(&self, id: &str) -> Option<String> {
+        self.agents.get(id).map(|a| a.role.clone())
+    }
+
+    pub fn set_custom_rates(&mut self, rates: HashMap<String, CustomRateOverride>) {
+        self.custom_rates = rates;
+    }
+
+    /// Called once a tailer hydrate pass is finished: restored agents no longer
+    /// skip their first (already-persisted) turn.
+    pub fn end_hydrate(&mut self) {
+        self.hydrate_skip.clear();
+    }
+
     pub fn clear(&mut self) {
         self.agents.clear();
         self.parents.clear();
         self.seen_step_keys.clear();
         self.touched_files.clear();
         self.timeline.clear();
+        self.hydrate_skip.clear();
+        self.spawn_meta.clear();
     }
 
     pub fn has_agent(&self, id: &str) -> bool {
@@ -150,6 +202,17 @@ impl SubagentRegistry {
     ) -> AgentInfo {
         let root = self.resolve_root(id);
         let parent = self.parents.get(id).cloned();
+        let meta = self.spawn_meta.get(id).cloned();
+        let role = role
+            .filter(|r| !r.is_empty())
+            .map(|r| r.to_string())
+            .or_else(|| meta.as_ref().and_then(|m| m.0.clone()));
+        let role = role.as_deref();
+        let model_owned: Option<String> = model
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let model_hint = meta.and_then(|m| m.1);
+        let model = model_owned.as_deref().or(model_hint.as_deref());
         if !self.agents.contains_key(id) {
             let color = self.next_color();
             let role_str = role
@@ -181,6 +244,10 @@ impl SubagentRegistry {
                 output_tokens: 0,
                 turns: 0,
                 files_touched: 0,
+                cost_usd: 0.0,
+                cache_write_5m_tokens: 0,
+                cache_write_1h_tokens: 0,
+                cur_step_out: 0,
                 last_thinking: None,
                 active_file: None,
                 active_action: None,
@@ -191,8 +258,15 @@ impl SubagentRegistry {
         a.restored = None;
         a.status = "working".to_string();
         a.last_activity_at = now_ms;
-        if let Some(m) = model.filter(|s| !s.is_empty()) {
+        if let Some(m) = model_owned.as_deref() {
             a.model = Some(m.to_string());
+        } else if a.model.is_none() {
+            a.model = model_hint.clone();
+        }
+        if let Some(r) = role.filter(|r| !is_generic_role(r)) {
+            if is_generic_role(&a.role) {
+                a.role = r.to_string();
+            }
         }
         if let Some(p) = provider.filter(|s| !s.is_empty()) {
             a.provider = Some(p.to_string());
@@ -200,6 +274,7 @@ impl SubagentRegistry {
         a.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_turn_metrics(
         &mut self,
         conv_id: &str,
@@ -212,6 +287,36 @@ impl SubagentRegistry {
         output_tokens: Option<u64>,
         now_ms: i64,
     ) -> bool {
+        self.record_turn_metrics_ext(
+            conv_id,
+            provider,
+            step_key,
+            model,
+            input_tokens,
+            cache_read_tokens,
+            context_tokens,
+            output_tokens,
+            0,
+            0,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_turn_metrics_ext(
+        &mut self,
+        conv_id: &str,
+        provider: &str,
+        step_key: Option<&str>,
+        model: Option<&str>,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        context_tokens: u64,
+        output_tokens: Option<u64>,
+        cache_write_5m: u64,
+        cache_write_1h: u64,
+        now_ms: i64,
+    ) -> bool {
         let is_new_step = if let Some(sk) = step_key {
             let full = format!("{conv_id}:{sk}");
             self.seen_step_keys.insert(full)
@@ -219,6 +324,7 @@ impl SubagentRegistry {
             true
         };
         if !is_new_step {
+            let custom = self.custom_rates.clone();
             let mut changed = false;
             if let Some(a) = self.agents.get_mut(conv_id) {
                 if context_tokens > a.context_tokens {
@@ -231,8 +337,13 @@ impl SubagentRegistry {
                     changed = true;
                 }
                 if let Some(out) = output_tokens {
-                    if out > 0 && out > a.output_tokens {
-                        a.output_tokens = out;
+                    // Streaming update of the CURRENT step: add only the growth.
+                    if out > a.cur_step_out {
+                        let delta = out - a.cur_step_out;
+                        a.output_tokens += delta;
+                        a.cur_step_out = out;
+                        let model_s = a.model.clone().unwrap_or_default();
+                        a.cost_usd += calculate_cost(&model_s, 0, delta, 0, 0, 0, Some(&custom)).cost_usd;
                         changed = true;
                     }
                 }
@@ -242,16 +353,43 @@ impl SubagentRegistry {
             }
             return changed;
         }
+        // Restored-from-DB agent: the first transcript turn seen during hydrate is
+        // already counted in the persisted totals, so only refresh live context.
+        if self.hydrate_skip.remove(conv_id) {
+            if let Some(a) = self.agents.get_mut(conv_id) {
+                if let Some(m) = model.filter(|s| !s.is_empty()) {
+                    a.model = Some(m.to_string());
+                }
+                a.context_tokens = context_tokens;
+                a.latest_cache_read_tokens = cache_read_tokens;
+                a.cur_step_out = output_tokens.unwrap_or(0);
+            }
+            return true;
+        }
         self.ensure_agent(conv_id, Some(provider), None, model, now_ms);
+        let custom = self.custom_rates.clone();
         if let Some(a) = self.agents.get_mut(conv_id) {
             a.turns += 1;
             a.input_tokens += input_tokens;
             a.cache_read_tokens += cache_read_tokens;
+            a.cache_write_5m_tokens += cache_write_5m;
+            a.cache_write_1h_tokens += cache_write_1h;
             a.latest_cache_read_tokens = cache_read_tokens;
             a.context_tokens = context_tokens;
-            if let Some(out) = output_tokens {
-                a.output_tokens += out;
-            }
+            let out = output_tokens.unwrap_or(0);
+            a.cur_step_out = out;
+            a.output_tokens += out;
+            let model_s = a.model.clone().unwrap_or_default();
+            a.cost_usd += calculate_cost(
+                &model_s,
+                input_tokens,
+                out,
+                cache_write_5m,
+                cache_write_1h,
+                cache_read_tokens,
+                Some(&custom),
+            )
+            .cost_usd;
         }
         true
     }
@@ -263,9 +401,11 @@ impl SubagentRegistry {
         verb: &str,
         action: &str,
         provider: &str,
+        role: Option<&str>,
+        model: Option<&str>,
         now_ms: i64,
     ) {
-        let agent = self.ensure_agent(conv_id, Some(provider), None, None, now_ms);
+        let agent = self.ensure_agent(conv_id, Some(provider), role, model, now_ms);
         let set = self.touched_files.entry(conv_id.to_string()).or_default();
         set.insert(rel_path.to_string());
         let count = set.len() as u64;
@@ -363,6 +503,20 @@ impl SubagentRegistry {
             } else {
                 row.color
             };
+            let model_str = row.model.clone();
+            let cost_usd = calculate_cost(
+                &model_str,
+                row.input_tokens,
+                row.output_tokens,
+                0,
+                0,
+                row.cache_read_tokens,
+                None,
+            )
+            .cost_usd;
+            if row.turns > 0 {
+                self.hydrate_skip.insert(row.id.clone());
+            }
             self.agents.insert(
                 row.id.clone(),
                 AgentInfo {
@@ -386,6 +540,10 @@ impl SubagentRegistry {
                     output_tokens: row.output_tokens,
                     turns: row.turns,
                     files_touched: row.files_touched,
+                    cost_usd,
+                    cache_write_5m_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    cur_step_out: 0,
                     last_thinking: if row.last_thinking.is_empty() {
                         None
                     } else {
@@ -443,7 +601,49 @@ impl SubagentRegistry {
                 changed = true;
             }
         }
+        if self.evict_idle(now_ms) {
+            changed = true;
+        }
+        if self.seen_step_keys.len() > SEEN_STEP_KEYS_MAX {
+            self.seen_step_keys.clear();
+        }
         changed
+    }
+
+    /// Bound the registry: drop long-idle live subagents, then trim the oldest idle
+    /// non-main agents when over `AGENTS_MAX`. Main and working agents are kept.
+    fn evict_idle(&mut self, now_ms: i64) -> bool {
+        let mut victims: Vec<String> = self
+            .agents
+            .values()
+            .filter(|a| {
+                !a.is_main
+                    && a.status != "working"
+                    && a.restored != Some(true)
+                    && now_ms - a.last_activity_at > AGENT_EVICT_IDLE_MS
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        let remaining = self.agents.len().saturating_sub(victims.len());
+        if remaining > AGENTS_MAX {
+            let mut extra: Vec<(&String, i64)> = self
+                .agents
+                .iter()
+                .filter(|(id, a)| !a.is_main && a.status != "working" && !victims.contains(id))
+                .map(|(id, a)| (id, a.last_activity_at))
+                .collect();
+            extra.sort_by_key(|(_, ts)| *ts);
+            let need = remaining - AGENTS_MAX;
+            victims.extend(extra.into_iter().take(need).map(|(id, _)| id.clone()));
+        }
+        if victims.is_empty() {
+            return false;
+        }
+        for id in &victims {
+            self.agents.remove(id);
+            self.touched_files.remove(id);
+        }
+        true
     }
 
     pub fn drain_unpersisted_timeline(&mut self) -> Vec<TimelineEvent> {
@@ -501,5 +701,62 @@ impl SubagentRegistry {
             0
         };
         out
+    }
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+
+    #[test]
+    fn long_session_is_billed_per_turn_without_long_context_multiplier() {
+        let mut reg = SubagentRegistry::default();
+        for i in 0..15 {
+            let key = format!("req:{i}");
+            reg.record_turn_metrics_ext(
+                "c1", "claude-code", Some(&key), Some("claude-sonnet-4"),
+                20_000, 0, 20_000, Some(0), 0, 0, 1_000 + i,
+            );
+        }
+        let a = reg.get_agents().into_iter().find(|a| a.id == "c1").unwrap();
+        // 15 turns x 20k input @ $3/M = $0.90 (cumulative 300k must not trigger 2x).
+        assert!((a.cost_usd - 0.9).abs() < 1e-9, "cost was {}", a.cost_usd);
+    }
+
+    #[test]
+    fn streaming_output_adds_only_growth() {
+        let mut reg = SubagentRegistry::default();
+        reg.record_turn_metrics_ext("c1", "claude-code", Some("req:1"), Some("claude-sonnet-4"), 10, 0, 10, Some(5), 0, 0, 1);
+        reg.record_turn_metrics_ext("c1", "claude-code", Some("req:1"), Some("claude-sonnet-4"), 10, 0, 10, Some(40), 0, 0, 2);
+        let a = reg.get_agents().into_iter().find(|a| a.id == "c1").unwrap();
+        assert_eq!(a.output_tokens, 40);
+        assert_eq!(a.turns, 1);
+    }
+
+    #[test]
+    fn idle_subagents_are_evicted_but_main_is_kept() {
+        let mut reg = SubagentRegistry::default();
+        reg.ensure_agent("main", Some("antigravity"), None, None, 0);
+        for i in 0..50 {
+            let id = format!("child-{i}");
+            reg.register_parent(&id, "main");
+            reg.ensure_agent(&id, Some("antigravity"), None, None, 0);
+        }
+        reg.expire_stale_working(AGENT_EVICT_IDLE_MS + 1_000_000);
+        let ids: Vec<String> = reg.get_agents().into_iter().map(|a| a.id).collect();
+        assert!(ids.contains(&"main".to_string()));
+        assert!(ids.len() <= AGENTS_MAX);
+    }
+
+    #[test]
+    fn spawn_meta_sets_role_and_model_hint_until_real_model_arrives() {
+        let mut reg = SubagentRegistry::default();
+        reg.register_spawn_meta("kid", Some("Code Reviewer".into()), Some("flash".into()));
+        reg.register_parent("kid", "main");
+        let a = reg.ensure_agent("kid", Some("antigravity"), None, None, 1);
+        assert_eq!(a.role, "Code Reviewer");
+        assert_eq!(a.model.as_deref(), Some("flash"));
+        let a = reg.ensure_agent("kid", Some("antigravity"), None, Some("gemini-4-hydrogen-tiered-high"), 2);
+        assert_eq!(a.model.as_deref(), Some("gemini-4-hydrogen-tiered-high"));
     }
 }

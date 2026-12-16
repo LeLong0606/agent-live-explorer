@@ -13,10 +13,13 @@ use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use crossbeam_channel::{tick, unbounded};
+use crossbeam_channel::{bounded, tick, unbounded, TrySendError};
 use serde_json::json;
 
-use db::{query_cli, switch_data_dir, AgentInput, CommandInput, DbHandle, LogInput, UsageInput};
+use db::{
+    query_cli_opts, switch_data_dir, AgentInput, CliQueryOpts, CommandInput, DbHandle, LogInput,
+    UsageInput,
+};
 use protocol::{send_response, spawn_writer, Event, Outgoing, Request, Response};
 use state::file_state::NormalizedToolEvent;
 use state::{PluginSettings, StateEngine};
@@ -30,16 +33,10 @@ fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn handle_request(
-    req: Request,
-    out_tx: &crossbeam_channel::Sender<Outgoing>,
-    watcher: &mut Option<WatchHandle>,
-    db_arc: &Arc<Mutex<Option<DbHandle>>>,
-    state: &Arc<Mutex<StateEngine>>,
-    tailer: &TailerHandle,
-) -> Response {
+/// Slow commands (git / diff) run on a dedicated thread so they never block the stdin
+/// RPC loop that serves read_dir / get_snapshot / ping.
+fn handle_heavy(req: Request) -> Response {
     match req.cmd.as_str() {
-        "ping" => Response::ok(req.id, json!({ "version": env!("CARGO_PKG_VERSION") })),
         "read_dir" => {
             let root = req.args["root"].as_str().unwrap_or("");
             let rel = req.args["rel"].as_str().unwrap_or("");
@@ -52,25 +49,10 @@ fn handle_request(
             let root = req.args["root"].as_str().unwrap_or("");
             let dirs: Vec<String> = req.args["dirs"]
                 .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
             match tree::read_dirs(&PathBuf::from(root), &dirs) {
                 Ok(map) => Response::ok(req.id, json!({ "dirs": map })),
-                Err(e) => Response::err(req.id, e),
-            }
-        }
-        "watch" => {
-            let root = req.args["root"].as_str().unwrap_or("");
-            *watcher = None;
-            match watch::start_watch(&PathBuf::from(root), out_tx.clone(), Arc::clone(state)) {
-                Ok(h) => {
-                    *watcher = Some(h);
-                    Response::ok(req.id, json!({ "watching": true }))
-                }
                 Err(e) => Response::err(req.id, e),
             }
         }
@@ -87,6 +69,73 @@ fn handle_request(
             let new_text = req.args["newText"].as_str().map(|s| s.to_string());
             match diff::compute_file_diff(&PathBuf::from(root), rel, new_text) {
                 Ok(res) => Response::ok(req.id, serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => Response::err(req.id, e),
+            }
+        }
+        "revert_file" => {
+            let root = req.args["workspaceRoot"].as_str().unwrap_or("");
+            let rel = req.args["relPath"].as_str().unwrap_or("");
+            if root.is_empty() || rel.is_empty() {
+                return Response::ok(req.id, json!({ "reverted": false, "error": "Missing workspaceRoot or relPath" }));
+            }
+            match git::revert_file(&PathBuf::from(root), rel) {
+                Ok(()) => Response::ok(req.id, json!({ "reverted": true })),
+                Err(e) => Response::ok(req.id, json!({ "reverted": false, "error": e })),
+            }
+        }
+        other => Response::err(req.id, format!("Unknown heavy command: {other}")),
+    }
+}
+
+/// Git lane: serialised on one thread so a slow `git status` never blocks disk reads.
+fn is_git_cmd(cmd: &str) -> bool {
+    matches!(cmd, "git_status" | "revert_file")
+}
+
+/// IO/diff pool: read-only disk work that never touches StateEngine.
+fn is_io_cmd(cmd: &str) -> bool {
+    matches!(cmd, "read_dir" | "read_dirs" | "file_diff")
+}
+
+fn run_lane_request(req: Request) -> Response {
+    let id = req.id;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_heavy(req)))
+        .unwrap_or_else(|_| Response::err(id, "internal error (panic)"))
+}
+
+fn dispatch_lane(
+    tx: &crossbeam_channel::Sender<Request>,
+    out_tx: &crossbeam_channel::Sender<Outgoing>,
+    req: Request,
+) {
+    let id = req.id;
+    match tx.try_send(req) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => send_response(out_tx, Response::err(id, "busy")),
+        Err(TrySendError::Disconnected(_)) => {
+            send_response(out_tx, Response::err(id, "worker stopped"))
+        }
+    }
+}
+
+fn handle_request(
+    req: Request,
+    out_tx: &crossbeam_channel::Sender<Outgoing>,
+    watcher: &mut Option<WatchHandle>,
+    db_arc: &Arc<Mutex<Option<DbHandle>>>,
+    state: &Arc<Mutex<StateEngine>>,
+    tailer: &TailerHandle,
+) -> Response {
+    match req.cmd.as_str() {
+        "ping" => Response::ok(req.id, json!({ "version": env!("CARGO_PKG_VERSION") })),
+        "watch" => {
+            let root = req.args["root"].as_str().unwrap_or("");
+            *watcher = None;
+            match watch::start_watch(&PathBuf::from(root), out_tx.clone(), Arc::clone(state)) {
+                Ok(h) => {
+                    *watcher = Some(h);
+                    Response::ok(req.id, json!({ "watching": true }))
+                }
                 Err(e) => Response::err(req.id, e),
             }
         }
@@ -337,17 +386,7 @@ fn handle_request(
             }
             Response::ok(req.id, json!({ "ok": true }))
         }
-        "revert_file" => {
-            let root = req.args["workspaceRoot"].as_str().unwrap_or("");
-            let rel = req.args["relPath"].as_str().unwrap_or("");
-            if root.is_empty() || rel.is_empty() {
-                return Response::ok(req.id, json!({ "reverted": false, "error": "Missing workspaceRoot or relPath" }));
-            }
-            match git::revert_file(&PathBuf::from(root), rel) {
-                Ok(()) => Response::ok(req.id, json!({ "reverted": true })),
-                Err(e) => Response::ok(req.id, json!({ "reverted": false, "error": e })),
-            }
-        }
+        other if is_git_cmd(other) || is_io_cmd(other) => handle_heavy(req),
         other => Response::err(req.id, format!("Unknown command: {other}")),
     }
 }
@@ -380,8 +419,13 @@ fn run_cli_query(args: &[String]) -> i32 {
     let mut kind = "summary".to_string();
     let mut project: Option<String> = None;
     let mut session: Option<String> = None;
-    let mut limit: usize = 20;
+    let mut limit_opt: Option<usize> = None;
     let mut since_ms: Option<i64> = None;
+    let mut mode: Option<String> = None;
+    let mut kinds: Option<Vec<String>> = None;
+    let mut provider: Option<String> = None;
+    let mut cursor_ts: Option<i64> = None;
+    let mut cursor_id: Option<i64> = None;
     let mut data_dir = default_orca_data_dir();
 
     let mut i = 0;
@@ -408,8 +452,27 @@ fn run_cli_query(args: &[String]) -> i32 {
             "--kind" => next_val(&mut i, val_opt).map(|v| kind = v),
             "--project" => next_val(&mut i, val_opt).map(|v| project = Some(v)),
             "--session" => next_val(&mut i, val_opt).map(|v| session = Some(v)),
+            "--mode" => next_val(&mut i, val_opt).map(|v| mode = Some(v)),
+            "--provider" => next_val(&mut i, val_opt).map(|v| provider = Some(v)),
+            "--kinds" => next_val(&mut i, val_opt).map(|v| {
+                kinds = Some(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }),
             "--limit" => next_val(&mut i, val_opt).and_then(|v| {
-                limit = v.parse().map_err(|_| format!("Invalid --limit: {v}"))?;
+                let parsed: usize = v.parse().map_err(|_| format!("Invalid --limit: {v}"))?;
+                limit_opt = Some(parsed);
+                Ok(())
+            }),
+            "--cursor-ts" => next_val(&mut i, val_opt).and_then(|v| {
+                cursor_ts = Some(v.parse().map_err(|_| format!("Invalid --cursor-ts: {v}"))?);
+                Ok(())
+            }),
+            "--cursor-id" => next_val(&mut i, val_opt).and_then(|v| {
+                cursor_id = Some(v.parse().map_err(|_| format!("Invalid --cursor-id: {v}"))?);
                 Ok(())
             }),
             "--since" => next_val(&mut i, val_opt).and_then(|v| {
@@ -426,7 +489,27 @@ fn run_cli_query(args: &[String]) -> i32 {
         i += 1;
     }
 
-    match query_cli(&data_dir, &kind, project.as_deref(), session.as_deref(), since_ms, limit) {
+    let limit = limit_opt.unwrap_or(if kind == "skill" { 500 } else { 20 });
+    let cursor = match (cursor_ts, cursor_id) {
+        (Some(ts), Some(id)) => Some((ts, id)),
+        (Some(ts), None) => Some((ts, 0)),
+        _ => None,
+    };
+
+    match query_cli_opts(
+        &data_dir,
+        &kind,
+        CliQueryOpts {
+            project: project.as_deref(),
+            session: session.as_deref(),
+            since_ms,
+            limit,
+            mode: mode.as_deref(),
+            kinds: kinds.as_deref(),
+            provider: provider.as_deref(),
+            cursor,
+        },
+    ) {
         Ok(val) => {
             println!("{val}");
             0
@@ -446,7 +529,30 @@ fn main() {
     }
 
     let (out_tx, out_rx) = unbounded::<Outgoing>();
-    let _writer = spawn_writer(out_rx);
+    let writer = spawn_writer(out_rx);
+    let (git_tx, git_rx) = bounded::<Request>(4);
+    let (io_tx, io_rx) = bounded::<Request>(32);
+    let mut lane_workers = Vec::new();
+    {
+        let git_out = out_tx.clone();
+        lane_workers.push(std::thread::spawn(move || {
+            while let Ok(req) = git_rx.recv() {
+                send_response(&git_out, run_lane_request(req));
+            }
+        }));
+    }
+    let io_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(3);
+    for _ in 0..io_threads {
+        let rx = io_rx.clone();
+        let io_out = out_tx.clone();
+        lane_workers.push(std::thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                send_response(&io_out, run_lane_request(req));
+            }
+        }));
+    }
     let mut watcher: Option<WatchHandle> = None;
     let db_handle: Arc<Mutex<Option<DbHandle>>> = Arc::new(Mutex::new(None));
     let state = Arc::new(Mutex::new(StateEngine::default()));
@@ -486,6 +592,14 @@ fn main() {
         }
         match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => {
+                if is_git_cmd(&req.cmd) {
+                    dispatch_lane(&git_tx, &out_tx, req);
+                    continue;
+                }
+                if is_io_cmd(&req.cmd) {
+                    dispatch_lane(&io_tx, &out_tx, req);
+                    continue;
+                }
                 let resp = handle_request(req, &out_tx, &mut watcher, &db_handle, &state, &tailer);
                 send_response(&out_tx, resp);
             }
@@ -496,6 +610,11 @@ fn main() {
     }
 
     tailer.shutdown();
+    drop(git_tx);
+    drop(io_tx);
+    for w in lane_workers {
+        let _ = w.join();
+    }
     let _ = stop_tx.send(());
     let _ = delta_thread.join();
     drop(watcher);
@@ -505,5 +624,33 @@ fn main() {
         }
     }
     drop(out_tx);
+    let _ = writer.join();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_lane_returns_busy_when_bounded_queue_is_full() {
+        let (tx, _rx) = bounded::<Request>(1);
+        let (out_tx, out_rx) = unbounded::<Outgoing>();
+        let mk = |id| Request { id, cmd: "read_dir".into(), args: json!({}) };
+        dispatch_lane(&tx, &out_tx, mk(1));
+        dispatch_lane(&tx, &out_tx, mk(2));
+        let Outgoing::Response(resp) = out_rx.try_recv().expect("expected busy response") else {
+            panic!("expected response");
+        };
+        assert_eq!(resp.id, 2);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn run_lane_request_recovers_safely_and_handles_unknown_cmds() {
+        let resp = run_lane_request(Request { id: 7, cmd: "unknown_lane_cmd".into(), args: json!({}) });
+        assert_eq!(resp.id, 7);
+        assert!(!resp.ok);
+    }
 }

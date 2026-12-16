@@ -35,15 +35,25 @@ pub fn start_watch(
     });
 
     let root_for_cb = root_buf.clone();
+    let mut pending_rescan = false;
     let mut debouncer = new_debouncer(
-        Duration::from_millis(100),
+        Duration::from_millis(50),
         move |res: DebounceEventResult| {
             let events = match res {
                 Ok(evs) => evs,
                 Err(_) => return,
             };
+            if pending_rescan
+                && ev_tx
+                    .try_send(Event { event: "rescan".to_string(), data: json!({}) })
+                    .is_ok()
+            {
+                pending_rescan = false;
+            }
             for ev in events {
                 if ev.path.is_dir() {
+                    // New/changed directory: ask the worker to rescan the tree.
+                    let _ = ev_tx.try_send(Event { event: "rescan".to_string(), data: json!({}) });
                     continue;
                 }
                 let Ok(rel) = ev.path.strip_prefix(&root_for_cb) else {
@@ -81,10 +91,7 @@ pub fn start_watch(
                     data: json!({ "kind": kind, "relPath": rel_str }),
                 };
                 if let Err(TrySendError::Full(_)) = ev_tx.try_send(msg) {
-                    let _ = ev_tx.try_send(Event {
-                        event: "rescan".to_string(),
-                        data: json!({}),
-                    });
+                    pending_rescan = true;
                     break;
                 }
             }

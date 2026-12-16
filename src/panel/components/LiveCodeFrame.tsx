@@ -104,7 +104,7 @@ export function LiveCodeFrame({
   const codeText = useMemo(() => {
     if (!diff) return '';
     if (mode === 'full' && diff.fullContent !== undefined) return diff.fullContent;
-    return diff.hunks.flatMap((h) => h.lines.map((l) => l.content)).join('\n');
+    return (diff.hunks ?? []).flatMap((h) => (h.lines ?? []).map((l) => l.content)).join('\n');
   }, [diff, mode]);
 
   const streamStats = useMemo(() => {
@@ -115,8 +115,8 @@ export function LiveCodeFrame({
     let count = 0;
     let flatIdx = 0;
     const offsets = new Map<number, number>();
-    for (const hunk of diff.hunks) {
-      for (const line of hunk.lines) {
+    for (const hunk of diff.hunks ?? []) {
+      for (const line of hunk.lines ?? []) {
         if (line.type === 'added') {
           offsets.set(flatIdx, total);
           total += line.content.length + 1;
@@ -296,8 +296,14 @@ export function LiveCodeFrame({
               disabled={actionBusy}
               onClick={async () => {
                 setActionBusy(true);
-                const res = await onOpenInEditor(diff.relPath);
-                setActionBusy(false);
+                let res: { opened: boolean; error?: string };
+                try {
+                  res = await onOpenInEditor(diff.relPath);
+                } catch (err) {
+                  res = { opened: false, error: err instanceof Error ? err.message : String(err) };
+                } finally {
+                  setActionBusy(false);
+                }
                 if (!res.opened) setActionFeedback(res.error ?? 'Open failed');
               }}
               title="Open this file in Orca editor"
@@ -327,8 +333,14 @@ export function LiveCodeFrame({
                 }
                 setConfirmRevert(false);
                 setActionBusy(true);
-                const res = await onRevertFile(diff.relPath);
-                setActionBusy(false);
+                let res: { reverted: boolean; error?: string };
+                try {
+                  res = await onRevertFile(diff.relPath);
+                } catch (err) {
+                  res = { reverted: false, error: err instanceof Error ? err.message : String(err) };
+                } finally {
+                  setActionBusy(false);
+                }
                 setActionFeedback(res.reverted ? 'Reverted' : res.error ?? 'Revert failed');
               }}
               title="Revert workspace changes via git checkout (2-step confirm)"
@@ -384,17 +396,17 @@ export function LiveCodeFrame({
               {renderSlicedTokens(highlightedLines?.[idx], line, null)}
             </div>
           ))
-        ) : diff.hunks.length === 0 ? (
+        ) : (diff.hunks ?? []).length === 0 ? (
           <div className="ag-empty-card">
             <span>No changes compared to baseline / HEAD.</span>
           </div>
         ) : (
-          diff.hunks.map((hunk, hIdx) => (
+          (diff.hunks ?? []).map((hunk, hIdx) => (
             <div key={hIdx}>
               <div className="ag-hunk-header">
                 @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
               </div>
-              {hunk.lines.map((line, lIdx) => {
+              {(hunk.lines ?? []).map((line, lIdx) => {
                 const lineIdx = flatIndex++;
                 let refProp: ((el: HTMLDivElement | null) => void) | undefined;
 

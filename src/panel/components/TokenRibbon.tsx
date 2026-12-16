@@ -97,20 +97,20 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
         <span className="ag-metric-val">{metrics.totalTurns}</span>
       </div>
 
-      {usageSummary && (
+      {usageSummary?.today && usageSummary?.month && (
         <div
           className={`ag-metric-chip ${
-            (settings.dailyBudgetUsd != null && usageSummary.today.costUsd > settings.dailyBudgetUsd) ||
-            (settings.monthlyBudgetUsd != null && usageSummary.month.costUsd > settings.monthlyBudgetUsd)
+            (settings.dailyBudgetUsd != null && (usageSummary.today.costUsd ?? 0) > settings.dailyBudgetUsd) ||
+            (settings.monthlyBudgetUsd != null && (usageSummary.month.costUsd ?? 0) > settings.monthlyBudgetUsd)
               ? 'ctx-high'
               : ''
           }`}
-          title={`Today: $${usageSummary.today.costUsd.toFixed(4)} · Month: $${usageSummary.month.costUsd.toFixed(4)}\nDB: ${usageSummary.dataDir}`}
+          title={`Today: $${(usageSummary.today.costUsd ?? 0).toFixed(4)} · Month: $${(usageSummary.month.costUsd ?? 0).toFixed(4)}\nDB: ${usageSummary.dataDir ?? ''}`}
         >
           <span className="ag-metric-label">Cost</span>
           <span className="ag-metric-val">
-            ${usageSummary.today.costUsd.toFixed(2)}
-            <span className="ag-metric-denom">/${usageSummary.month.costUsd.toFixed(2)}m</span>
+            ${(usageSummary.today.costUsd ?? 0).toFixed(2)}
+            <span className="ag-metric-denom">/${(usageSummary.month.costUsd ?? 0).toFixed(2)}m</span>
           </span>
         </div>
       )}

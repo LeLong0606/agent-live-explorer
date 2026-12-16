@@ -20,6 +20,7 @@ export type TransportClient = {
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }>;
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }>;
+  revealInFolder(relPath: string): Promise<{ ok: boolean; error?: string }>;
   getUsageSummary(): Promise<UsageSummaryPayload | null>;
   queryActivityLogs(input?: {
     project?: string;
@@ -79,6 +80,10 @@ class OrcaTransport implements TransportClient {
 
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }> {
     return window.orca.plugin.request('revertFile', { path: relPath });
+  }
+
+  revealInFolder(relPath: string): Promise<{ ok: boolean; error?: string }> {
+    return window.orca.plugin.request('revealInFolder', { path: relPath });
   }
 
   getUsageSummary(): Promise<UsageSummaryPayload | null> {

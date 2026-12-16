@@ -206,6 +206,15 @@ pub struct CodexTailer {
     pub diagnostics: CodexDiagnostics,
 }
 
+pub struct PendingCodexBatch {
+    pub path: PathBuf,
+    pub lines: Vec<String>,
+    pub next_offset: u64,
+    pub next_decompressed_offset: usize,
+    pub next_last_file_size: u64,
+    pub next_partial: String,
+}
+
 impl CodexTailer {
     pub fn new(sessions_dir: Option<PathBuf>) -> Self {
         Self {
@@ -388,61 +397,76 @@ impl CodexTailer {
         state.dirty.diagnostics = true;
     }
 
-    pub fn poll(&mut self, state: &mut StateEngine) {
-        if !state.settings.enabled_providers.codex || self.cursors.is_empty() {
-            return;
-        }
-        let ws_root = state.workspace_root.clone();
-        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
-        for path in paths {
-            let Some(cursor) = self.cursors.get_mut(&path) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&path) else {
+    /// Phase 1 (no lock, immutable cursors): read / decompress new bytes without advancing cursors.
+    pub fn read_pending(&self) -> Vec<PendingCodexBatch> {
+        let mut out = Vec::new();
+        for (path, cursor) in &self.cursors {
+            let Ok(meta) = fs::metadata(path) else {
                 continue;
             };
             let size = meta.len();
+            let mut next_offset = cursor.offset;
+            let mut next_decomp = cursor.decompressed_offset;
+            let mut next_last_sz = cursor.last_file_size;
+            let mut next_partial = cursor.partial.clone();
+
             let buf: Vec<u8> = if cursor.is_zst {
-                if size < cursor.last_file_size {
-                    cursor.decompressed_offset = 0;
-                    cursor.partial.clear();
+                if size < next_last_sz {
+                    next_decomp = 0;
+                    next_partial.clear();
                 }
-                if size == cursor.last_file_size {
+                if size == next_last_sz {
                     continue;
                 }
-                let Some(decomp) = decompress_zst_capped(&path) else {
+                let Some(decomp) = decompress_zst_capped(path) else {
                     continue;
                 };
-                if decomp.len() <= cursor.decompressed_offset {
-                    cursor.last_file_size = size;
+                if decomp.len() <= next_decomp {
+                    if size != cursor.last_file_size || next_decomp != cursor.decompressed_offset || next_partial != cursor.partial {
+                        out.push(PendingCodexBatch {
+                            path: path.clone(),
+                            lines: Vec::new(),
+                            next_offset,
+                            next_decompressed_offset: next_decomp,
+                            next_last_file_size: size,
+                            next_partial,
+                        });
+                    }
                     continue;
                 }
-                let remaining = decomp.len() - cursor.decompressed_offset;
-                let mut end = cursor.decompressed_offset + remaining.min(MAX_POLL_CHUNK_BYTES);
+                let remaining = decomp.len() - next_decomp;
+                let mut end = next_decomp + remaining.min(MAX_POLL_CHUNK_BYTES);
                 if remaining > MAX_POLL_CHUNK_BYTES {
-                    if let Some(pos) = decomp[cursor.decompressed_offset..end]
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                    {
-                        end = cursor.decompressed_offset + pos + 1;
+                    if let Some(pos) = decomp[next_decomp..end].iter().rposition(|&b| b == b'\n') {
+                        end = next_decomp + pos + 1;
                     }
                 }
-                let slice = decomp[cursor.decompressed_offset..end].to_vec();
-                cursor.decompressed_offset = end;
-                if cursor.decompressed_offset >= decomp.len() {
-                    cursor.last_file_size = size;
+                let slice = decomp[next_decomp..end].to_vec();
+                next_decomp = end;
+                if next_decomp >= decomp.len() {
+                    next_last_sz = size;
                 }
                 slice
             } else {
-                if size < cursor.offset {
-                    cursor.offset = 0;
-                    cursor.partial.clear();
+                if size < next_offset {
+                    next_offset = 0;
+                    next_partial.clear();
                 }
-                if size == cursor.offset {
+                if size == next_offset {
+                    if next_offset != cursor.offset || next_partial != cursor.partial {
+                        out.push(PendingCodexBatch {
+                            path: path.clone(),
+                            lines: Vec::new(),
+                            next_offset,
+                            next_decompressed_offset: next_decomp,
+                            next_last_file_size: next_last_sz,
+                            next_partial,
+                        });
+                    }
                     continue;
                 }
-                let remaining = (size - cursor.offset) as usize;
-                let Ok(mut b) = read_range(&path, cursor.offset, remaining.min(MAX_POLL_CHUNK_BYTES)) else {
+                let remaining = (size - next_offset) as usize;
+                let Ok(mut b) = read_range(path, next_offset, remaining.min(MAX_POLL_CHUNK_BYTES)) else {
                     continue;
                 };
                 if remaining > MAX_POLL_CHUNK_BYTES {
@@ -450,19 +474,47 @@ impl CodexTailer {
                         b.truncate(pos + 1);
                     }
                 }
-                cursor.offset += b.len() as u64;
+                next_offset += b.len() as u64;
                 b
             };
 
-            let chunk = format!("{}{}", cursor.partial, String::from_utf8_lossy(&buf));
+            let chunk = format!("{next_partial}{}", String::from_utf8_lossy(&buf));
             let mut lines: Vec<&str> = chunk.split('\n').collect();
-            cursor.partial = lines.pop().unwrap_or("").to_string();
-            for raw in lines {
-                let t = raw.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                Self::process_line(cursor, &mut self.matched_convs, t, ws_root.as_deref(), state);
+            next_partial = lines.pop().unwrap_or("").to_string();
+            if next_partial.len() > super::MAX_PARTIAL_BYTES {
+                next_partial.clear();
+            }
+            let batch: Vec<String> = lines
+                .into_iter()
+                .map(|raw| raw.trim())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect();
+            out.push(PendingCodexBatch {
+                path: path.clone(),
+                lines: batch,
+                next_offset,
+                next_decompressed_offset: next_decomp,
+                next_last_file_size: next_last_sz,
+                next_partial,
+            });
+        }
+        out
+    }
+
+    /// Phase 2 (brief StateEngine lock): commit cursor advances and process lines.
+    pub fn apply_lines(&mut self, batches: Vec<PendingCodexBatch>, state: &mut StateEngine) {
+        let ws_root = state.workspace_root.clone();
+        for b in batches {
+            let Some(cursor) = self.cursors.get_mut(&b.path) else {
+                continue;
+            };
+            cursor.offset = b.next_offset;
+            cursor.decompressed_offset = b.next_decompressed_offset;
+            cursor.last_file_size = b.next_last_file_size;
+            cursor.partial = b.next_partial;
+            for t in b.lines {
+                Self::process_line(cursor, &mut self.matched_convs, &t, ws_root.as_deref(), state);
             }
         }
         self.diagnostics.matched_files = self.matched_convs.len();
@@ -474,6 +526,14 @@ impl CodexTailer {
             state.dirty.diagnostics = true;
         }
         let _ = TAIL_HYDRATE_BYTES;
+    }
+
+    pub fn poll(&mut self, state: &mut StateEngine) {
+        if !state.settings.enabled_providers.codex {
+            return;
+        }
+        let batches = self.read_pending();
+        self.apply_lines(batches, state);
     }
 
     fn process_line(
@@ -548,10 +608,22 @@ impl CodexTailer {
                             .unwrap_or(0)
                             .min(input_total);
                         let out = u.get("output_tokens").and_then(|x| x.as_u64());
-                        let step_key = v
-                            .get("timestamp")
-                            .and_then(|x| x.as_str())
-                            .map(|s| format!("tok:{s}"));
+                        let step_key = p
+                            .get("info")
+                            .and_then(|i| i.get("total_token_usage"))
+                            .map(|t| {
+                                format!(
+                                    "tok:{}:{}:{}",
+                                    t.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                                    t.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                                    t.get("cached_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+                                )
+                            })
+                            .or_else(|| {
+                                v.get("timestamp")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| format!("tok:{s}"))
+                            });
                         if state.subagents.record_turn_metrics(
                             &cursor.conv_id,
                             "codex",

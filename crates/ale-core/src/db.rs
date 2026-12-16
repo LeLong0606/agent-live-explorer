@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{bounded, select, tick, Receiver, Sender};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -34,6 +35,9 @@ pub struct UsageInput {
     pub cache_read: u64,
     #[serde(default)]
     pub custom_rates: Option<HashMap<String, CustomRateOverride>>,
+    /// When set, overrides the cost computed from the token totals (per-turn billing).
+    #[serde(default)]
+    pub cost_usd_override: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +59,8 @@ pub struct LogInput {
     pub title: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -188,6 +194,8 @@ pub struct ActivityLogRow {
     pub agent_color: String,
     pub title: String,
     pub detail: String,
+    #[serde(default)]
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -420,6 +428,41 @@ fn open_connection(data_dir: &Path) -> Result<Connection, String> {
         mig4_tx.commit().map_err(|e| format!("Migration v4 commit failed: {e}"))?;
     }
 
+    // Schema v5 migration: compound index for chronological skill reader queries
+    let user_ver_v5: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    if user_ver_v5 < 5 {
+        let mig5_tx = conn.transaction().map_err(|e| format!("Migration v5 tx failed: {e}"))?;
+        mig5_tx
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_logs_sess_kind_ts
+                   ON activity_logs(session_id, kind, ts ASC, id ASC);
+                 PRAGMA user_version = 5;",
+            )
+            .map_err(|e| format!("Migration v5 DDL failed: {e}"))?;
+        mig5_tx.commit().map_err(|e| format!("Migration v5 commit failed: {e}"))?;
+    }
+
+    // Schema v6 migration: per-agent provider column + partial index on activity_logs
+    let user_ver_v6: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    if user_ver_v6 < 6 {
+        let has_prov = has_column(&conn, "activity_logs", "provider");
+        let mig6_tx = conn.transaction().map_err(|e| format!("Migration v6 tx failed: {e}"))?;
+        if !has_prov {
+            mig6_tx
+                .execute_batch("ALTER TABLE activity_logs ADD COLUMN provider TEXT NOT NULL DEFAULT '';")
+                .map_err(|e| format!("Alter activity_logs provider failed: {e}"))?;
+        }
+        mig6_tx
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_logs_provider_ts
+                   ON activity_logs(provider, ts DESC, id DESC)
+                   WHERE provider != '';
+                 PRAGMA user_version = 6;",
+            )
+            .map_err(|e| format!("Migration v6 DDL failed: {e}"))?;
+        mig6_tx.commit().map_err(|e| format!("Migration v6 commit failed: {e}"))?;
+    }
+
     // Retention cleanup (90 days)
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -429,6 +472,10 @@ fn open_connection(data_dir: &Path) -> Result<Connection, String> {
     let _ = conn.execute("DELETE FROM usage_events WHERE ts < ?1", params![cutoff_ms]);
     let _ = conn.execute("DELETE FROM activity_logs WHERE ts < ?1", params![cutoff_ms]);
     let _ = conn.execute("DELETE FROM commands WHERE started_at < ?1", params![cutoff_ms]);
+    let av: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
+    if av != 2 {
+        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+    }
     let _ = conn.execute_batch("PRAGMA incremental_vacuum(200);");
 
     Ok(conn)
@@ -440,7 +487,7 @@ fn load_cache_from_db(conn: &Connection) -> RollupCache {
 
 fn load_cache_from_db_for_day(conn: &Connection, today_override: Option<&str>) -> RollupCache {
     let (utc_today, utc_month) = today_utc_strings();
-    let (today_day, month_prefix) = match today_override.filter(|d| d.len() == 10) {
+    let (today_day, month_prefix) = match today_override.filter(|d| d.len() == 10 && d.is_ascii()) {
         Some(td) => (td.to_string(), td[..7].to_string()),
         None => (utc_today, utc_month),
     };
@@ -511,15 +558,21 @@ fn flush_batch(
         match cmd {
             WriteCmd::Usage(u) => {
                 let cw_total = u.cache_write_5m + u.cache_write_1h;
-                let cost_res = calculate_cost(
-                    &u.model,
-                    u.tokens_in,
-                    u.tokens_out,
-                    u.cache_write_5m,
-                    u.cache_write_1h,
-                    u.cache_read,
-                    u.custom_rates.as_ref(),
-                );
+                let cost_res = {
+                    let mut c = calculate_cost(
+                        &u.model,
+                        u.tokens_in,
+                        u.tokens_out,
+                        u.cache_write_5m,
+                        u.cache_write_1h,
+                        u.cache_read,
+                        u.custom_rates.as_ref(),
+                    );
+                    if let Some(ov) = u.cost_usd_override {
+                        c.cost_usd = ov;
+                    }
+                    c
+                };
 
                 // Check previous row for idempotent delta on daily_rollups
                 let prev: Option<(u64, u64, u64, u64, f64)> = tx
@@ -575,10 +628,10 @@ fn flush_batch(
                 );
 
                 let (p_in, p_out, p_cw, p_cr, p_cost) = prev.unwrap_or((0, 0, 0, 0, 0.0));
-                let d_in = u.tokens_in as i64 - p_in as i64;
-                let d_out = u.tokens_out as i64 - p_out as i64;
-                let d_cw = cw_total as i64 - p_cw as i64;
-                let d_cr = u.cache_read as i64 - p_cr as i64;
+                let d_in = (u.tokens_in as i64).saturating_sub(p_in as i64);
+                let d_out = (u.tokens_out as i64).saturating_sub(p_out as i64);
+                let d_cw = (cw_total as i64).saturating_sub(p_cw as i64);
+                let d_cr = (u.cache_read as i64).saturating_sub(p_cr as i64);
                 let d_cost = cost_res.cost_usd - p_cost;
 
                 let _ = tx.execute(
@@ -601,8 +654,8 @@ fn flush_batch(
                 let _ = tx.execute(
                     "INSERT INTO activity_logs(
                        session_id, project, kind, day, ts, payload,
-                       agent_id, agent_role, agent_color, title, detail
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                       agent_id, agent_role, agent_color, title, detail, provider
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         l.session_id,
                         l.project,
@@ -614,7 +667,8 @@ fn flush_batch(
                         l.agent_role,
                         l.agent_color,
                         clean_title,
-                        clean_detail
+                        clean_detail,
+                        l.provider
                     ],
                 );
             }
@@ -665,8 +719,8 @@ fn flush_batch(
                 );
             }
             WriteCmd::Command(c) => {
-                let clean_cmd = redact_preview(&c.command_line, 2048, false);
-                let clean_out = redact_preview(&c.output_preview, 2048, true);
+                let clean_cmd = redact_preview(&c.command_line, 1024, false);
+                let clean_out = redact_preview(&c.output_preview, 512, true);
                 let _ = tx.execute(
                     "INSERT INTO commands(
                        id, session_id, agent_id, project, command_line, tool_summary,
@@ -708,6 +762,7 @@ fn spawn_writer(mut conn: Connection, rx: Receiver<WriteCmd>, cache_arc: Arc<Mut
     std::thread::spawn(move || {
         let ticker = tick(Duration::from_millis(500));
         let mut batch: Vec<WriteCmd> = Vec::with_capacity(50);
+        let mut tick_count: u32 = 0;
 
         loop {
             select! {
@@ -738,6 +793,16 @@ fn spawn_writer(mut conn: Connection, rx: Receiver<WriteCmd>, cache_arc: Arc<Mut
                 recv(ticker) -> _ => {
                     if !batch.is_empty() {
                         flush_batch(&mut conn, &mut batch, &cache_arc);
+                    }
+                    tick_count += 1;
+                    // PASSIVE WAL checkpoint every ~5 minutes (600 * 500ms)
+                    if tick_count % 600 == 0 {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    }
+                    // Incremental vacuum every ~30 minutes (3600 * 500ms)
+                    if tick_count % 3600 == 0 {
+                        let _ = conn.execute_batch("PRAGMA incremental_vacuum(500);");
+                        tick_count = 0;
                     }
                 }
             }
@@ -789,22 +854,22 @@ impl DbHandle {
 
     pub fn query_summary_for_day(&self, today_day: Option<&str>) -> UsageSummary {
         self.flush();
-        let target_day = today_day.filter(|d| d.len() == 10);
+        let target_day = today_day.filter(|d| d.len() == 10 && d.is_ascii());
         if let Some(td) = target_day {
             let needs_reload = {
-                let c = self.cache.lock().unwrap();
+                let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 c.today_day != td
             };
             if needs_reload {
                 if let Ok(conn) = Connection::open(self.data_dir.join("ale.db")) {
                     let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
                     let fresh = load_cache_from_db_for_day(&conn, Some(td));
-                    let mut c = self.cache.lock().unwrap();
+                    let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     *c = fresh;
                 }
             }
         }
-        let c = self.cache.lock().unwrap();
+        let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         UsageSummary {
             data_dir: self.data_dir.to_string_lossy().into_owned(),
             today_day: c.today_day.clone(),
@@ -826,7 +891,7 @@ impl DbHandle {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_logs_on_conn(&conn, project, session, query, None, cursor, limit)
+        query_logs_on_conn(&conn, project, session, query, None, cursor, limit, None, None, false)
     }
 
     /// Most recently updated conversation (`session_id`) of a project, ignoring legacy rows without one.
@@ -858,7 +923,7 @@ impl DbHandle {
         self.flush();
         let conn = Connection::open(self.data_dir.join("ale.db")).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
-        query_commands_on_conn(&conn, project, session, None, limit)
+        query_commands_on_conn(&conn, project, session, None, false, limit)
     }
     pub fn shutdown(&mut self) {
         let (ack_tx, ack_rx) = bounded(1);
@@ -951,7 +1016,17 @@ fn query_latest_session_on_conn(conn: &Connection, project: &str) -> Result<Opti
     }
 }
 
-/// Shared by the RPC (`query_logs`) and the CLI (`query --kind timeline`). One statement, optional filters.
+fn provider_sql_matches(raw: &str) -> Vec<String> {
+    let norm = raw.trim().to_lowercase();
+    match norm.as_str() {
+        "agy" | "antigravity" => vec!["antigravity".to_string(), "agy".to_string()],
+        "claude" | "claude-code" => vec!["claude-code".to_string(), "claude".to_string()],
+        _ => vec![norm],
+    }
+}
+
+/// Shared by the RPC (`query_logs`) and the CLI (`query --kind timeline|skill`).
+#[allow(clippy::too_many_arguments)]
 fn query_logs_on_conn(
     conn: &Connection,
     project: Option<&str>,
@@ -960,33 +1035,84 @@ fn query_logs_on_conn(
     since_ms: Option<i64>,
     cursor: Option<(i64, i64)>,
     limit: usize,
+    kinds: Option<&[&str]>,
+    provider: Option<&str>,
+    asc: bool,
 ) -> Result<ActivityLogsPage, String> {
-    let lim = limit.clamp(1, 200) as i64;
+    let lim = limit.clamp(1, 500) as i64;
     let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
     let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
     let pattern = like_pattern(query);
     let min_ts = since_ms.unwrap_or(0);
-    let (c_ts, c_id) = cursor.unwrap_or((i64::MAX, i64::MAX));
+    let (c_ts, c_id) = cursor.unwrap_or(if asc { (0, 0) } else { (i64::MAX, i64::MAX) });
+    let has_prov_col = has_column(conn, "activity_logs", "provider");
+    let prov = provider.map(str::trim).filter(|p| !p.is_empty());
+    if prov.is_some() && !has_prov_col {
+        return Ok(ActivityLogsPage { rows: Vec::new(), next_cursor: None });
+    }
 
-    let mut stmt = conn
-        .prepare(
-            r#"SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail
-               FROM activity_logs
-               WHERE (?1 = '' OR project = ?1)
-                 AND (?2 = '' OR session_id = ?2)
-                 AND ts >= ?3
-                 AND (ts < ?4 OR (ts = ?4 AND id < ?5))
-                 AND (?6 = ''
-                      OR LOWER(title) LIKE ?6 ESCAPE '\'
-                      OR LOWER(detail) LIKE ?6 ESCAPE '\'
-                      OR LOWER(payload) LIKE ?6 ESCAPE '\'
-                      OR LOWER(agent_role) LIKE ?6 ESCAPE '\')
-               ORDER BY ts DESC, id DESC
-               LIMIT ?7"#,
-        )
-        .map_err(|e| e.to_string())?;
+    let mut bind_vals: Vec<SqlValue> = vec![
+        SqlValue::from(proj.to_string()),
+        SqlValue::from(sess.to_string()),
+        SqlValue::from(min_ts),
+        SqlValue::from(c_ts),
+        SqlValue::from(c_id),
+        SqlValue::from(pattern),
+    ];
+
+    let cursor_cmp = if asc {
+        "(ts > ?4 OR (ts = ?4 AND id > ?5))"
+    } else {
+        "(ts < ?4 OR (ts = ?4 AND id < ?5))"
+    };
+    let order_by = if asc { "ts ASC, id ASC" } else { "ts DESC, id DESC" };
+
+    let mut extra_clauses = String::new();
+    if let Some(ks) = kinds {
+        let non_empty: Vec<&str> = ks.iter().copied().filter(|k| !k.trim().is_empty()).collect();
+        if !non_empty.is_empty() {
+            let mut placeholders = Vec::with_capacity(non_empty.len());
+            for k in non_empty {
+                bind_vals.push(SqlValue::from(k.trim().to_string()));
+                placeholders.push(format!("?{}", bind_vals.len()));
+            }
+            extra_clauses.push_str(&format!(" AND kind IN ({})", placeholders.join(",")));
+        }
+    }
+    if let Some(p_raw) = prov {
+        let alts = provider_sql_matches(p_raw);
+        let mut placeholders = Vec::with_capacity(alts.len());
+        for alt in alts {
+            bind_vals.push(SqlValue::from(alt));
+            placeholders.push(format!("?{}", bind_vals.len()));
+        }
+        extra_clauses.push_str(&format!(" AND provider IN ({})", placeholders.join(",")));
+    }
+
+    bind_vals.push(SqlValue::from(lim));
+    let lim_idx = bind_vals.len();
+    let prov_expr = if has_prov_col { "provider" } else { "''" };
+
+    let sql = format!(
+        r#"SELECT id, session_id, project, kind, day, ts, payload, agent_id, agent_role, agent_color, title, detail, {prov_expr}
+           FROM activity_logs
+           WHERE (?1 = '' OR project = ?1)
+             AND (?2 = '' OR session_id = ?2)
+             AND ts >= ?3
+             AND {cursor_cmp}
+             AND (?6 = ''
+                  OR LOWER(title) LIKE ?6 ESCAPE '\'
+                  OR LOWER(detail) LIKE ?6 ESCAPE '\'
+                  OR LOWER(payload) LIKE ?6 ESCAPE '\'
+                  OR LOWER(agent_role) LIKE ?6 ESCAPE '\')
+             {extra_clauses}
+           ORDER BY {order_by}
+           LIMIT ?{lim_idx}"#
+    );
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let iter = stmt
-        .query_map(params![proj, sess, min_ts, c_ts, c_id, pattern, lim], |r| {
+        .query_map(params_from_iter(bind_vals), |r| {
             Ok(ActivityLogRow {
                 id: r.get(0)?,
                 session_id: r.get(1)?,
@@ -1000,6 +1126,7 @@ fn query_logs_on_conn(
                 agent_color: r.get(9)?,
                 title: r.get(10)?,
                 detail: r.get(11)?,
+                provider: r.get(12)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1070,22 +1197,27 @@ fn query_commands_on_conn(
     project: Option<&str>,
     session: Option<&str>,
     since_ms: Option<i64>,
+    asc: bool,
     limit: usize,
 ) -> Result<Vec<CommandRow>, String> {
-    let lim = limit.clamp(1, 200) as i64;
+    let lim = limit.clamp(1, 500) as i64;
     let min_ts = since_ms.unwrap_or(0);
     let proj = project.filter(|p| !p.is_empty()).unwrap_or("");
     let sess = session.filter(|s| !s.is_empty()).unwrap_or("");
+    let order_by = if asc {
+        "started_at ASC, id ASC"
+    } else {
+        "started_at DESC, id DESC"
+    };
+    let sql = format!(
+        "SELECT id, session_id, agent_id, project, command_line, tool_summary,
+                status, exit_code, output_preview, started_at, finished_at
+         FROM commands
+         WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR session_id = ?2) AND started_at >= ?3
+         ORDER BY {order_by} LIMIT ?4"
+    );
     let mut out = Vec::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, session_id, agent_id, project, command_line, tool_summary,
-                    status, exit_code, output_preview, started_at, finished_at
-             FROM commands
-             WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR session_id = ?2) AND started_at >= ?3
-             ORDER BY started_at DESC, id DESC LIMIT ?4",
-        )
-        .map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![proj, sess, min_ts, lim], |r| {
             Ok(CommandRow {
@@ -1109,6 +1241,19 @@ fn query_commands_on_conn(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CliQueryOpts<'a> {
+    pub project: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub since_ms: Option<i64>,
+    pub limit: usize,
+    pub mode: Option<&'a str>,
+    pub kinds: Option<&'a [String]>,
+    pub provider: Option<&'a str>,
+    pub cursor: Option<(i64, i64)>,
+}
+
+#[allow(dead_code)]
 pub fn query_cli(
     data_dir: &Path,
     kind: &str,
@@ -1117,6 +1262,24 @@ pub fn query_cli(
     since_ms: Option<i64>,
     limit: usize,
 ) -> Result<serde_json::Value, String> {
+    query_cli_opts(
+        data_dir,
+        kind,
+        CliQueryOpts {
+            project,
+            session,
+            since_ms,
+            limit,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn query_cli_opts(
+    data_dir: &Path,
+    kind: &str,
+    opts: CliQueryOpts<'_>,
+) -> Result<serde_json::Value, String> {
     let db_path = data_dir.join("ale.db");
     if !db_path.exists() {
         return Ok(json!({ "ok": true, "kind": kind, "rows": [], "truncated": false }));
@@ -1124,11 +1287,15 @@ pub fn query_cli(
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("Failed to open ale.db read-only: {e}"))?;
     let _ = conn.execute_batch("PRAGMA busy_timeout=2000; PRAGMA query_only=ON;");
-    let lim = limit.clamp(1, 200);
+    let lim = opts.limit.clamp(1, 500);
+    let project = opts.project;
+    let session = opts.session;
+    let since_ms = opts.since_ms;
+    let provider = opts.provider;
 
     match kind {
         "commands" => {
-            let rows = query_commands_on_conn(&conn, project, session, since_ms, lim)?;
+            let rows = query_commands_on_conn(&conn, project, session, since_ms, false, lim)?;
             let truncated = rows.len() == lim;
             Ok(json!({ "ok": true, "kind": "commands", "rows": rows, "truncated": truncated }))
         }
@@ -1138,9 +1305,113 @@ pub fn query_cli(
             Ok(json!({ "ok": true, "kind": "agents", "rows": rows, "truncated": truncated }))
         }
         "timeline" => {
-            let page = query_logs_on_conn(&conn, project, session, None, since_ms, None, lim)?;
+            let kind_refs: Option<Vec<&str>> = opts
+                .kinds
+                .map(|ks| ks.iter().map(|s| s.as_str()).collect());
+            let page = query_logs_on_conn(
+                &conn,
+                project,
+                session,
+                None,
+                since_ms,
+                opts.cursor,
+                lim,
+                kind_refs.as_deref(),
+                provider,
+                false,
+            )?;
             let truncated = page.rows.len() == lim;
-            Ok(json!({ "ok": true, "kind": "timeline", "rows": page.rows, "truncated": truncated }))
+            Ok(json!({
+                "ok": true,
+                "kind": "timeline",
+                "rows": page.rows,
+                "nextCursor": page.next_cursor,
+                "truncated": truncated
+            }))
+        }
+        "skill" => {
+            let mode = opts.mode.unwrap_or("fast");
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let cutoff = if mode.eq_ignore_ascii_case("ultra") {
+                since_ms
+            } else {
+                Some(since_ms.unwrap_or(now - 3 * 86_400_000))
+            };
+            let custom_kinds: Vec<&str> = opts
+                .kinds
+                .map(|ks| ks.iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).collect())
+                .unwrap_or_default();
+            let default_kinds = ["thinking", "file", "tool"];
+            let active_kinds: &[&str] = if custom_kinds.is_empty() {
+                &default_kinds
+            } else {
+                &custom_kinds
+            };
+            let log_page = query_logs_on_conn(
+                &conn,
+                project,
+                session,
+                None,
+                cutoff,
+                opts.cursor,
+                lim,
+                Some(active_kinds),
+                provider,
+                true,
+            )?;
+            let include_cmds = provider.map(str::trim).filter(|p| !p.is_empty()).is_none();
+            let cmd_since = opts
+                .cursor
+                .map(|(c_ts, _)| c_ts.saturating_add(1))
+                .or(cutoff);
+            let cmd_rows = if include_cmds {
+                query_commands_on_conn(&conn, project, session, cmd_since, true, lim)?
+            } else {
+                Vec::new()
+            };
+            let max_cmd_ts = if log_page.rows.len() == lim {
+                log_page.rows.last().map(|r| r.ts)
+            } else {
+                None
+            };
+
+            let mut items: Vec<(i64, u8, i64, serde_json::Value)> =
+                Vec::with_capacity(log_page.rows.len() + cmd_rows.len());
+            for row in &log_page.rows {
+                let mut val = serde_json::to_value(row).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("rowType".into(), json!("log"));
+                }
+                items.push((row.ts, 0, row.id, val));
+            }
+            let cmd_len = cmd_rows.len();
+            for cmd in cmd_rows {
+                if let Some(cap_ts) = max_cmd_ts {
+                    if cmd.started_at > cap_ts {
+                        continue;
+                    }
+                }
+                let ts = cmd.started_at;
+                let mut val = serde_json::to_value(&cmd).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("rowType".into(), json!("command"));
+                }
+                items.push((ts, 1, 0, val));
+            }
+            items.sort_by_key(|(ts, ord, id, _)| (*ts, *ord, *id));
+            let merged: Vec<serde_json::Value> = items.into_iter().map(|(_, _, _, v)| v).collect();
+            let truncated = log_page.rows.len() == lim || cmd_len == lim;
+            Ok(json!({
+                "ok": true,
+                "kind": "skill",
+                "mode": mode,
+                "rows": merged,
+                "nextCursor": log_page.next_cursor,
+                "truncated": truncated
+            }))
         }        "summary" => {
             if let Some(sess) = session.filter(|s| !s.is_empty()) {
                 let mut stmt = conn
@@ -1224,6 +1495,7 @@ mod tests {
             cache_write_1h: 0,
             cache_read: 0,
             custom_rates: None,
+            cost_usd_override: None,
         };
         db.as_ref().unwrap().record_usage(usage.clone()).unwrap();
         db.as_ref().unwrap().record_usage(usage).unwrap(); // duplicate
@@ -1247,6 +1519,7 @@ mod tests {
                     agent_color: "#fff".into(),
                     title: format!("Tool {i}"),
                     detail: String::new(),
+                    provider: "claude-code".into(),
                 })
                 .unwrap();
         }
@@ -1368,6 +1641,7 @@ mod tests {
             agent_color: "#fff".into(),
             title: title.into(),
             detail: String::new(),
+            provider: "claude-code".into(),
         };
         db.record_log(log("plain text", "s-new", 1000)).unwrap();
         db.record_log(log("progress 100%_done", "s-new", 1001)).unwrap();
@@ -1389,4 +1663,182 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&base);
-    }}
+    }
+
+    #[test]
+    fn schema_v5_v6_migrations_and_storage_caps() {
+        let base = std::env::temp_dir().join(format!("ale-core-v56-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).unwrap();
+
+        let big_cmd = "x".repeat(1500);
+        let big_out = "y".repeat(900);
+        db.upsert_command(CommandInput {
+            id: "c-cap".into(),
+            session_id: "s-cap".into(),
+            agent_id: "a1".into(),
+            project: "p1".into(),
+            command_line: big_cmd,
+            tool_summary: "cap".into(),
+            status: "done".into(),
+            exit_code: Some(0),
+            output_preview: big_out,
+            started_at: 5000,
+            finished_at: Some(5001),
+        })
+        .unwrap();
+
+        let cmds = db.query_commands(Some("p1"), Some("s-cap"), 10).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].command_line.len() <= 1024);
+        assert!(cmds[0].output_preview.len() <= 512);
+        drop(db);
+
+        let conn = Connection::open(base.join("ale.db")).unwrap();
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(ver >= 6);
+        assert!(has_column(&conn, "activity_logs", "provider"));
+        let idx1: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_logs_sess_kind_ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let idx2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_logs_provider_ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx1, 1);
+        assert_eq!(idx2, 1);
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skill_reader_fast_ultra_and_provider_filter() {
+        let base = std::env::temp_dir().join(format!("ale-core-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).unwrap();
+        let (today, _) = today_utc_strings();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let mk_log = |kind: &str, title: &str, ts: i64, prov: &str| LogInput {
+            session_id: "sess-1".into(),
+            project: "projS".into(),
+            kind: kind.into(),
+            day: today.clone(),
+            ts,
+            payload: title.into(),
+            agent_id: format!("{prov}-1"),
+            agent_role: prov.into(),
+            agent_color: "#fff".into(),
+            title: title.into(),
+            detail: String::new(),
+            provider: prov.into(),
+        };
+
+        db.record_log(mk_log("thinking", "old thought", now - 5 * 86_400_000, "codex")).unwrap();
+        db.record_log(mk_log("thinking", "step 1 thought", now - 3000, "antigravity")).unwrap();
+        db.record_log(mk_log("file", "read a.rs", now - 2000, "codex")).unwrap();
+        db.record_log(mk_log("thinking", "legacy no provider", now - 1500, "")).unwrap();
+        db.upsert_command(CommandInput {
+            id: "cmd-s1".into(),
+            session_id: "sess-1".into(),
+            agent_id: "antigravity-1".into(),
+            project: "projS".into(),
+            command_line: "cargo check".into(),
+            tool_summary: "Check".into(),
+            status: "done".into(),
+            exit_code: Some(0),
+            output_preview: "ok".into(),
+            started_at: now - 2500,
+            finished_at: Some(now - 2400),
+        })
+        .unwrap();
+        db.flush();
+        drop(db);
+
+        let fast = query_cli_opts(
+            &base,
+            "skill",
+            CliQueryOpts {
+                session: Some("sess-1"),
+                limit: 500,
+                mode: Some("fast"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = fast["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["title"], "step 1 thought");
+        assert_eq!(rows[1]["rowType"], "command");
+        assert_eq!(rows[2]["title"], "read a.rs");
+
+        let p1 = query_cli_opts(
+            &base,
+            "skill",
+            CliQueryOpts {
+                session: Some("sess-1"),
+                limit: 2,
+                mode: Some("ultra"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p1_rows = p1["rows"].as_array().unwrap();
+        assert_eq!(p1_rows[0]["title"], "old thought");
+        let next = p1["nextCursor"].as_array().unwrap();
+        let c_ts = next[0].as_i64().unwrap();
+        let c_id = next[1].as_i64().unwrap();
+        let p2 = query_cli_opts(
+            &base,
+            "skill",
+            CliQueryOpts {
+                session: Some("sess-1"),
+                limit: 2,
+                mode: Some("ultra"),
+                cursor: Some((c_ts, c_id)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!p2["rows"].as_array().unwrap().is_empty());
+
+        let codex_tl = query_cli_opts(
+            &base,
+            "timeline",
+            CliQueryOpts {
+                session: Some("sess-1"),
+                limit: 50,
+                provider: Some("codex"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let codex_rows = codex_tl["rows"].as_array().unwrap();
+        assert_eq!(codex_rows.len(), 2);
+        assert!(codex_rows.iter().all(|r| r["provider"] == "codex"));
+
+        let agy_tl = query_cli_opts(
+            &base,
+            "timeline",
+            CliQueryOpts {
+                session: Some("sess-1"),
+                limit: 50,
+                provider: Some("agy"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(agy_tl["rows"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

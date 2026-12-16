@@ -11,8 +11,8 @@ use crate::state::StateEngine;
 
 use super::cmd_parser::extract_workspace_file_actions;
 use super::{
-    home_dir, now_ms, read_range, WorkspaceAffinity, ACTIVE_TRANSCRIPT_WINDOW_MS,
-    MAX_POLL_CHUNK_BYTES, TAIL_HYDRATE_BYTES,
+    home_dir, now_ms, read_range, PendingTextBatch, WorkspaceAffinity,
+    ACTIVE_TRANSCRIPT_WINDOW_MS, MAX_POLL_CHUNK_BYTES, TAIL_HYDRATE_BYTES,
 };
 
 #[derive(Debug)]
@@ -202,13 +202,24 @@ impl ClaudeTailer {
                         let input_tok = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                         let cache_read = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
                         let cache_write = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let cw5m_raw = usage
+                            .get("cache_creation")
+                            .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                            .and_then(|x| x.as_u64());
+                        let cw1h = usage
+                            .get("cache_creation")
+                            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0)
+                            .min(cache_write);
+                        let cw5m = cw5m_raw.unwrap_or_else(|| cache_write.saturating_sub(cw1h));
                         let out_tok = usage.get("output_tokens").and_then(|x| x.as_u64());
                         let ctx = input_tok + cache_read + cache_write;
                         let step_key = v
                             .get("requestId")
                             .and_then(|x| x.as_str())
                             .map(|s| format!("req:{s}"));
-                        if state.subagents.record_turn_metrics(
+                        if state.subagents.record_turn_metrics_ext(
                             &cursor.conv_id,
                             "claude-code",
                             step_key.as_deref(),
@@ -217,6 +228,8 @@ impl ClaudeTailer {
                             cache_read,
                             ctx,
                             out_tok,
+                            cw5m,
+                            cw1h,
                             now_ms(),
                         ) {
                             state.dirty.agents = true;
@@ -228,30 +241,28 @@ impl ClaudeTailer {
         }
     }
 
-    pub fn poll(&mut self, state: &mut StateEngine) {
-        if !state.settings.enabled_providers.claude_code || self.cursors.is_empty() {
-            return;
-        }
-        let ws_root = state.workspace_root.clone();
-        let paths: Vec<PathBuf> = self.cursors.keys().cloned().collect();
-        for path in paths {
-            let Some(cursor) = self.cursors.get_mut(&path) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&path) else {
+    /// Phase 1 (no lock, immutable cursors): read pending bytes from disk.
+    pub fn read_pending(&self) -> Vec<PendingTextBatch> {
+        let mut out = Vec::new();
+        for (path, cursor) in &self.cursors {
+            let Ok(meta) = fs::metadata(path) else {
                 continue;
             };
             let size = meta.len();
-            if size < cursor.offset {
-                cursor.offset = 0;
-                cursor.partial.clear();
-            }
-            if size == cursor.offset {
+            let (mut offset, mut next_partial) = if size < cursor.offset {
+                (0, String::new())
+            } else {
+                (cursor.offset, cursor.partial.clone())
+            };
+            if size == offset {
+                if offset != cursor.offset || next_partial != cursor.partial {
+                    out.push(PendingTextBatch { path: path.clone(), lines: Vec::new(), next_offset: offset, next_partial });
+                }
                 continue;
             }
-            let remaining = (size - cursor.offset) as usize;
+            let remaining = (size - offset) as usize;
             let to_read = remaining.min(MAX_POLL_CHUNK_BYTES);
-            let Ok(mut buf) = read_range(&path, cursor.offset, to_read) else {
+            let Ok(mut buf) = read_range(path, offset, to_read) else {
                 continue;
             };
             if remaining > MAX_POLL_CHUNK_BYTES {
@@ -259,19 +270,52 @@ impl ClaudeTailer {
                     buf.truncate(pos + 1);
                 }
             }
-            cursor.offset += buf.len() as u64;
-            let chunk = format!("{}{}", cursor.partial, String::from_utf8_lossy(&buf));
+            offset += buf.len() as u64;
+            let chunk = format!("{next_partial}{}", String::from_utf8_lossy(&buf));
             let mut lines: Vec<&str> = chunk.split('\n').collect();
-            cursor.partial = lines.pop().unwrap_or("").to_string();
-
-            for raw in lines {
-                let t = raw.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                Self::process_line(cursor, &mut self.matched_convs, t, ws_root.as_deref(), state);
+            next_partial = lines.pop().unwrap_or("").to_string();
+            if next_partial.len() > super::MAX_PARTIAL_BYTES {
+                next_partial.clear();
+            }
+            let batch: Vec<String> = lines
+                .into_iter()
+                .map(|raw| raw.trim())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect();
+            if !batch.is_empty() || offset != cursor.offset || next_partial != cursor.partial {
+                out.push(PendingTextBatch {
+                    path: path.clone(),
+                    lines: batch,
+                    next_offset: offset,
+                    next_partial,
+                });
             }
         }
+        out
+    }
+
+    /// Phase 2 (brief StateEngine lock): commit cursor advances and process lines.
+    pub fn apply_lines(&mut self, batches: Vec<PendingTextBatch>, state: &mut StateEngine) {
+        let ws_root = state.workspace_root.clone();
+        for b in batches {
+            let Some(cursor) = self.cursors.get_mut(&b.path) else {
+                continue;
+            };
+            cursor.offset = b.next_offset;
+            cursor.partial = b.next_partial;
+            for t in b.lines {
+                Self::process_line(cursor, &mut self.matched_convs, &t, ws_root.as_deref(), state);
+            }
+        }
+    }
+
+    pub fn poll(&mut self, state: &mut StateEngine) {
+        if !state.settings.enabled_providers.claude_code {
+            return;
+        }
+        let batches = self.read_pending();
+        self.apply_lines(batches, state);
     }
 
     fn process_line(
@@ -319,13 +363,24 @@ impl ClaudeTailer {
             let input_tok = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let cache_read = usage.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
             let cache_write = usage.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cw5m_raw = usage
+                .get("cache_creation")
+                .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                .and_then(|x| x.as_u64());
+            let cw1h = usage
+                .get("cache_creation")
+                .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .min(cache_write);
+            let cw5m = cw5m_raw.unwrap_or_else(|| cache_write.saturating_sub(cw1h));
             let out_tok = usage.get("output_tokens").and_then(|x| x.as_u64());
             let ctx = input_tok + cache_read + cache_write;
             let step_key = v
                 .get("requestId")
                 .and_then(|x| x.as_str())
                 .map(|s| format!("req:{s}"));
-            if state.subagents.record_turn_metrics(
+            if state.subagents.record_turn_metrics_ext(
                 &cursor.conv_id,
                 "claude-code",
                 step_key.as_deref(),
@@ -334,6 +389,8 @@ impl ClaudeTailer {
                 cache_read,
                 ctx,
                 out_tok,
+                cw5m,
+                cw1h,
                 ts,
             ) {
                 state.dirty.agents = true;

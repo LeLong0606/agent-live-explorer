@@ -5,6 +5,20 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-16
+
+### Added
+- **Skill Reader CLI & DB evolution (schema v5/v6):** Added `ale-core query --kind skill --mode fast|ultra` with `--provider`, `--kinds`, and cursor pagination backed by `idx_logs_sess_kind_ts` and `activity_logs.provider`, plus periodic WAL checkpoints and incremental vacuum.
+- **3-lane concurrency in `ale-core`:** Separated `git_status`/`revert_file` onto a dedicated Git lane and `read_dir`/`read_dirs`/`file_diff` onto a bounded 2-4 thread MPMC pool, while keeping tailer disk reads and `.zst` decompression outside `StateEngine` locks with epoch guards.
+- **2-tier Loading UX & backpressure:** Added single-flight request coalescing + silent retries in worker/panel, a cold-start workspace skeleton screen, a non-blocking `Syncing` toolbar pill after 250ms, and a `Retry` action on persistent errors.
+- **Rich portaled context menu:** Rendered file/folder context menus via `createPortal` with measured viewport clamping, keyboard navigation (`ArrowUp`/`ArrowDown`/`Enter`/`Escape`), `Copy File/Folder Name`, `Reveal in Explorer/Finder`, `Guard/Unguard`, `Revert File Changes` (2-step confirm), and `Filter to This Folder`.
+
+### Fixed
+- **Crash & stability hardening:** Fixed non-char-boundary UTF-8 slice panics in `cmd_parser.rs`, `db.rs`, and `path_utils.rs`; switched release builds to `panic = "unwind"` so `catch_unwind` protects tailer/worker lanes; added stream `error` listeners and `start()` deduplication in `CoreClient`; expanded `PanelErrorBoundary` + null guards across topbar, `TokenRibbon`, `AgentTimeline`, `ActiveFilesDock`, `SettingsPopover`, `LiveCodeFrame`, and `LiveFileTree`.
+- **Cost & billing accuracy:** Switched live billing to per-turn delta costing so cumulative sessions no longer trigger the >200k long-context multiplier; billed Claude 5m/1h cache writes; updated Opus 4.5+/Haiku 4.x/Gemini Flash/GPT-5-Codex pricing tables; aligned DB `day` buckets with local timezone offsets; prevented restart-hydrate double counting and duplicate Codex `token_count` updates.
+- **Created-file lifecycle & tree refresh:** Prevented external `fs-watch`/read events from resetting `creating` TTLs, shortened `WRITING_TTL_MS` (12s) and `RECENTLY_MODIFIED_TTL_MS` (30s), cleared `last_modified_file` on expiry, emitted `treeChanged` when `deleting` entries expire, reduced watcher/reload debounces with max-wait ceilings, and dropped stale `deleting` ghost nodes.
+- **Antigravity subagent tracking & model detection:** Linked subagents persistently from first-line `SYSTEM_MESSAGE` `sender=`, parsed `invoke_subagent` `Role`/`Model` hints, surfaced authoritative child `PLANNER_RESPONSE.model`, capped/evicted idle subagents (`AGENTS_MAX = 40`), and collapsed idle agents cleanly.
+- **Dark-theme scrollbars & Agents toolbar layout:** Hid obtrusive scrollbars while keeping wheel/keyboard scrolling with `color-scheme` parity, and restructured the Agents toolbar into two clean wrapping rows with truncated pills.
 ## [0.9.1] - 2026-12-14
 
 ### Fixed

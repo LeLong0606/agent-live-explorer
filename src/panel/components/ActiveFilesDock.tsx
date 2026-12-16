@@ -66,7 +66,9 @@ export function ActiveFilesDock({ pinnedFiles, selectedPath, onSelect }: Props) 
     window.addEventListener('pointercancel', cleanup);
   };
 
-  const liveCount = pinnedFiles.filter((f) => f.state !== 'idle').length;
+  const liveCount = pinnedFiles.filter(
+    (f) => f.state !== 'idle' && f.state !== 'recently_modified'
+  ).length;
 
   return (
     <section
@@ -98,7 +100,7 @@ export function ActiveFilesDock({ pinnedFiles, selectedPath, onSelect }: Props) 
         ) : (
           pinnedFiles.map((entry) => {
             if (entry.state === 'idle') return null;
-            const meta = CRUD_META[entry.state];
+            const meta = CRUD_META[entry.state] ?? CRUD_META.recently_modified;
             const tone = entry.isGuarded ? 'guarded' : meta.tone;
             const { baseName, dirPath } = splitRelPath(entry.relPath);
             const isSpinner = entry.state === 'creating' || entry.state === 'writing';

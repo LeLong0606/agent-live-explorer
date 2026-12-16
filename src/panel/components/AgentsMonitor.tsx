@@ -44,6 +44,7 @@ export function AgentsMonitor({
 }: Props) {
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [showIdle, setShowIdle] = useState(false);
 
   const latestCommandByAgent = useMemo(() => {
     const map = new Map<string, CommandWindowEntry>();
@@ -53,7 +54,15 @@ export function AgentsMonitor({
     return map;
   }, [commands]);
 
-  const effectiveAgents = agents;
+  const allAgents = agents;
+  const primaryMainId = (allAgents.find((a) => a.isMain) ?? allAgents[0])?.id;
+  const isHiddenIdle = (a: (typeof agents)[number]) =>
+    a.status !== 'working' && (!a.isMain || a.restored === true || a.id !== primaryMainId);
+  const idleHiddenCount = allAgents.filter(isHiddenIdle).length;
+  const collapseIdle = idleHiddenCount > 0 && !showIdle;
+  const effectiveAgents = collapseIdle
+    ? allAgents.filter((a) => !isHiddenIdle(a) || a.id === selectedAgentId)
+    : allAgents;
 
   const trimmedQuery = query.trim().toLowerCase();
   const queriedAgents = useMemo(() => {
@@ -91,57 +100,73 @@ export function AgentsMonitor({
 
   return (
     <div className="ag-agents-monitor">
-      {(effectiveAgents.length > 0 || hasDoneCommands) && (
+      {(allAgents.length > 0 || hasDoneCommands) && (
         <div className="ag-agents-toolbar">
-          {effectiveAgents.length > 0 && (
-            <SearchBox
-              className="ag-agents-search"
-              value={query}
-              onChange={setQuery}
-              placeholder="Filter agents, models, commands..."
-              ariaLabel="Filter agents"
-            />
-          )}
-          <div className="ag-agents-filters">
-            <button
-              type="button"
-              className={`ag-taskbar-pill ${selectedAgentId === null ? 'active' : ''}`}
-              onClick={() => setSelectedAgentId(null)}
-            >
-              All ({effectiveAgents.length})
-            </button>
-            {effectiveAgents.map((ag) => (
+          <div className="ag-agents-top-row">
+            {allAgents.length > 0 && (
+              <SearchBox
+                className="ag-agents-search"
+                value={query}
+                onChange={setQuery}
+                placeholder="Filter agents, models, commands..."
+                ariaLabel="Filter agents"
+              />
+            )}
+            {idleHiddenCount > 0 && (
               <button
-                key={ag.id}
                 type="button"
-                className={`ag-taskbar-pill ${selectedAgentId === ag.id ? 'active' : ''}`}
-                onClick={() =>
-                  setSelectedAgentId((prev) => (prev === ag.id ? null : ag.id))
-                }
-                title={ag.model ? `${ag.role} (${ag.model})` : ag.role}
+                className={`ag-btn ${showIdle ? 'active' : ''}`}
+                onClick={() => setShowIdle((v) => !v)}
+                title="Toggle idle / historical agents"
               >
-                <span
-                  className="ag-dot"
-                  style={{
-                    backgroundColor: ag.color,
-                    boxShadow: ag.status === 'working' ? `0 0 6px ${ag.color}` : 'none',
-                  }}
-                />
-                <span>
-                  {ag.role}
-                  {ag.model ? ` · ${ag.model}` : ''}
-                </span>
+                {showIdle ? `Hide idle (${idleHiddenCount})` : `Idle (${idleHiddenCount})`}
               </button>
-            ))}
+            )}
+            {hasDoneCommands && (
+              <button
+                type="button"
+                className="ag-btn"
+                onClick={() => {
+                  void Promise.resolve(onClearCommands()).catch(() => undefined);
+                }}
+              >
+                Clear Logs
+              </button>
+            )}
           </div>
-          {hasDoneCommands && (
-            <button
-              type="button"
-              className="ag-btn"
-              onClick={() => void onClearCommands()}
-            >
-              Clear Logs
-            </button>
+          {effectiveAgents.length > 0 && (
+            <div className="ag-agents-filters">
+              <button
+                type="button"
+                className={`ag-taskbar-pill ${selectedAgentId === null ? 'active' : ''}`}
+                onClick={() => setSelectedAgentId(null)}
+              >
+                All ({effectiveAgents.length})
+              </button>
+              {effectiveAgents.map((ag) => (
+                <button
+                  key={ag.id}
+                  type="button"
+                  className={`ag-taskbar-pill ${selectedAgentId === ag.id ? 'active' : ''}`}
+                  onClick={() =>
+                    setSelectedAgentId((prev) => (prev === ag.id ? null : ag.id))
+                  }
+                  title={ag.model ? `${ag.role} (${ag.model})` : ag.role}
+                >
+                  <span
+                    className="ag-dot"
+                    style={{
+                      backgroundColor: ag.color,
+                      boxShadow: ag.status === 'working' ? `0 0 6px ${ag.color}` : 'none',
+                    }}
+                  />
+                  <span className="ag-pill-text">
+                    {ag.role}
+                    {ag.model ? ` · ${ag.model}` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
           )}
         </div>
       )}
