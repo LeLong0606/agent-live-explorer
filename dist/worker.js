@@ -121,7 +121,8 @@ var DEFAULT_PLUGIN_SETTINGS = {
   },
   dailyBudgetUsd: null,
   monthlyBudgetUsd: null,
-  customModelRates: {}
+  customModelRates: {},
+  subscriptionProviders: ["antigravity", "codex"]
 };
 
 // src/worker/core-client.ts
@@ -1034,6 +1035,23 @@ async function activate(orca) {
       return await coreClient.request("get_file_refs", {
         root: workspaceRoot,
         rel: input.relPath
+      });
+    }),
+    orca.panels.handle("searchRefFiles", async (input) => {
+      const trimmed = (input.query || "").trim();
+      if (!workspaceRoot || !coreClient.isReady() || !trimmed) {
+        return {
+          query: trimmed,
+          matches: [],
+          totalMatches: 0,
+          indexedFiles: 0,
+          truncated: false
+        };
+      }
+      return await coreClient.request("search_ref_files", {
+        root: workspaceRoot,
+        query: trimmed,
+        limit: input.limit ?? 30
       });
     }),
     orca.panels.handle("updateSettings", async (partial) => {

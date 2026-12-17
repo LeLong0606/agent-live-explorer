@@ -9,6 +9,7 @@ import {
   type FileStatusEntry,
   type GitFileChange,
   type PluginSettings,
+  type RefFileSearchResult,
   type TimelineEvent,
   type TokenMetrics,
   type TreeNode,
@@ -25,6 +26,7 @@ import { RefGraphView } from './components/RefGraphView.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
+import { resolveEffectiveRefFocus, type ManualRefFocus } from './utils/ref-search.ts';
 import { applyDirChildren, collectLoadedDirs, preserveLoadedChildren } from './utils/tree-merge.ts';
 import {
   INITIAL_FOLLOW,
@@ -116,11 +118,17 @@ export function App() {
   const [editorNotice, setEditorNotice] = useState<string | null>(null);
   const [filesViewMode, setFilesViewMode] = useState<'tree' | 'refs'>('tree');
   const [refAutoFollow, setRefAutoFollow] = useState<boolean>(true);
-  const [refFocusPath, setRefFocusPath] = useState<string | null>(null);
+  const [refPinnedPath, setRefPinnedPath] = useState<string | null>(null);
+  const [refManualFocus, setRefManualFocus] = useState<ManualRefFocus | null>(null);
   const [refHistory, setRefHistory] = useState<string[]>([]);
   const [fileRefs, setFileRefs] = useState<FileRefsPayload | null>(null);
   const [refsLoading, setRefsLoading] = useState<boolean>(false);
   const [refsError, setRefsError] = useState<string | null>(null);
+  const [refSearchQuery, setRefSearchQuery] = useState<string>('');
+  const [refSearchResult, setRefSearchResult] = useState<RefFileSearchResult | null>(null);
+  const [refSearchLoading, setRefSearchLoading] = useState<boolean>(false);
+  const [refSearchError, setRefSearchError] = useState<string | null>(null);
+  const refSearchSeqRef = useRef<number>(0);
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
@@ -615,32 +623,79 @@ export function App() {
   }, [editorNotice]);
 
   useEffect(() => {
-    setRefFocusPath(null);
+    refSearchSeqRef.current += 1;
+    setRefPinnedPath(null);
+    setRefManualFocus(null);
     setRefHistory([]);
     setFileRefs(null);
     setRefsError(null);
+    setRefSearchQuery('');
+    setRefSearchResult(null);
+    setRefSearchLoading(false);
+    setRefSearchError(null);
   }, [workspaceRoot]);
 
-  const effectiveRefFocus = useMemo(() => {
-    if (!refAutoFollow && refFocusPath) return refFocusPath;
-    let bestPath: string | null = null;
-    let bestAt = -1;
-    for (const [relPath, entry] of Object.entries(statuses)) {
-      if (entry.state === 'idle' || entry.state === 'recently_modified') continue;
-      if (entry.updatedAt > bestAt) {
-        bestAt = entry.updatedAt;
-        bestPath = relPath;
+  useEffect(() => {
+    if (!refAutoFollow || !refManualFocus) return;
+    for (const entry of Object.values(statuses)) {
+      if (
+        entry.state !== 'idle' &&
+        entry.state !== 'recently_modified' &&
+        entry.updatedAt > refManualFocus.at
+      ) {
+        setRefManualFocus(null);
+        return;
       }
     }
-    if (bestPath) return bestPath;
-    if (lastModifiedFile) return lastModifiedFile;
-    if (selectedPath) return selectedPath;
-    if (pinnedFiles.length > 0) return pinnedFiles[0].relPath;
-    const gitKeys = Object.keys(gitChanges);
-    return gitKeys.length > 0 ? gitKeys[0] : null;
-  }, [refAutoFollow, refFocusPath, statuses, lastModifiedFile, selectedPath, pinnedFiles, gitChanges]);
+  }, [refAutoFollow, refManualFocus, statuses]);
+
+  const effectiveRefFocus = useMemo(
+    () =>
+      resolveEffectiveRefFocus({
+        refAutoFollow,
+        refPinnedPath,
+        refManualFocus,
+        statuses,
+        lastModifiedFile,
+        selectedPath,
+        pinnedFiles,
+        gitChanges,
+      }),
+    [refAutoFollow, refPinnedPath, refManualFocus, statuses, lastModifiedFile, selectedPath, pinnedFiles, gitChanges]
+  );
 
   const gitChangeCount = Object.keys(gitChanges).length;
+
+  useEffect(() => {
+    const trimmed = refSearchQuery.trim();
+    const seq = ++refSearchSeqRef.current;
+    if (activeTab !== 'files' || filesViewMode !== 'refs' || !workspaceRoot || !trimmed) {
+      setRefSearchLoading(false);
+      setRefSearchError(null);
+      if (!trimmed) setRefSearchResult(null);
+      return;
+    }
+    setRefSearchLoading(true);
+    setRefSearchError(null);
+    const timer = setTimeout(() => {
+      void transport
+        .searchRefFiles(trimmed, 30)
+        .then((res) => {
+          if (refSearchSeqRef.current !== seq) return;
+          setRefSearchResult(res);
+        })
+        .catch((err) => {
+          if (refSearchSeqRef.current !== seq) return;
+          setRefSearchError(err instanceof Error ? err.message : 'Search failed.');
+        })
+        .finally(() => {
+          if (refSearchSeqRef.current === seq) setRefSearchLoading(false);
+        });
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [activeTab, filesViewMode, workspaceRoot, refSearchQuery, transport]);
 
   useEffect(() => {
     if (activeTab !== 'files' || filesViewMode !== 'refs' || !workspaceRoot || !effectiveRefFocus) {
@@ -680,12 +735,31 @@ export function App() {
     (relPath: string) => {
       setSelectedPath(relPath);
       setRefAutoFollow(false);
+      setRefManualFocus(null);
       if (effectiveRefFocus && effectiveRefFocus !== relPath) {
         setRefHistory((prev) => [...prev.slice(-29), effectiveRefFocus]);
       }
-      setRefFocusPath(relPath);
+      setRefPinnedPath(relPath);
     },
     [effectiveRefFocus]
+  );
+
+  const handleSelectRefSearchResult = useCallback(
+    (relPath: string) => {
+      setSelectedPath(relPath);
+      if (effectiveRefFocus && effectiveRefFocus !== relPath) {
+        setRefHistory((prev) => [...prev.slice(-29), effectiveRefFocus]);
+      }
+      if (!refAutoFollow) {
+        setRefPinnedPath(relPath);
+      } else {
+        setRefManualFocus({ path: relPath, at: Date.now() });
+      }
+      setRefSearchQuery('');
+      setRefSearchResult(null);
+      setRefSearchError(null);
+    },
+    [effectiveRefFocus, refAutoFollow]
   );
 
   const handleRefBack = useCallback(() => {
@@ -693,17 +767,23 @@ export function App() {
     const nextFocus = refHistory[refHistory.length - 1];
     setRefHistory((prev) => prev.slice(0, -1));
     setRefAutoFollow(false);
-    setRefFocusPath(nextFocus);
+    setRefManualFocus(null);
+    setRefPinnedPath(nextFocus);
     setSelectedPath(nextFocus);
   }, [refHistory]);
 
   const handleToggleRefAuto = useCallback(() => {
     setRefAutoFollow((prev) => {
       const next = !prev;
-      if (next) setRefFocusPath(null);
+      if (next) {
+        setRefPinnedPath(null);
+        setRefManualFocus(null);
+      } else if (effectiveRefFocus) {
+        setRefPinnedPath(effectiveRefFocus);
+      }
       return next;
     });
-  }, []);
+  }, [effectiveRefFocus]);
 
   const handleRefreshTree = useCallback(async () => {
     setTreeLoading(true);
@@ -947,6 +1027,10 @@ export function App() {
               error={refsError}
               autoFollow={refAutoFollow}
               canGoBack={refHistory.length > 0}
+              searchQuery={refSearchQuery}
+              searchResult={refSearchResult}
+              searchLoading={refSearchLoading}
+              searchError={refSearchError}
               statuses={statuses}
               gitChanges={gitChanges}
               workspaceRoot={workspaceRoot}
@@ -954,6 +1038,8 @@ export function App() {
               onBack={handleRefBack}
               onFocusFile={handleFocusRefFile}
               onOpenFile={(p) => void handleOpenFile(p)}
+              onSearchChange={setRefSearchQuery}
+              onSelectSearchResult={handleSelectRefSearchResult}
               onInspectInAgents={handleInspectInAgents}
               onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
             />

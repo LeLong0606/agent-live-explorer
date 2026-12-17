@@ -10,6 +10,17 @@ const MAX_INDEXED_FILES: usize = 5000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_REF_DEPTH: usize = 8;
 const MAX_TREE_NODES: usize = 120;
+const INDEX_SEARCH_TTL_MS: u64 = 5_000;
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefFileSearchResult {
+    pub query: String,
+    pub matches: Vec<String>,
+    pub total_matches: usize,
+    pub indexed_files: usize,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -54,7 +65,16 @@ struct WorkspaceRefCache {
     reverse: HashMap<String, BTreeSet<String>>,
     tsconfig_mtime_ms: u64,
     tsconfig_aliases: TsConfigAliases,
+    last_indexed_ms: u64,
+    indexed_once: bool,
     truncated: bool,
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn ref_caches() -> &'static Mutex<HashMap<String, WorkspaceRefCache>> {
@@ -920,26 +940,15 @@ where
     (tree, max_depth_reached)
 }
 
-pub fn get_file_refs(root: &Path, rel_path: &str) -> Result<FileRefsResult, String> {
-    let focus = normalize_rel_path(rel_path);
-    if focus.is_empty() {
-        return Ok(FileRefsResult {
-            focus,
-            imports: Vec::new(),
-            used_by: Vec::new(),
-            import_tree: Vec::new(),
-            used_by_tree: Vec::new(),
-            max_depth_reached: false,
-            indexed_files: 0,
-            truncated: false,
-        });
-    }
-    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+fn walk_workspace_source_files(
+    root_canon: &Path,
+    max_files: usize,
+) -> (Vec<(PathBuf, String, u64, u64)>, HashSet<String>, bool) {
     let mut disk_files: Vec<(PathBuf, String, u64, u64)> = Vec::new();
     let mut files_set: HashSet<String> = HashSet::new();
     let mut truncated = false;
 
-    let mut builder = WalkBuilder::new(&root_canon);
+    let mut builder = WalkBuilder::new(root_canon);
     builder
         .hidden(false)
         .follow_links(false)
@@ -980,7 +989,7 @@ pub fn get_file_refs(root: &Path, rel_path: &str) -> Result<FileRefsResult, Stri
         if meta.len() > MAX_FILE_BYTES {
             continue;
         }
-        let Ok(rel_os) = path.strip_prefix(&root_canon) else {
+        let Ok(rel_os) = path.strip_prefix(root_canon) else {
             continue;
         };
         let mut norm_parts = Vec::new();
@@ -996,13 +1005,123 @@ pub fn get_file_refs(root: &Path, rel_path: &str) -> Result<FileRefsResult, Stri
         if crate::tree::is_ignored_rel_path(&rel) {
             continue;
         }
-        if disk_files.len() >= MAX_INDEXED_FILES {
+        if disk_files.len() >= max_files {
             truncated = true;
             break;
         }
         files_set.insert(rel.clone());
         disk_files.push((path.to_path_buf(), rel, mtime_millis(&meta), meta.len()));
     }
+
+    (disk_files, files_set, truncated)
+}
+
+fn search_ref_files_with_max(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    max_files: usize,
+) -> Result<RefFileSearchResult, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(RefFileSearchResult {
+            query: String::new(),
+            matches: Vec::new(),
+            total_matches: 0,
+            indexed_files: 0,
+            truncated: false,
+        });
+    }
+
+    let cap = if limit == 0 { 30 } else { limit.min(50) };
+    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let cache_key = root_canon.to_string_lossy().into_owned();
+    let now = now_millis();
+
+    let needs_walk = {
+        let caches = ref_caches().lock().map_err(|_| "Ref cache poisoned".to_string())?;
+        caches.get(&cache_key).is_none_or(|c| {
+            !c.indexed_once || now.saturating_sub(c.last_indexed_ms) > INDEX_SEARCH_TTL_MS
+        })
+    };
+
+    if needs_walk {
+        let (_, files_set, truncated) = walk_workspace_source_files(&root_canon, max_files);
+        let mut caches = ref_caches().lock().map_err(|_| "Ref cache poisoned".to_string())?;
+        let cache = caches.entry(cache_key.clone()).or_default();
+        let file_set_changed = cache.files != files_set;
+        cache.files = files_set;
+        cache.truncated = truncated;
+        cache.last_indexed_ms = now_millis();
+        cache.indexed_once = true;
+        if file_set_changed {
+            cache.entries.clear();
+            cache.reverse.clear();
+        }
+    }
+
+    let q_norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let has_slash = q_norm.contains('/');
+    let (matches, total_matches, indexed_files, truncated) = {
+        let caches = ref_caches().lock().map_err(|_| "Ref cache poisoned".to_string())?;
+        let cache = caches
+            .get(&cache_key)
+            .ok_or_else(|| "Missing ref cache".to_string())?;
+        let mut ranked: Vec<(u8, String)> = Vec::new();
+        for rel in &cache.files {
+            let basename = rel.rsplit('/').next().unwrap_or(rel);
+            let name_lower = basename.to_ascii_lowercase();
+            let tier = if !has_slash && name_lower.starts_with(&q_norm) {
+                0u8
+            } else if !has_slash && name_lower.contains(&q_norm) {
+                1u8
+            } else if has_slash && rel.to_ascii_lowercase().contains(&q_norm) {
+                2u8
+            } else {
+                continue;
+            };
+            ranked.push((tier, rel.clone()));
+        }
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let total = ranked.len();
+        let sliced: Vec<String> = ranked.into_iter().take(cap).map(|(_, rel)| rel).collect();
+        (sliced, total, cache.files.len(), cache.truncated)
+    };
+
+    Ok(RefFileSearchResult {
+        query: trimmed.to_string(),
+        matches,
+        total_matches,
+        indexed_files,
+        truncated,
+    })
+}
+
+pub fn search_ref_files(root: &Path, query: &str, limit: usize) -> Result<RefFileSearchResult, String> {
+    search_ref_files_with_max(root, query, limit, MAX_INDEXED_FILES)
+}
+
+pub fn get_file_refs(root: &Path, rel_path: &str) -> Result<FileRefsResult, String> {
+    let focus = normalize_rel_path(rel_path);
+    if focus.is_empty() {
+        return Ok(FileRefsResult {
+            focus,
+            imports: Vec::new(),
+            used_by: Vec::new(),
+            import_tree: Vec::new(),
+            used_by_tree: Vec::new(),
+            max_depth_reached: false,
+            indexed_files: 0,
+            truncated: false,
+        });
+    }
+    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let (disk_files, files_set, truncated) =
+        walk_workspace_source_files(&root_canon, MAX_INDEXED_FILES);
 
     let (tsconfig_mtime, tsconfig_aliases) = parse_tsconfig_aliases(&root_canon);
     let cache_key = workspace_cache_key(root);
@@ -1020,9 +1139,12 @@ pub fn get_file_refs(root: &Path, rel_path: &str) -> Result<FileRefsResult, Stri
     let file_set_changed = cache.files != files_set;
     cache.files = files_set.clone();
     cache.truncated = truncated;
+    cache.last_indexed_ms = now_millis();
+    cache.indexed_once = true;
     if file_set_changed {
         // Re-resolve existing files so additions, deletions, and shadowed paths (foo.ts -> foo/index.ts) stay exact.
         cache.entries.clear();
+        cache.reverse.clear();
     } else {
         cache.entries.retain(|k, _| cache.files.contains(k));
     }
@@ -1340,6 +1462,162 @@ mod tests {
         fs::remove_file(dir.join("src/foo.ts")).unwrap();
         let after_del = get_file_refs(&dir, "src/view.tsx").unwrap();
         assert_eq!(after_del.imports, vec!["src/foo/index.ts".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_ranks_prefix_before_substring_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-rank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/panel")).unwrap();
+        fs::create_dir_all(dir.join("src/utils")).unwrap();
+
+        fs::write(dir.join("src/panel/LiveFileTree.tsx"), "").unwrap();
+        fs::write(dir.join("src/utils/TreeHelper.ts"), "").unwrap();
+        fs::write(dir.join("src/utils/treeFormatter.ts"), "").unwrap();
+        fs::write(dir.join("src/panel/Unrelated.ts"), "").unwrap();
+
+        let res = search_ref_files(&dir, "Tree", 30).unwrap();
+        assert_eq!(
+            res.matches,
+            vec![
+                "src/utils/treeFormatter.ts".to_string(),
+                "src/utils/TreeHelper.ts".to_string(),
+                "src/panel/LiveFileTree.tsx".to_string(),
+            ]
+        );
+        assert_eq!(res.total_matches, 3);
+        assert!(!res.truncated);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_empty_query_returns_no_matches_and_respects_exclusions() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-excl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(dir.join("src/app.ts"), "").unwrap();
+        fs::write(dir.join("src/logo.png"), "png").unwrap();
+        fs::write(dir.join("node_modules/pkg/app.ts"), "").unwrap();
+        fs::write(dir.join("src/big_app.ts"), "x".repeat((MAX_FILE_BYTES + 10) as usize)).unwrap();
+
+        let empty = search_ref_files(&dir, "   ", 30).unwrap();
+        assert!(empty.matches.is_empty());
+        assert_eq!(empty.total_matches, 0);
+
+        let matched = search_ref_files(&dir, "app", 30).unwrap();
+        assert_eq!(matched.matches, vec!["src/app.ts".to_string()]);
+        assert_eq!(matched.indexed_files, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_applies_limit_and_reports_total_matches_and_truncation() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        for name in ["item1.ts", "item2.ts", "item3.ts", "item4.ts", "item5.ts"] {
+            fs::write(dir.join("src").join(name), "").unwrap();
+        }
+
+        let limited = search_ref_files(&dir, "item", 2).unwrap();
+        assert_eq!(limited.matches.len(), 2);
+        assert_eq!(limited.total_matches, 5);
+        assert_eq!(limited.indexed_files, 5);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir_cap = std::env::temp_dir().join(format!("ale-core-refs-search-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir_cap);
+        fs::create_dir_all(dir_cap.join("src")).unwrap();
+        for name in ["item1.ts", "item2.ts", "item3.ts", "item4.ts", "item5.ts"] {
+            fs::write(dir_cap.join("src").join(name), "").unwrap();
+        }
+        let capped = search_ref_files_with_max(&dir_cap, "item", 10, 3).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.indexed_files, 3);
+
+        let _ = fs::remove_dir_all(&dir_cap);
+    }
+
+    #[test]
+    fn search_reuses_index_within_ttl_and_get_file_refs_still_refreshes() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-ttl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.ts"), "import './b';\n").unwrap();
+        fs::write(dir.join("src/b.ts"), "export const b = 1;\n").unwrap();
+
+        let first = search_ref_files(&dir, "a", 30).unwrap();
+        assert_eq!(first.matches, vec!["src/a.ts".to_string()]);
+
+        // Write a new file immediately within the TTL window: search returns warm cache while get_file_refs refreshes.
+        fs::write(dir.join("src/c.ts"), "import './b';\n").unwrap();
+        let warm_search = search_ref_files(&dir, "a", 30).unwrap();
+        assert_eq!(warm_search.indexed_files, 2);
+
+        let live_refs = get_file_refs(&dir, "src/b.ts").unwrap();
+        assert_eq!(
+            live_refs.used_by,
+            vec!["src/a.ts".to_string(), "src/c.ts".to_string()]
+        );
+
+        let refreshed_search = search_ref_files(&dir, "c", 30).unwrap();
+        assert_eq!(refreshed_search.matches, vec!["src/c.ts".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_invalidates_entries_on_file_change_before_get_file_refs() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-inv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.ts"), "import './b';\n").unwrap();
+
+        let initial_refs = get_file_refs(&dir, "src/a.ts").unwrap();
+        assert!(initial_refs.imports.is_empty());
+
+        // Create b.ts, wait out search TTL via cache clock reset by running on empty or directly checking after >5s?
+        // Simulate stale search update by clearing last_indexed_ms in cache or creating before first search on sub-path:
+        fs::write(dir.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        if let Ok(mut caches) = ref_caches().lock() {
+            if let Ok(canon) = dir.canonicalize() {
+                if let Some(c) = caches.get_mut(&canon.to_string_lossy().into_owned()) {
+                    c.last_indexed_ms = 0;
+                }
+            }
+        }
+        let search_b = search_ref_files(&dir, "b", 30).unwrap();
+        assert_eq!(search_b.matches, vec!["src/b.ts".to_string()]);
+
+        let refs_after = get_file_refs(&dir, "src/a.ts").unwrap();
+        assert_eq!(refs_after.imports, vec!["src/b.ts".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_supports_forward_and_backslash_path_disambiguation() {
+        let dir = std::env::temp_dir().join(format!("ale-core-refs-search-slash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/state")).unwrap();
+        fs::create_dir_all(dir.join("src/db")).unwrap();
+
+        fs::write(dir.join("src/state/mod.rs"), "").unwrap();
+        fs::write(dir.join("src/db/mod.rs"), "").unwrap();
+
+        let fwd = search_ref_files(&dir, "state/mod", 30).unwrap();
+        assert_eq!(fwd.matches, vec!["src/state/mod.rs".to_string()]);
+
+        let back = search_ref_files(&dir, r"state\mod", 30).unwrap();
+        assert_eq!(back.matches, vec!["src/state/mod.rs".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

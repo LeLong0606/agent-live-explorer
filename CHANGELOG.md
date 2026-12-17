@@ -5,6 +5,15 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-17
+
+### Added
+- **Workspace-Wide Refs File Search:** Added `search_ref_files` in `crates/ale-core/src/refs.rs` with a 5-second TTL RAM index, prefix-before-substring ranking, `/` and `\` path disambiguation, debounced search dropdown with keyboard navigation (`ArrowUp`/`ArrowDown`/`Enter`/`Escape`), and manual focus preservation across passive TTL expiry.
+- **Subscription `$0` Cost Billing & Daily/Monthly Cost UI:** Added `subscriptionProviders` setting (defaulting to `["antigravity", "codex"]`) with toggles in `SettingsPopover`, `Today / Month` cost display & `$0` subscription tooltip in `TokenRibbon`, and `$0` billing across streaming and turn metrics.
+
+### Fixed
+- **Persisted DB Rollup Reconciliation & Non-Retroactive Restore:** Added `WriteCmd::ZeroSubscriptionCosts` and `cost_usd_override: Some(0.0)` handling in `crates/ale-core/src/db/writer.rs` so historical `$0` subscription costs are cleared from `AGENTS_TABLE`, `USAGE_EVENTS_TABLE`, and `DAILY_ROLLUPS_TABLE`, and prevented `hydrate_restored` from retroactively billing `$0` subscription history on restart.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added

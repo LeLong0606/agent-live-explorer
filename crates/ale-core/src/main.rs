@@ -92,6 +92,15 @@ fn handle_heavy(req: Request) -> Response {
                 Err(e) => Response::err(req.id, e),
             }
         }
+        "search_ref_files" => {
+            let root = req.args["root"].as_str().unwrap_or("");
+            let query = req.args["query"].as_str().unwrap_or("");
+            let limit = req.args["limit"].as_u64().unwrap_or(30) as usize;
+            match refs::search_ref_files(&PathBuf::from(root), query, limit) {
+                Ok(res) => Response::ok(req.id, serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => Response::err(req.id, e),
+            }
+        }
         other => Response::err(req.id, format!("Unknown heavy command: {other}")),
     }
 }
@@ -103,7 +112,7 @@ fn is_git_cmd(cmd: &str) -> bool {
 
 /// IO/diff pool: read-only disk work that never touches StateEngine.
 fn is_io_cmd(cmd: &str) -> bool {
-    matches!(cmd, "read_dir" | "read_dirs" | "file_diff" | "get_file_refs")
+    matches!(cmd, "read_dir" | "read_dirs" | "file_diff" | "get_file_refs" | "search_ref_files")
 }
 
 fn run_lane_request(req: Request) -> Response {
@@ -361,12 +370,20 @@ fn handle_request(
             };
             match serde_json::from_value::<PluginSettings>(val) {
                 Ok(settings) => {
+                    let sub_providers = settings.subscription_providers.clone();
                     let Ok(mut st) = state.lock() else {
                         return Response::err(req.id, "State lock poisoned");
                     };
                     st.update_settings(settings);
                     let seq = st.seq;
                     drop(st);
+                    if !sub_providers.is_empty() {
+                        if let Ok(db_guard) = db_arc.lock() {
+                            if let Some(ref db) = *db_guard {
+                                let _ = db.zero_subscription_costs(sub_providers);
+                            }
+                        }
+                    }
                     Response::ok(req.id, json!({ "seq": seq }))
                 }
                 Err(e) => Response::err(req.id, format!("Invalid settings payload: {e}")),

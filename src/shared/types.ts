@@ -206,6 +206,14 @@ export type FileRefsPayload = {
   truncated: boolean;
 };
 
+export type RefFileSearchResult = {
+  query: string;
+  matches: string[];
+  totalMatches: number;
+  indexedFiles: number;
+  truncated: boolean;
+};
+
 export type ContextWarnMode = 'auto' | 'manual';
 
 export type CustomModelRate = {
@@ -265,6 +273,7 @@ export type PluginSettings = {
   dailyBudgetUsd?: number | null;
   monthlyBudgetUsd?: number | null;
   customModelRates?: Record<string, CustomModelRate>;
+  subscriptionProviders?: string[];
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -284,6 +293,7 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   dailyBudgetUsd: null,
   monthlyBudgetUsd: null,
   customModelRates: {},
+  subscriptionProviders: ['antigravity', 'codex'],
 };
 
 export type CodexDiagnostics = {
@@ -357,6 +367,10 @@ declare module 'orca' {
     getFileRefs: {
       input: { relPath: string };
       output: FileRefsPayload;
+    };
+    searchRefFiles: {
+      input: { query: string; limit?: number };
+      output: RefFileSearchResult;
     };
     revealMaskedFile: {
       input: { relPath: string };

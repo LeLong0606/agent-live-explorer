@@ -14,6 +14,7 @@ import {
   type FileRefsPayload,
   type GitFileChange,
   type PluginSettings,
+  type RefFileSearchResult,
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
@@ -426,6 +427,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return await coreClient.request<FileRefsPayload>('get_file_refs', {
         root: workspaceRoot,
         rel: input.relPath,
+      });
+    }),
+    orca.panels.handle('searchRefFiles', async (input) => {
+      const trimmed = (input.query || '').trim();
+      if (!workspaceRoot || !coreClient.isReady() || !trimmed) {
+        return {
+          query: trimmed,
+          matches: [],
+          totalMatches: 0,
+          indexedFiles: 0,
+          truncated: false,
+        };
+      }
+      return await coreClient.request<RefFileSearchResult>('search_ref_files', {
+        root: workspaceRoot,
+        query: trimmed,
+        limit: input.limit ?? 30,
       });
     }),
     orca.panels.handle('updateSettings', async (partial) => {

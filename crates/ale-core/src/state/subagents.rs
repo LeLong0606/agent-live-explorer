@@ -124,7 +124,7 @@ pub struct TokenMetrics {
     pub total_turns: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SubagentRegistry {
     agents: HashMap<String, AgentInfo>,
     parents: HashMap<String, String>,
@@ -136,9 +136,34 @@ pub struct SubagentRegistry {
     timeline_seq: u64,
     color_idx: usize,
     custom_rates: HashMap<String, CustomRateOverride>,
+    subscription_providers: HashSet<String>,
     hydrate_skip: HashSet<String>,
     spawn_meta: HashMap<String, (Option<String>, Option<String>)>,
     db_overflow_warned: bool,
+}
+
+impl Default for SubagentRegistry {
+    fn default() -> Self {
+        Self {
+            agents: HashMap::new(),
+            parents: HashMap::new(),
+            seen_step_keys: HashSet::new(),
+            touched_files: HashMap::new(),
+            timeline: Vec::new(),
+            pending_db_logs: Vec::new(),
+            latest_step_key: HashMap::new(),
+            timeline_seq: 0,
+            color_idx: 0,
+            custom_rates: HashMap::new(),
+            subscription_providers: HashSet::from([
+                "antigravity".to_string(),
+                "codex".to_string(),
+            ]),
+            hydrate_skip: HashSet::new(),
+            spawn_meta: HashMap::new(),
+            db_overflow_warned: false,
+        }
+    }
 }
 
 impl SubagentRegistry {
@@ -167,6 +192,29 @@ impl SubagentRegistry {
 
     pub fn set_custom_rates(&mut self, rates: HashMap<String, CustomRateOverride>) {
         self.custom_rates = rates;
+    }
+
+    pub fn set_subscription_providers(&mut self, providers: HashSet<String>) {
+        self.subscription_providers = providers;
+        for agent in self.agents.values_mut() {
+            if agent
+                .provider
+                .as_deref()
+                .is_some_and(|p| self.subscription_providers.contains(p))
+            {
+                agent.cost_usd = 0.0;
+            }
+        }
+    }
+
+    fn is_subscription(&self, conv_id: &str) -> bool {
+        if self.subscription_providers.is_empty() {
+            return false;
+        }
+        self.agents
+            .get(conv_id)
+            .and_then(|a| a.provider.as_deref())
+            .is_some_and(|p| self.subscription_providers.contains(p))
     }
 
     /// Called once a tailer hydrate pass is finished: restored agents no longer
@@ -404,6 +452,7 @@ impl SubagentRegistry {
             true
         };
         if !is_new_step {
+            let is_sub = self.is_subscription(conv_id);
             let custom = self.custom_rates.clone();
             let mut changed = false;
             if let Some(a) = self.agents.get_mut(conv_id) {
@@ -422,8 +471,10 @@ impl SubagentRegistry {
                         let delta = out - a.cur_step_out;
                         a.output_tokens += delta;
                         a.cur_step_out = out;
-                        let model_s = a.model.clone().unwrap_or_default();
-                        a.cost_usd += calculate_cost(&model_s, 0, delta, 0, 0, 0, Some(&custom)).cost_usd;
+                        if !is_sub {
+                            let model_s = a.model.clone().unwrap_or_default();
+                            a.cost_usd += calculate_cost(&model_s, 0, delta, 0, 0, 0, Some(&custom)).cost_usd;
+                        }
                         changed = true;
                     }
                 }
@@ -447,6 +498,7 @@ impl SubagentRegistry {
             return true;
         }
         self.ensure_agent(conv_id, Some(provider), None, model, now_ms);
+        let is_sub = self.is_subscription(conv_id);
         let custom = self.custom_rates.clone();
         if let Some(a) = self.agents.get_mut(conv_id) {
             a.turns += 1;
@@ -459,17 +511,19 @@ impl SubagentRegistry {
             let out = output_tokens.unwrap_or(0);
             a.cur_step_out = out;
             a.output_tokens += out;
-            let model_s = a.model.clone().unwrap_or_default();
-            a.cost_usd += calculate_cost(
-                &model_s,
-                input_tokens,
-                out,
-                cache_write_5m,
-                cache_write_1h,
-                cache_read_tokens,
-                Some(&custom),
-            )
-            .cost_usd;
+            if !is_sub {
+                let model_s = a.model.clone().unwrap_or_default();
+                a.cost_usd += calculate_cost(
+                    &model_s,
+                    input_tokens,
+                    out,
+                    cache_write_5m,
+                    cache_write_1h,
+                    cache_read_tokens,
+                    Some(&custom),
+                )
+                .cost_usd;
+            }
         }
         true
     }
@@ -791,21 +845,11 @@ impl SubagentRegistry {
             } else {
                 row.color
             };
-            let model_str = row.model.clone();
-            let cost_usd = if row.cost_usd > 0.0 {
-                row.cost_usd
-            } else {
-                calculate_cost(
-                    &model_str,
-                    row.input_tokens,
-                    row.output_tokens,
-                    row.cache_write_5m_tokens,
-                    row.cache_write_1h_tokens,
-                    row.cache_read_tokens,
-                    Some(&self.custom_rates),
-                )
-                .cost_usd
-            };
+            let is_sub = !row.provider.is_empty()
+                && self.subscription_providers.contains(&row.provider);
+            // Never retroactively re-bill already-recorded turns that had $0 cost (e.g. from
+            // a subscription provider that was later unchecked before restart).
+            let cost_usd = if is_sub { 0.0 } else { row.cost_usd };
             if row.turns > 0 {
                 self.hydrate_skip.insert(row.id.clone());
             }
@@ -1120,5 +1164,94 @@ mod billing_tests {
             .iter()
             .any(|l| l.kind == "thinking" && l.full_payload.len() > 1500));
         assert!(reg.drain_unpersisted_logs().is_empty());
+    }
+
+    #[test]
+    fn subscription_providers_bill_zero_while_api_provider_bills_normally() {
+        let mut reg = SubagentRegistry::default();
+        reg.record_turn_metrics_ext(
+            "agy-1",
+            "antigravity",
+            Some("req:agy:1"),
+            Some("gemini-2.5-pro"),
+            50_000,
+            0,
+            0,
+            Some(5_000),
+            0,
+            0,
+            1000,
+        );
+        reg.record_turn_metrics_ext(
+            "cdx-1",
+            "codex",
+            Some("req:cdx:1"),
+            Some("gpt-5-codex"),
+            50_000,
+            0,
+            0,
+            Some(5_000),
+            0,
+            0,
+            1001,
+        );
+        reg.record_turn_metrics_ext(
+            "cld-1",
+            "claude-code",
+            Some("req:cld:1"),
+            Some("claude-sonnet-4"),
+            50_000,
+            0,
+            0,
+            Some(5_000),
+            0,
+            0,
+            1002,
+        );
+
+        let agents = reg.get_agents();
+        let agy = agents.iter().find(|a| a.id == "agy-1").unwrap();
+        let cdx = agents.iter().find(|a| a.id == "cdx-1").unwrap();
+        let cld = agents.iter().find(|a| a.id == "cld-1").unwrap();
+
+        assert_eq!(agy.cost_usd, 0.0);
+        assert_eq!(agy.input_tokens, 50_000);
+        assert_eq!(cdx.cost_usd, 0.0);
+        assert_eq!(cdx.input_tokens, 50_000);
+        assert!(cld.cost_usd > 0.0);
+    }
+
+    #[test]
+    fn hydrate_restored_does_not_retroactively_bill_zero_cost_subscription_history() {
+        let mut reg = SubagentRegistry::default();
+        reg.set_subscription_providers(HashSet::new());
+        let row = crate::db::schema::AgentRow {
+            id: "agy-hist-1".into(),
+            project: "proj".into(),
+            session_id: "sess".into(),
+            parent_agent_id: None,
+            role: "Main".into(),
+            type_name: String::new(),
+            provider: "antigravity".into(),
+            model: "gemini-2.5-pro".into(),
+            color: "#111".into(),
+            is_main: true,
+            status: "idle".into(),
+            started_at: 1000,
+            updated_at: 2000,
+            turns: 5,
+            files_touched: 2,
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            cost_usd: 0.0,
+            last_thinking: String::new(),
+        };
+        reg.hydrate_restored(vec![row], Vec::new());
+        let agy = reg.get_agents().into_iter().find(|a| a.id == "agy-hist-1").unwrap();
+        assert_eq!(agy.cost_usd, 0.0);
+        assert_eq!(agy.input_tokens, 100_000);
     }
 }

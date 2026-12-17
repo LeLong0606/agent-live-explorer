@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   FileActivityState,
   FileRefsPayload,
   FileStatusEntry,
   GitFileChange,
   GitStatusCode,
+  RefFileSearchResult,
   RefTreeNode,
 } from '../../shared/types.ts';
 import { copyToClipboard, formatAbsolutePath } from '../utils/clipboard.ts';
+import { formatRefSearchResults } from '../utils/ref-search.ts';
 import { FileTypeIcon } from './FileIcon.tsx';
+import { SearchBox } from './SearchBox.tsx';
 import { TreeContextMenu, type MenuItem } from './TreeContextMenu.tsx';
 
 const DEFAULT_BRANCH_CAP = 12;
@@ -29,6 +32,10 @@ type Props = {
   error: string | null;
   autoFollow: boolean;
   canGoBack: boolean;
+  searchQuery: string;
+  searchResult: RefFileSearchResult | null;
+  searchLoading: boolean;
+  searchError: string | null;
   statuses: Record<string, FileStatusEntry>;
   gitChanges: Record<string, GitFileChange>;
   workspaceRoot: string | null;
@@ -36,6 +43,8 @@ type Props = {
   onBack: () => void;
   onFocusFile: (relPath: string) => void;
   onOpenFile: (relPath: string) => void;
+  onSearchChange: (value: string) => void;
+  onSelectSearchResult: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
   onRevealInFolder?: (relPath: string) => void | Promise<unknown>;
 };
@@ -302,6 +311,10 @@ export function RefGraphView({
   error,
   autoFollow,
   canGoBack,
+  searchQuery,
+  searchResult,
+  searchLoading,
+  searchError,
   statuses,
   gitChanges,
   workspaceRoot,
@@ -309,17 +322,62 @@ export function RefGraphView({
   onBack,
   onFocusFile,
   onOpenFile,
+  onSearchChange,
+  onSelectSearchResult,
   onInspectInAgents,
   onRevealInFolder,
 }: Props) {
   const [showAllUsedBy, setShowAllUsedBy] = useState(false);
   const [showAllImports, setShowAllImports] = useState(false);
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const [activeResultIdx, setActiveResultIdx] = useState(0);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const listboxRef = useRef<HTMLDivElement | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     relPath: string;
   } | null>(null);
+
+  const trimmedQuery = searchQuery.trim();
+  const matchedSearch =
+    searchResult && searchResult.query === trimmedQuery && !searchError ? searchResult : null;
+
+  const formattedResults = useMemo(
+    () => formatRefSearchResults(matchedSearch?.matches ?? []),
+    [matchedSearch]
+  );
+
+  const isDropdownOpen = trimmedQuery.length > 0 && searchFocused;
+
+  useEffect(() => {
+    setActiveResultIdx(0);
+  }, [matchedSearch]);
+
+  useEffect(() => {
+    if (!isDropdownOpen || formattedResults.length === 0) return;
+    const optionEl = listboxRef.current?.querySelector<HTMLElement>(
+      `#ag-ref-search-opt-${activeResultIdx}`
+    );
+    optionEl?.scrollIntoView({ block: 'nearest' });
+  }, [activeResultIdx, isDropdownOpen, formattedResults.length]);
+
+  useEffect(() => {
+    if (!searchQuery.trim()) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        searchWrapRef.current &&
+        e.target instanceof Node &&
+        !searchWrapRef.current.contains(e.target)
+      ) {
+        setSearchFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    return () => document.removeEventListener('mousedown', onPointerDown, true);
+  }, [searchQuery]);
 
   useEffect(() => {
     setShowAllUsedBy(false);
@@ -536,18 +594,39 @@ export function RefGraphView({
     );
   };
 
-  if (!focusPath) {
-    return (
-      <div className="ag-empty-card">
-        <span>Select a file or wait for agent activity</span>
-        <span className="ag-empty-detail">
-          Reference branches trace full dependency chains from the focused source file.
-        </span>
-      </div>
-    );
-  }
+  const activeOptionId =
+    isDropdownOpen && formattedResults[activeResultIdx]
+      ? `ag-ref-search-opt-${activeResultIdx}`
+      : undefined;
 
-  const focusSplit = splitRelPath(focusPath);
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onSearchChange('');
+      setSearchFocused(false);
+      searchInputRef.current?.blur();
+      return;
+    }
+    if (formattedResults.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSearchFocused(true);
+      setActiveResultIdx((i) => (i + 1) % formattedResults.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSearchFocused(true);
+      setActiveResultIdx((i) => (i <= 0 ? formattedResults.length - 1 : i - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = formattedResults[activeResultIdx] ?? formattedResults[0];
+      if (target) {
+        onSelectSearchResult(target.relPath);
+        setSearchFocused(false);
+      }
+    }
+  };
+
+  const focusSplit = focusPath ? splitRelPath(focusPath) : null;
   const usedByDirectCount = matchedRefs?.usedBy.length ?? 0;
   const importsDirectCount = matchedRefs?.imports.length ?? 0;
   const totalChainNodes = incomingRows.length + outgoingRows.length;
@@ -584,14 +663,97 @@ export function RefGraphView({
                 : undefined
           }
         >
-          {loading
-            ? 'Tracing…'
-            : `${usedByDirectCount} in · ${importsDirectCount} out${
-                totalChainNodes > usedByDirectCount + importsDirectCount
-                  ? ` · ${totalChainNodes} chain`
-                  : ''
-              }`}
+          {!focusPath
+            ? 'No focus'
+            : loading
+              ? 'Tracing…'
+              : `${usedByDirectCount} in · ${importsDirectCount} out${
+                  totalChainNodes > usedByDirectCount + importsDirectCount
+                    ? ` · ${totalChainNodes} chain`
+                    : ''
+                }`}
         </span>
+      </div>
+
+      <div
+        ref={searchWrapRef}
+        className="ag-ref-search-wrap"
+        onFocus={() => setSearchFocused(true)}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setSearchFocused(false);
+          }
+        }}
+      >
+        <SearchBox
+          value={searchQuery}
+          onChange={(v) => {
+            onSearchChange(v);
+            setSearchFocused(true);
+          }}
+          placeholder="Find file in index..."
+          ariaLabel="Search indexed files for references"
+          inputRef={searchInputRef}
+          onKeyDown={handleSearchKeyDown}
+          role="combobox"
+          ariaAutocomplete="list"
+          ariaActiveDescendant={activeOptionId}
+          ariaExpanded={isDropdownOpen}
+          ariaControls="ag-ref-search-listbox"
+        />
+
+        {isDropdownOpen && (
+          <div
+            ref={listboxRef}
+            id="ag-ref-search-listbox"
+            className="ag-ref-search-results"
+            role="listbox"
+            aria-label="Matching indexed files"
+          >
+            {searchLoading && formattedResults.length === 0 && !searchError && (
+              <div className="ag-ref-search-meta">Searching index…</div>
+            )}
+            {searchError && (
+              <div className="ag-ref-search-meta is-error" role="alert">
+                {searchError}
+              </div>
+            )}
+            {!searchLoading && !searchError && matchedSearch && formattedResults.length === 0 && (
+              <div className="ag-ref-search-meta">No matching indexed files.</div>
+            )}
+            {formattedResults.map((item, idx) => (
+              <button
+                key={item.relPath}
+                id={`ag-ref-search-opt-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={idx === activeResultIdx}
+                data-active={idx === activeResultIdx}
+                className="ag-ref-search-item"
+                onMouseEnter={() => setActiveResultIdx(idx)}
+                onClick={() => {
+                  onSelectSearchResult(item.relPath);
+                  setSearchFocused(false);
+                }}
+                title={item.relPath}
+              >
+                <FileTypeIcon fileName={item.basename} />
+                <span className="ag-ref-search-name">{item.basename}</span>
+                {item.showPath && <span className="ag-ref-search-path">{item.dir}</span>}
+              </button>
+            ))}
+            {matchedSearch && matchedSearch.totalMatches > formattedResults.length && (
+              <div className="ag-ref-search-meta">
+                +{matchedSearch.totalMatches - formattedResults.length} more matches
+              </div>
+            )}
+            {matchedSearch?.truncated && (
+              <div className="ag-ref-search-meta">
+                Index capped at {matchedSearch.indexedFiles.toLocaleString()} files
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -600,83 +762,92 @@ export function RefGraphView({
         </div>
       )}
 
-      <div className="ag-ref-scroll">
-        {incomingRows.length > 0 && (
-          <div className="ag-ref-section">
-            <div className="ag-ref-section-label">
-              <span>USED BY ({usedByDirectCount} direct)</span>
-              {usedByDirectCount > DEFAULT_BRANCH_CAP && (
-                <button
-                  type="button"
-                  className="ag-ref-more-btn"
-                  onClick={() => setShowAllUsedBy((prev) => !prev)}
-                >
-                  {showAllUsedBy ? 'Show less' : `Show all (${usedByDirectCount})`}
-                </button>
-              )}
-            </div>
-            {incomingRows.map((row) => renderBranchRow(row, 'incoming'))}
-          </div>
-        )}
-
-        <div
-          className={`ag-ref-focus-row ${focusActiveState !== 'idle' ? `ag-state-${focusActiveState}` : ''}`}
-          tabIndex={0}
-          aria-label={`Focused file ${focusPath}`}
-          onDoubleClick={() => onOpenFile(focusPath)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              onOpenFile(focusPath);
-            }
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setContextMenu({ x: e.clientX, y: e.clientY, relPath: focusPath });
-          }}
-          title={`${focusPath} (Double-click or Enter to open in Orca)`}
-        >
-          <FocusRailSvg
-            maxLane={maxLane}
-            hasUsedBy={incomingRows.length > 0}
-            hasImports={outgoingRows.length > 0}
-            trunkColor={focusColor}
-          />
-          <FileTypeIcon
-            fileName={focusSplit.name}
-            isSecret={focusStatus?.isSecret}
-            activeState={focusActiveState}
-            isGuarded={focusStatus?.isGuarded}
-          />
-          <span className="ag-ref-name is-focus">{focusSplit.name}</span>
-          {focusSplit.dir && <span className="ag-ref-path">{focusSplit.dir}</span>}
-          {renderBadge(focusPath)}
+      {!focusPath || !focusSplit ? (
+        <div className="ag-empty-card">
+          <span>Select a file or search the index above</span>
+          <span className="ag-empty-detail">
+            Reference branches trace full dependency chains from the focused source file.
+          </span>
         </div>
-
-        {outgoingRows.length > 0 && (
-          <div className="ag-ref-section">
-            <div className="ag-ref-section-label">
-              <span>IMPORTS ({importsDirectCount} direct)</span>
-              {importsDirectCount > DEFAULT_BRANCH_CAP && (
-                <button
-                  type="button"
-                  className="ag-ref-more-btn"
-                  onClick={() => setShowAllImports((prev) => !prev)}
-                >
-                  {showAllImports ? 'Show less' : `Show all (${importsDirectCount})`}
-                </button>
-              )}
+      ) : (
+        <div className="ag-ref-scroll">
+          {incomingRows.length > 0 && (
+            <div className="ag-ref-section">
+              <div className="ag-ref-section-label">
+                <span>USED BY ({usedByDirectCount} direct)</span>
+                {usedByDirectCount > DEFAULT_BRANCH_CAP && (
+                  <button
+                    type="button"
+                    className="ag-ref-more-btn"
+                    onClick={() => setShowAllUsedBy((prev) => !prev)}
+                  >
+                    {showAllUsedBy ? 'Show less' : `Show all (${usedByDirectCount})`}
+                  </button>
+                )}
+              </div>
+              {incomingRows.map((row) => renderBranchRow(row, 'incoming'))}
             </div>
-            {outgoingRows.map((row) => renderBranchRow(row, 'outgoing'))}
-          </div>
-        )}
+          )}
 
-        {!loading && incomingRows.length === 0 && outgoingRows.length === 0 && (
-          <div className="ag-ref-empty-hint">
-            No code references detected for this file.
+          <div
+            className={`ag-ref-focus-row ${focusActiveState !== 'idle' ? `ag-state-${focusActiveState}` : ''}`}
+            tabIndex={0}
+            aria-label={`Focused file ${focusPath}`}
+            onDoubleClick={() => onOpenFile(focusPath)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                onOpenFile(focusPath);
+              }
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setContextMenu({ x: e.clientX, y: e.clientY, relPath: focusPath });
+            }}
+            title={`${focusPath} (Double-click or Enter to open in Orca)`}
+          >
+            <FocusRailSvg
+              maxLane={maxLane}
+              hasUsedBy={incomingRows.length > 0}
+              hasImports={outgoingRows.length > 0}
+              trunkColor={focusColor}
+            />
+            <FileTypeIcon
+              fileName={focusSplit.name}
+              isSecret={focusStatus?.isSecret}
+              activeState={focusActiveState}
+              isGuarded={focusStatus?.isGuarded}
+            />
+            <span className="ag-ref-name is-focus">{focusSplit.name}</span>
+            {focusSplit.dir && <span className="ag-ref-path">{focusSplit.dir}</span>}
+            {renderBadge(focusPath)}
           </div>
-        )}
-      </div>
+
+          {outgoingRows.length > 0 && (
+            <div className="ag-ref-section">
+              <div className="ag-ref-section-label">
+                <span>IMPORTS ({importsDirectCount} direct)</span>
+                {importsDirectCount > DEFAULT_BRANCH_CAP && (
+                  <button
+                    type="button"
+                    className="ag-ref-more-btn"
+                    onClick={() => setShowAllImports((prev) => !prev)}
+                  >
+                    {showAllImports ? 'Show less' : `Show all (${importsDirectCount})`}
+                  </button>
+                )}
+              </div>
+              {outgoingRows.map((row) => renderBranchRow(row, 'outgoing'))}
+            </div>
+          )}
+
+          {!loading && incomingRows.length === 0 && outgoingRows.length === 0 && (
+            <div className="ag-ref-empty-hint">
+              No code references detected for this file.
+            </div>
+          )}
+        </div>
+      )}
 
       {contextMenu && (
         <TreeContextMenu

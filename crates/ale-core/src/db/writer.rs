@@ -35,6 +35,7 @@ pub enum WriteCmd {
     Log(LogInput),
     Agent(AgentInput),
     Command(CommandInput),
+    ZeroSubscriptionCosts(std::collections::HashSet<String>),
     Flush(Sender<()>),
     Shutdown(Sender<()>),
 }
@@ -323,20 +324,29 @@ fn flush_batch(
                             .unwrap_or((0, 0, 0, 0, 0.0));
 
                         // Monotonic non-negative deltas prevent evicted-then-resumed agents or live-cum
-                        // watermark changes from subtracting previously billed usage.
+                        // watermark changes from subtracting previously billed usage, unless cost
+                        // was explicitly zeroed via subscription override.
                         let (d_in, d_out, d_cw, d_cr, d_cost, stored_in, stored_out, stored_cw, stored_cr, stored_cost) =
                             if is_live_cum {
+                                let (dc, sc) = if u.cost_usd_override == Some(0.0) && p_cost > 0.0 {
+                                    (-p_cost, 0.0)
+                                } else {
+                                    (
+                                        (cost_res.cost_usd - p_cost).max(0.0),
+                                        p_cost.max(cost_res.cost_usd),
+                                    )
+                                };
                                 (
                                     u.tokens_in.saturating_sub(p_in) as i64,
                                     u.tokens_out.saturating_sub(p_out) as i64,
                                     cw_total.saturating_sub(p_cw) as i64,
                                     u.cache_read.saturating_sub(p_cr) as i64,
-                                    (cost_res.cost_usd - p_cost).max(0.0),
+                                    dc,
                                     p_in.max(u.tokens_in),
                                     p_out.max(u.tokens_out),
                                     p_cw.max(cw_total),
                                     p_cr.max(u.cache_read),
-                                    p_cost.max(cost_res.cost_usd),
+                                    sc,
                                 )
                             } else {
                                 (
@@ -753,6 +763,60 @@ fn flush_batch(
                             &format!("{} {} {}", merged.command_line, merged.tool_summary, merged.output_preview),
                         );
                         search_docs_written = true;
+                    }
+                    WriteCmd::ZeroSubscriptionCosts(providers) => {
+                        if !providers.is_empty() {
+                            let matched: Vec<(String, AgentRow)> = agents
+                                .iter()
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .filter_map(|(k, v)| {
+                                    let row = decode_json::<AgentRow>(v.value())?;
+                                    if !row.provider.is_empty() && providers.contains(&row.provider) {
+                                        Some((k.value().to_string(), row))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+
+                            for (id, mut row) in matched {
+                                if row.cost_usd > 0.0 {
+                                    row.cost_usd = 0.0;
+                                    let _ = agents.insert(id.as_str(), encode_json(&row).as_slice());
+                                }
+                                let ukey = ("__agent__", id.as_str(), "live-cum");
+                                let existing_usage = usage_events
+                                    .get(ukey)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|g| decode_json::<UsageEventDoc>(g.value()));
+                                if let Some(mut doc) = existing_usage {
+                                    if doc.cost_usd > 0.0 {
+                                        let old_cost = doc.cost_usd;
+                                        doc.cost_usd = 0.0;
+                                        let _ = usage_events.insert(ukey, encode_json(&doc).as_slice());
+                                        let rkey = (
+                                            doc.day.as_str(),
+                                            row.project.as_str(),
+                                            row.model.as_str(),
+                                        );
+                                        if let Some(mut bucket) = rollups
+                                            .get(rkey)
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|g| decode_json::<RollupBucket>(g.value()))
+                                        {
+                                            bucket.cost_usd = (bucket.cost_usd - old_cost).max(0.0);
+                                            let _ = rollups.insert(rkey, encode_json(&bucket).as_slice());
+                                            *cache_dirty_from_usage = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     WriteCmd::Flush(_) | WriteCmd::Shutdown(_) => {}
                 }

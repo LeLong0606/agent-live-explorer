@@ -284,6 +284,45 @@ export function SettingsPopover({
           </div>
 
           <div className="ag-settings-section">
+            <div className="ag-settings-label">Subscription ($0 Cost) Providers</div>
+            <div className="ag-settings-pills">
+              {(
+                [
+                  { key: 'antigravity', label: 'Antigravity' },
+                  { key: 'codex', label: 'Codex' },
+                  { key: 'claude-code', label: 'Claude Code' },
+                ] as const
+              ).map((item) => {
+                const subList = settings.subscriptionProviders ?? ['antigravity', 'codex'];
+                const isSub = subList.includes(item.key);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`ag-btn ${isSub ? 'active' : ''}`}
+                    onClick={() => {
+                      const next = isSub
+                        ? subList.filter((p) => p !== item.key)
+                        : [...subList, item.key];
+                      void onUpdateSettings({ subscriptionProviders: next });
+                    }}
+                    title={
+                      isSub
+                        ? `${item.label}: Subscription plan ($0 API spend)`
+                        : `${item.label}: Billed at API token rates`
+                    }
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="ag-settings-hint">
+              Active = flat-rate plan ($0 cost); Inactive = pay-per-token API billing.
+            </div>
+          </div>
+
+          <div className="ag-settings-section">
             <div className="ag-settings-label">Long-Run Alert</div>
             <div className="ag-settings-pills">
               {[15, 20, 45].map((sec) => (

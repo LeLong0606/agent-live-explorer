@@ -3,7 +3,7 @@ pub mod file_state;
 pub mod path_utils;
 pub mod subagents;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -60,6 +60,8 @@ pub struct PluginSettings {
     pub data_dir: Option<String>,
     #[serde(default)]
     pub custom_model_rates: HashMap<String, CustomRateOverride>,
+    #[serde(default = "default_subscription_providers")]
+    pub subscription_providers: HashSet<String>,
     /// Local timezone offset in minutes east of UTC (e.g. 420 for UTC+7).
     #[serde(default)]
     pub tz_offset_minutes: i64,
@@ -67,6 +69,10 @@ pub struct PluginSettings {
 
 fn default_long_run() -> u64 {
     20
+}
+
+fn default_subscription_providers() -> HashSet<String> {
+    HashSet::from(["antigravity".to_string(), "codex".to_string()])
 }
 
 impl Default for PluginSettings {
@@ -87,6 +93,7 @@ impl Default for PluginSettings {
             custom_codex_path: None,
             data_dir: None,
             custom_model_rates: HashMap::new(),
+            subscription_providers: default_subscription_providers(),
             tz_offset_minutes: 0,
         }
     }
@@ -220,9 +227,15 @@ impl StateEngine {
     }
 
     pub fn update_settings(&mut self, settings: PluginSettings) {
+        let sub_changed = self.settings.subscription_providers != settings.subscription_providers;
         self.file_state.set_guarded_patterns(settings.guarded_paths.clone());
         self.subagents.set_custom_rates(settings.custom_model_rates.clone());
+        self.subagents.set_subscription_providers(settings.subscription_providers.clone());
         self.settings = settings;
+        if sub_changed {
+            self.dirty.agents = true;
+            self.db_dirty_agents = true;
+        }
     }
 
     pub fn ingest_event(&mut self, ev: &NormalizedToolEvent) {

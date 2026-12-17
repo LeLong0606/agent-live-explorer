@@ -151,6 +151,13 @@ impl DbHandle {
         self.send_cmd(WriteCmd::Command(input))
     }
 
+    pub fn zero_subscription_costs(
+        &self,
+        providers: std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        self.send_cmd(WriteCmd::ZeroSubscriptionCosts(providers))
+    }
+
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = bounded(1);
         if self.tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
@@ -1346,6 +1353,127 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|r| r["kind"] == "tool"));
         assert!(rows.iter().any(|r| r["kind"] == "status"));
+
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_subscription_costs_clears_agent_usage_and_rollups_preserving_paid_providers() {
+        let base = std::env::temp_dir().join(format!(
+            "ale-zero-sub-cost-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).expect("open");
+        let (today, _) = today_utc_strings();
+
+        // Pre-existing subscription provider rows with historical API-billed costs
+        db.upsert_agent(AgentInput {
+            id: "ag-agy-1".into(),
+            project: "projSub".into(),
+            session_id: "sessSub".into(),
+            parent_agent_id: None,
+            role: "Main".into(),
+            type_name: String::new(),
+            provider: "antigravity".into(),
+            model: "gemini-2.5-pro".into(),
+            color: "#111".into(),
+            is_main: true,
+            status: "idle".into(),
+            started_at: 1000,
+            updated_at: 2000,
+            turns: 1,
+            files_touched: 0,
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            cost_usd: 12.50,
+            last_thinking: String::new(),
+        })
+        .unwrap();
+        db.record_usage(UsageInput {
+            session_id: "sessSub".into(),
+            request_id: "ag-agy-1".into(),
+            message_id: "live-cum".into(),
+            project: "projSub".into(),
+            model: "gemini-2.5-pro".into(),
+            day: today.clone(),
+            ts: 2000,
+            tokens_in: 1000,
+            tokens_out: 500,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+            custom_rates: None,
+            cost_usd_override: Some(12.50),
+        })
+        .unwrap();
+
+        // Paid provider row that must remain billed
+        db.upsert_agent(AgentInput {
+            id: "ag-claude-1".into(),
+            project: "projSub".into(),
+            session_id: "sessSub".into(),
+            parent_agent_id: None,
+            role: "Claude".into(),
+            type_name: String::new(),
+            provider: "claude-code".into(),
+            model: "claude-sonnet-4".into(),
+            color: "#222".into(),
+            is_main: false,
+            status: "idle".into(),
+            started_at: 1000,
+            updated_at: 2100,
+            turns: 1,
+            files_touched: 0,
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            cost_usd: 8.89,
+            last_thinking: String::new(),
+        })
+        .unwrap();
+        db.record_usage(UsageInput {
+            session_id: "sessSub".into(),
+            request_id: "ag-claude-1".into(),
+            message_id: "live-cum".into(),
+            project: "projSub".into(),
+            model: "claude-sonnet-4".into(),
+            day: today.clone(),
+            ts: 2100,
+            tokens_in: 1000,
+            tokens_out: 500,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+            custom_rates: None,
+            cost_usd_override: Some(8.89),
+        })
+        .unwrap();
+
+        let before = db.query_summary_for_day(Some(&today));
+        assert!((before.today.cost_usd - 21.39).abs() < 1e-6);
+
+        let subs = std::collections::HashSet::from(["antigravity".to_string(), "codex".to_string()]);
+        db.zero_subscription_costs(subs).unwrap();
+
+        let after = db.query_summary_for_day(Some(&today));
+        assert!((after.today.cost_usd - 8.89).abs() < 1e-6, "today cost={}", after.today.cost_usd);
+        assert!((after.month.cost_usd - 8.89).abs() < 1e-6, "month cost={}", after.month.cost_usd);
+
+        let rows = db.query_agents(Some("projSub"), None, 10).unwrap();
+        let agy = rows.iter().find(|r| r.id == "ag-agy-1").unwrap();
+        let cld = rows.iter().find(|r| r.id == "ag-claude-1").unwrap();
+        assert_eq!(agy.cost_usd, 0.0);
+        assert!((cld.cost_usd - 8.89).abs() < 1e-6);
 
         drop(db);
         let _ = fs::remove_dir_all(&base);

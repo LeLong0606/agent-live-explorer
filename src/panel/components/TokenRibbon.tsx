@@ -105,12 +105,18 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
               ? 'ctx-high'
               : ''
           }`}
-          title={`Today: $${(usageSummary.today.costUsd ?? 0).toFixed(4)} · Month: $${(usageSummary.month.costUsd ?? 0).toFixed(4)}\nDB: ${usageSummary.dataDir ?? ''}`}
+          title={[
+            `Today: $${(usageSummary.today.costUsd ?? 0).toFixed(4)} · Month: $${(usageSummary.month.costUsd ?? 0).toFixed(4)}`,
+            (settings.subscriptionProviders?.length ?? 0) > 0
+              ? `Subscription ($0): ${settings.subscriptionProviders!.join(', ')}`
+              : 'All providers billed at API rates',
+            `DB: ${usageSummary.dataDir ?? ''}`,
+          ].join('\n')}
         >
           <span className="ag-metric-label">Cost</span>
           <span className="ag-metric-val">
             ${(usageSummary.today.costUsd ?? 0).toFixed(2)}
-            <span className="ag-metric-denom">/${(usageSummary.month.costUsd ?? 0).toFixed(2)}m</span>
+            <span className="ag-metric-denom">d / ${(usageSummary.month.costUsd ?? 0).toFixed(2)}m</span>
           </span>
         </div>
       )}
