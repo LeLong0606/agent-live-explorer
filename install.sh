@@ -38,6 +38,10 @@ while [[ $# -gt 0 ]]; do
     --uninstall) MODE_UNINSTALL=1 ;;
     --check-only) MODE_CHECK_ONLY=1 ;;
     --orca-path)
+      if [[ $# -lt 2 ]]; then
+        err "Missing value for --orca-path"
+        exit 1
+      fi
       shift
       CUSTOM_ORCA_PATH="${1:-}"
       ;;
@@ -45,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       CUSTOM_ORCA_PATH="${1#*=}"
       ;;
     --approve)
+      if [[ $# -lt 2 ]]; then
+        err "Missing value for --approve"
+        exit 1
+      fi
       shift
       EXPLICIT_APPROVE="${1:-}"
       ;;
@@ -74,7 +82,7 @@ fi
 USE_UNICODE=0
 if [[ "$USE_COLOR" -eq 1 ]]; then
   LOCALE_STR="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
-  if [[ "$LOCALE_STR" == *"UTF-8"* || "$LOCALE_STR" == *"utf8"* || "$(uname -s)" == "Darwin" ]]; then
+  if [[ "$LOCALE_STR" == *"UTF-8"* || "$LOCALE_STR" == *"utf8"* ]]; then
     USE_UNICODE=1
   fi
 fi
@@ -172,7 +180,7 @@ box_row_glyph() {
 box_kv() {
   local bcolor="$1" vcolor="$2" key="$3" val="$4"
   local kpad
-  printf -v kpad '%-9s : ' "$key"
+  printf -v kpad '%-10s : ' "$key"
   local inner_max=$(( BOX_W - 4 ))
   local val_max=$(( inner_max - ${#kpad} ))
   (( val_max < 10 )) && val_max=10
@@ -511,6 +519,9 @@ else
     cp "$REPO_DIR/package.json" "$STAGE_DIR/"
   fi
   cp -R "$REPO_DIR/dist" "$STAGE_DIR/dist"
+  if [[ -f "$STAGE_DIR/dist/bin/ale-core" ]]; then
+    chmod +x "$STAGE_DIR/dist/bin/ale-core" || true
+  fi
   if [[ -d "$REPO_DIR/bin" ]]; then
     cp -R "$REPO_DIR/bin" "$STAGE_DIR/bin"
     if [[ -f "$STAGE_DIR/bin/ale-core" ]]; then

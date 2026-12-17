@@ -106,6 +106,7 @@ pub struct DbLogEvent {
     pub rel_path: Option<String>,
     pub action: Option<String>,
     pub step_key: Option<String>,
+    pub tool_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -327,6 +328,7 @@ impl SubagentRegistry {
                 rel_path: None,
                 action: None,
                 step_key: self.latest_step_key.get(id).cloned(),
+                tool_id: None,
             });
         }
         let a = self.agents.get_mut(id).unwrap();
@@ -518,6 +520,7 @@ impl SubagentRegistry {
             rel_path: Some(rel_path.to_string()),
             action: Some(action.to_string()),
             step_key: self.latest_step_key.get(conv_id).cloned(),
+            tool_id: None,
         });
     }
 
@@ -563,6 +566,7 @@ impl SubagentRegistry {
             rel_path: None,
             action: None,
             step_key: self.latest_step_key.get(conv_id).cloned(),
+            tool_id: None,
         });
     }
 
@@ -600,6 +604,7 @@ impl SubagentRegistry {
             Some(d) if !d.is_empty() && d != "Running..." => format!("{short_title} ({d})"),
             _ => short_title.clone(),
         };
+        let tool_id_owned = tool_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
         self.push_db_log(DbLogEvent {
             timestamp: now_ms,
             agent_id: conv_id.to_string(),
@@ -614,19 +619,29 @@ impl SubagentRegistry {
             rel_path: None,
             action: None,
             step_key: self.latest_step_key.get(conv_id).cloned(),
+            tool_id: tool_id_owned,
         });
     }
 
     pub fn update_tool_detail(&mut self, tool_id: &str, detail: String) -> bool {
         let exact = format!("cmd-{tool_id}");
-        let prefix = format!("cmd-{tool_id}:");
+        let mut updated = false;
         for ev in self.timeline.iter_mut().rev() {
-            if ev.kind == "tool" && (ev.id == exact || ev.id.starts_with(&prefix)) {
-                ev.detail = Some(detail);
-                return true;
+            if ev.kind == "tool" && ev.id == exact {
+                ev.detail = Some(detail.clone());
+                updated = true;
+                break;
             }
         }
-        false
+        for log in self.pending_db_logs.iter_mut().rev() {
+            if log.kind == "tool" && log.tool_id.as_deref() == Some(tool_id) {
+                log.detail = Some(detail.clone());
+                log.full_payload = format!("{} ({detail})", log.title);
+                updated = true;
+                break;
+            }
+        }
+        updated
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,6 +689,7 @@ impl SubagentRegistry {
             rel_path: None,
             action: None,
             step_key: self.latest_step_key.get(conv_id).cloned(),
+            tool_id: None,
         });
     }
 
@@ -922,6 +938,7 @@ impl SubagentRegistry {
                 rel_path: None,
                 action: None,
                 step_key: None,
+                tool_id: None,
             });
         }
         if self.evict_idle(now_ms) {

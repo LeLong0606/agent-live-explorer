@@ -333,7 +333,7 @@ impl StateEngine {
         output: &str,
         ts: i64,
     ) {
-        let preview: String = output.chars().take(2048).collect();
+        let preview = crate::redact::redact_preview(output, 2048, true);
         let finished = self
             .commands
             .finish_commands_with_prefix(cmd_id, exit_code, &preview, ts);
@@ -351,6 +351,8 @@ impl StateEngine {
                 let exit_detail = format!("Exit {code} · {dur}");
                 self.subagents.update_tool_detail(&entry.id, exit_detail);
                 if code != 0 {
+                    self.dirty.agents = true;
+                    self.db_dirty_agents = true;
                     self.subagents.record_status_event(
                         &entry.agent_id,
                         &entry.provider,
@@ -610,5 +612,70 @@ mod stress_tests {
         assert!(statuses.iter().any(|s| s.title.contains("Subagent spawned: Reviewer")));
         assert!(statuses.iter().any(|s| s.title.contains("Turn idle")));
         assert_eq!(statuses.iter().filter(|s| s.title.contains("Turn idle")).count(), 1);
+    }
+
+    #[test]
+    fn command_finish_redacts_secrets_and_retains_tail() {
+        let mut st = StateEngine::default();
+        st.record_command_start(
+            "cid-sec".into(),
+            "main",
+            "codex",
+            Some("Codex CLI"),
+            None,
+            "curl https://example.com",
+            None,
+            10_000,
+        );
+        let head_noise = "X".repeat(2500);
+        let tail_secret = format!("{head_noise}\nBearer super_secret_token_999999\nExit code: 1");
+        st.record_command_finish("cid-sec", Some(1), &tail_secret, 10_500);
+
+        assert!(st.dirty.agents);
+        assert!(st.db_dirty_agents);
+        let cmds = st.commands.get_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(!cmds[0].output_preview.contains("super_secret_token_999999"));
+        assert!(cmds[0].output_preview.contains("Exit code: 1"));
+    }
+
+    #[test]
+    fn multi_command_exec_updates_both_timeline_and_pending_db_logs() {
+        let mut st = StateEngine::default();
+        st.record_command_start(
+            "exec1".into(),
+            "main",
+            "codex",
+            Some("Codex CLI"),
+            None,
+            "echo first",
+            Some("first"),
+            10_000,
+        );
+        st.record_command_start(
+            "exec1:1".into(),
+            "main",
+            "codex",
+            Some("Codex CLI"),
+            None,
+            "echo second",
+            Some("second"),
+            10_010,
+        );
+        st.record_command_finish("exec1", Some(0), "ok", 10_500);
+
+        let tl = st.subagents.get_timeline();
+        let tools: Vec<_> = tl.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert!(tools
+            .iter()
+            .all(|t| t.detail.as_deref().unwrap_or("").starts_with("Exit 0")));
+
+        let logs = st.subagents.drain_unpersisted_logs();
+        let tool_logs: Vec<_> = logs.iter().filter(|l| l.kind == "tool").collect();
+        assert_eq!(tool_logs.len(), 2);
+        assert!(tool_logs
+            .iter()
+            .all(|l| l.detail.as_deref().unwrap_or("").starts_with("Exit 0")));
     }
 }

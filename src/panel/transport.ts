@@ -2,6 +2,7 @@ import type {
   ActivityLogsPage,
   DeltaPanelEvent,
   DiffPayload,
+  FileRefsPayload,
   PluginSettings,
   TreeNode,
   TreeScanMeta,
@@ -15,6 +16,7 @@ export type TransportClient = {
   expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }>;
   expandDirs(dirs: string[]): Promise<{ dirs: Record<string, TreeNode[]>; error?: string }>;
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload>;
+  getFileRefs(relPath: string): Promise<FileRefsPayload>;
   revealMaskedFile(relPath: string): Promise<void>;
   clearCompletedCommands(): Promise<void>;
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
@@ -60,6 +62,10 @@ class OrcaTransport implements TransportClient {
 
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload> {
     return window.orca.plugin.request('getFileDiff', { relPath, mode });
+  }
+
+  getFileRefs(relPath: string): Promise<FileRefsPayload> {
+    return window.orca.plugin.request('getFileRefs', { relPath });
   }
 
   async revealMaskedFile(relPath: string): Promise<void> {

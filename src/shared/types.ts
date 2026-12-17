@@ -136,6 +136,7 @@ export type TreeNode = {
   children?: TreeNode[];
   /** For dirs: false until their children have been fetched from disk. */
   loaded?: boolean;
+  ignored?: boolean;
 };
 
 export type TreeScanMeta = {
@@ -176,11 +177,33 @@ export type DiffPayload = {
   error?: string;
 };
 
+export type GitStatusCode = 'M' | 'A' | 'D' | 'R' | 'U' | '!' | '?';
+
 export type GitFileChange = {
   relPath: string;
-  status: 'M' | 'A' | 'D' | '?';
+  status: GitStatusCode;
+  staged?: boolean;
+  unstaged?: boolean;
   added: number;
   removed: number;
+};
+
+export type RefTreeNode = {
+  relPath: string;
+  depth: number;
+  cycle: boolean;
+  children: RefTreeNode[];
+};
+
+export type FileRefsPayload = {
+  focus: string;
+  imports: string[];
+  usedBy: string[];
+  importTree?: RefTreeNode[];
+  usedByTree?: RefTreeNode[];
+  maxDepthReached?: boolean;
+  indexedFiles: number;
+  truncated: boolean;
 };
 
 export type ContextWarnMode = 'auto' | 'manual';
@@ -330,6 +353,10 @@ declare module 'orca' {
     getFileDiff: {
       input: { relPath: string; mode: 'focused' | 'full' };
       output: DiffPayload;
+    };
+    getFileRefs: {
+      input: { relPath: string };
+      output: FileRefsPayload;
     };
     revealMaskedFile: {
       input: { relPath: string };

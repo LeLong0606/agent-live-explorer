@@ -5,6 +5,19 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-17
+
+### Added
+- **Multi-hop `[Tree | Refs]` Dependency Branch Graph:** Added a `[Tree | Refs]` view toggle in the Files tab rendering a GitHub/GitLab-style multi-lane SVG metro branch rail (`Used by` -> Focus -> `Imports`, up to 8 hops / 120 nodes, circular `↻` markers, fold/expand toggles, Auto-follow + `← Back` navigation), powered by pure-Rust workspace reference indexing (`crates/ale-core/src/refs.rs`) supporting TS/JS (including `tsconfig.json` `baseUrl`/`paths` aliases and `.js` -> `.ts` ESM imports), Rust (`mod`, `use crate::`, `use super::`), Python, and CSS/SCSS.
+- **IDE-Grade Local Git File Statuses & `.gitignore` Dimming:** Upgraded `crates/ale-core/src/git.rs` to `gix::discover` for monorepo subdirectories/worktrees, added full status reporting (`M`, `A`, `D`, `R`, `U` untracked, `!` merge conflicts), staged/unstaged flags, capped/cached `+added/-removed` line diffs, priority folder dots, and real `.gitignore` / `.git/info/exclude` dimming in `crates/ale-core/src/tree.rs`.
+- **Double-Click & `Enter` to Open Files in Orca IDE:** Added `workspace:write` permission to `orca-plugin.json` for `editor.open`, separated single-click selection from double-click/`Enter` opening in `LiveFileTree`, added POSIX-relative fallback in `openInEditor`, and surfaced editor/revert errors cleanly in the UI.
+
+### Changed
+- **Cleaner Tree Indent Guides:** Removed the noisy vertical `ag-guide-flow` light-beam animation on unrelated sibling indent guides in Tree mode while keeping active-row shimmer, live badges, and folder dots intact.
+
+### Fixed
+- **Security, Stability & Installer Hardening:** Redacted secrets before preview truncation in command outputs and tool summaries, enforced strict Codex `WorkspaceAffinity::Match` on shared `/tmp` workdirs, fixed exact `tool_id` DB/timeline matching, normalized stale `"running"` restored commands, stopped `update_settings` from wiping active session cursors, wrapped loopback DB connections with an RAII `ConnGuard`, hardened `revert_file` / `openInEditor` / `revealInFolder` path containment, and hardened `scripts/install.ps1` and `install.sh` argument/stdin/Unicode handling.
+
 ## [0.10.1] - 2026-12-17
 
 ### Added

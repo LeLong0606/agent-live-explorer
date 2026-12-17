@@ -4,6 +4,7 @@ import type {
   FileActivityState,
   FileStatusEntry,
   GitFileChange,
+  GitStatusCode,
   TreeNode,
   TreeScanMeta,
 } from '../../shared/types.ts';
@@ -22,6 +23,7 @@ type Props = {
   workspaceRoot: string | null;
   autoExpandActiveFolders?: boolean;
   onSelectFile: (relPath: string) => void;
+  onOpenFile?: (relPath: string) => void;
   onInspectInAgents?: (relPath: string) => void;
   guardedPaths?: string[];
   onToggleGuard?: (pattern: string) => void;
@@ -70,6 +72,44 @@ function isMutedFileName(name: string): boolean {
   return name.startsWith('.') || name.endsWith('.lock') || name === 'package-lock.json';
 }
 
+const GIT_PRIORITY: Record<GitStatusCode, number> = {
+  '!': 6,
+  D: 5,
+  R: 4,
+  M: 3,
+  A: 2,
+  U: 1,
+  '?': 1,
+};
+
+function gitStatusKey(status: GitStatusCode): string {
+  if (status === '!') return 'conflict';
+  if (status === '?') return 'U';
+  return status;
+}
+
+function gitStatusLabel(change: GitFileChange): string {
+  const base =
+    change.status === '!'
+      ? 'Merge Conflict'
+      : change.status === 'M'
+        ? 'Modified'
+        : change.status === 'A'
+          ? 'Added (Staged)'
+          : change.status === 'D'
+            ? 'Deleted'
+            : change.status === 'R'
+              ? 'Renamed'
+              : 'Untracked';
+  if (change.staged && change.unstaged && change.status !== '!') {
+    return `${base} (Staged & Unstaged)`;
+  }
+  if (change.staged && change.status !== 'A') {
+    return `${base} (Staged)`;
+  }
+  return base;
+}
+
 export function LiveFileTree({
   tree,
   treeMeta = null,
@@ -81,6 +121,7 @@ export function LiveFileTree({
   workspaceRoot,
   autoExpandActiveFolders = true,
   onSelectFile,
+  onOpenFile,
   onInspectInAgents,
   guardedPaths = [],
   onToggleGuard,
@@ -185,16 +226,20 @@ export function LiveFileTree({
     [gitChanges]
   );
 
-  const gitChangedDirs = useMemo(() => {
-    const dirs = new Set<string>();
-    for (const relPath of changedPaths) {
-      const parts = relPath.split('/');
+  const gitDirStatusMap = useMemo(() => {
+    const dirs = new Map<string, GitStatusCode>();
+    for (const change of Object.values(gitChanges)) {
+      const parts = change.relPath.split('/');
       for (let i = 1; i < parts.length; i += 1) {
-        dirs.add(parts.slice(0, i).join('/'));
+        const dirPath = parts.slice(0, i).join('/');
+        const prev = dirs.get(dirPath);
+        if (!prev || GIT_PRIORITY[change.status] > GIT_PRIORITY[prev]) {
+          dirs.set(dirPath, change.status);
+        }
       }
     }
     return dirs;
-  }, [changedPaths]);
+  }, [gitChanges]);
 
   const handleCopyAllChanged = async (absolute: boolean) => {
     if (changedPaths.length === 0) return;
@@ -261,6 +306,10 @@ export function LiveFileTree({
   }, [tree, expandedDirs, query, onlyChanged, gitChanges, statuses]);
 
   const pendingExpandRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setFocusedIndex((prev) => (rows.length === 0 ? 0 : Math.min(prev, rows.length - 1)));
+  }, [rows.length]);
 
   // Lazy-load children for expanded directories the worker has not read yet.
   // When onExpandDirs is provided, batch all missing ancestors of deep active files in 1 IPC call.
@@ -403,7 +452,7 @@ export function LiveFileTree({
         kind: 'item',
         id: 'open',
         label: 'Open in Orca',
-        onSelect: () => onSelectFile(node.relPath),
+        onSelect: () => (onOpenFile ?? onSelectFile)(node.relPath),
       });
       if (onInspectInAgents) {
         nav.push({
@@ -456,7 +505,15 @@ export function LiveFileTree({
         onSelect: () => onToggleGuard(pattern),
       });
     }
-    if (!isDir && onRevertFile && gitChanges[node.relPath]) {
+    const gitEntry = !isDir ? gitChanges[node.relPath] : undefined;
+    if (
+      !isDir &&
+      onRevertFile &&
+      gitEntry &&
+      gitEntry.unstaged !== false &&
+      gitEntry.status !== 'U' &&
+      gitEntry.status !== '?'
+    ) {
       tools.push({
         kind: 'item',
         id: 'revert',
@@ -477,6 +534,7 @@ export function LiveFileTree({
   };
 
   const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target instanceof HTMLElement && e.target.closest('button, input')) return;
     if (rows.length === 0) return;
     const current = rows[focusedIndex] ?? rows[0];
     if (!current) return;
@@ -497,7 +555,11 @@ export function LiveFileTree({
     } else if (e.key === 'ArrowLeft' && current.node.kind === 'dir' && current.isExpanded) {
       e.preventDefault();
       toggleDir(current.node.relPath);
-    } else if (e.key === 'Enter' || e.key === ' ') {
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (current.node.kind === 'dir') toggleDir(current.node.relPath);
+      else (onOpenFile ?? onSelectFile)(current.node.relPath);
+    } else if (e.key === ' ') {
       e.preventDefault();
       if (current.node.kind === 'dir') toggleDir(current.node.relPath);
       else onSelectFile(current.node.relPath);
@@ -682,6 +744,7 @@ export function LiveFileTree({
         className="ag-tree-container"
         role="tree"
         aria-label="Workspace files"
+        aria-activedescendant={rows.length > 0 ? `ag-tree-row-${focusedIndex}` : undefined}
         tabIndex={0}
         onWheel={() => {
           userScrolledUntilRef.current = Date.now() + 3000;
@@ -703,13 +766,22 @@ export function LiveFileTree({
             if (!row) return null;
             const { node, isExpanded, ancestorPaths } = row;
             const status = node.kind === 'file' ? statuses[node.relPath] : undefined;
+            const gitEntry = node.kind === 'file' ? gitChanges[node.relPath] : undefined;
+            const gitKey = gitEntry ? gitStatusKey(gitEntry.status) : '';
+            const dirGitStatus = node.kind === 'dir' ? gitDirStatusMap.get(node.relPath) : undefined;
             const ancestorInfo =
               node.kind === 'dir' ? ancestorStateMap.get(node.relPath) : undefined;
 
             const activeState = status?.state ?? 'idle';
             const isWriting = activeState === 'writing' || activeState === 'creating';
             const isReading = activeState === 'reading';
-            const isMuted = node.kind === 'file' && activeState === 'idle' && isMutedFileName(node.name);
+            const isIgnored = Boolean(node.ignored);
+            const isMuted =
+              node.kind === 'file' &&
+              !isIgnored &&
+              !gitEntry &&
+              activeState === 'idle' &&
+              isMutedFileName(node.name);
             const stateClass =
               activeState !== 'idle'
                 ? status?.isGuarded
@@ -720,12 +792,15 @@ export function LiveFileTree({
             return (
               <div
                 key={node.relPath}
+                id={`ag-tree-row-${vItem.index}`}
                 role="treeitem"
                 aria-expanded={node.kind === 'dir' ? isExpanded : undefined}
                 aria-selected={selectedPath === node.relPath}
                 className={`ag-tree-row ${
                   node.kind === 'dir' ? 'is-dir' : 'is-file'
-                } ${isMuted ? 'is-muted' : ''} ${stateClass} ${
+                } ${isIgnored ? 'is-ignored' : ''} ${isMuted ? 'is-muted' : ''} ${
+                  gitKey ? `ag-git-row-${gitKey}` : ''
+                } ${stateClass} ${
                   selectedPath === node.relPath ? 'selected' : ''
                 } ${focusedIndex === vItem.index ? 'focused' : ''}`}
                 style={{
@@ -739,12 +814,23 @@ export function LiveFileTree({
                   if (node.kind === 'dir') toggleDir(node.relPath);
                   else onSelectFile(node.relPath);
                 }}
+                onDoubleClick={() => {
+                  if (node.kind === 'file') {
+                    (onOpenFile ?? onSelectFile)(node.relPath);
+                  }
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setFocusedIndex(vItem.index);
                   setContextMenu({ x: e.clientX, y: e.clientY, node });
                 }}
-                title={node.relPath}
+                title={
+                  gitEntry
+                    ? `${node.relPath} — ${gitStatusLabel(gitEntry)}`
+                    : isIgnored
+                      ? `${node.relPath} (gitignored)`
+                      : node.relPath
+                }
               >
                 <div className="ag-indent-guides" aria-hidden="true">
                   {ancestorPaths.map((ancPath) => (
@@ -779,9 +865,9 @@ export function LiveFileTree({
                       />
                     ) : (
                       !isExpanded &&
-                      gitChangedDirs.has(node.relPath) && (
+                      dirGitStatus && (
                         <span
-                          className="ag-dot git-changed"
+                          className={`ag-dot git-changed git-${gitStatusKey(dirGitStatus)}`}
                           title="Contains Git changes"
                         />
                       )
@@ -793,6 +879,7 @@ export function LiveFileTree({
                         e.stopPropagation();
                         void handleCopyPath(node.relPath, e.shiftKey);
                       }}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       title="Copy Relative Path (Shift+Click: Absolute)"
                       aria-label={`Copy path for ${node.name}`}
                     >
@@ -837,16 +924,19 @@ export function LiveFileTree({
                         </span>
                       </span>
                     ) : (
-                      gitChanges[node.relPath] && (
-                        <span className="ag-git-stat-group">
-                          {gitChanges[node.relPath].added > 0 && (
-                            <span className="ag-git-add">+{gitChanges[node.relPath].added}</span>
+                      gitEntry && (
+                        <span className="ag-git-stat-group" title={gitStatusLabel(gitEntry)}>
+                          {gitEntry.added > 0 && (
+                            <span className="ag-git-add">+{gitEntry.added}</span>
                           )}
-                          {gitChanges[node.relPath].removed > 0 && (
-                            <span className="ag-git-del">-{gitChanges[node.relPath].removed}</span>
+                          {gitEntry.removed > 0 && (
+                            <span className="ag-git-del">-{gitEntry.removed}</span>
                           )}
-                          <span className={`ag-tree-status git-${gitChanges[node.relPath].status}`}>
-                            {gitChanges[node.relPath].status}
+                          {gitEntry.staged && gitEntry.unstaged && gitEntry.status !== '!' && (
+                            <span className="ag-git-staged-dot" aria-hidden="true" />
+                          )}
+                          <span className={`ag-tree-status git-${gitKey}`}>
+                            {gitEntry.status === '?' ? 'U' : gitEntry.status}
                           </span>
                         </span>
                       )
@@ -858,6 +948,7 @@ export function LiveFileTree({
                         e.stopPropagation();
                         void handleCopyPath(node.relPath, e.shiftKey);
                       }}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       title="Copy Relative Path (Shift+Click: Absolute)"
                       aria-label={`Copy path for ${node.name}`}
                     >

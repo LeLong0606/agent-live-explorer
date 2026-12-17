@@ -11,6 +11,7 @@ import {
   type AgentInfo,
   type DeltaPanelEvent,
   type DiffPayload,
+  type FileRefsPayload,
   type GitFileChange,
   type PluginSettings,
   type TokenMetrics,
@@ -77,6 +78,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const coreReady = await coreClient.start();
   let activeDataDir = settings.dataDir?.trim() || defaultDataDir();
   let initializedDataDir: string | null = null;
+  let coreSynced = false;
   const statusBar = new StatusBarUpdater(orca);
   const notifier = new SmartNotifier(orca);
   statusBar.updateSettings(settings);
@@ -84,8 +86,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const syncCoreContext = async () => {
     if (!coreClient.isReady()) return;
-    coreEpoch = 0;
-    coreLastSeq = 0;
     try {
       if (initializedDataDir !== activeDataDir) {
         await coreClient.request('db_init', { dataDir: activeDataDir });
@@ -102,6 +102,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       });
       coreEpoch = res?.epoch ?? coreEpoch;
       coreLastSeq = res?.seq ?? 0;
+      coreSynced = true;
       if (workspaceRoot) {
         await coreClient.request('watch', { root: workspaceRoot });
       }
@@ -112,6 +113,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   coreClient.setOnRestart(async () => {
     initializedDataDir = null;
+    coreSynced = false;
     await syncCoreContext();
   });
 
@@ -201,12 +203,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           workspaceId = pick?.id ?? null;
           workspaceName = pick?.name ?? (nextRoot ? path.basename(nextRoot) : null);
           branch = pick?.branch ?? null;
-          if (nextRoot !== workspaceRoot) {
+          const rootChanged = nextRoot !== workspaceRoot;
+          if (rootChanged || !coreSynced) {
             workspaceRoot = nextRoot;
             await syncCoreContext();
-            await Promise.all([refreshTree(), refreshGit()]);
-            const snap = await buildSnapshot();
-            orca.panels.post('workspace:switched', snap);
+            if (rootChanged) {
+              await Promise.all([refreshTree(), refreshGit()]);
+              const snap = await buildSnapshot();
+              orca.panels.post('workspace:switched', snap);
+            }
           }
         } catch (err) {
           orca.log(`[agent-live-explorer] Workspace resolve failed: ${String(err)}`);
@@ -405,6 +410,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }),
     orca.panels.handle('revealMaskedFile', () => ({ ok: true })),
+    orca.panels.handle('getFileRefs', async (input) => {
+      if (!workspaceRoot || !coreClient.isReady()) {
+        return {
+          focus: input.relPath,
+          imports: [],
+          usedBy: [],
+          importTree: [],
+          usedByTree: [],
+          maxDepthReached: false,
+          indexedFiles: 0,
+          truncated: false,
+        };
+      }
+      return await coreClient.request<FileRefsPayload>('get_file_refs', {
+        root: workspaceRoot,
+        rel: input.relPath,
+      });
+    }),
     orca.panels.handle('updateSettings', async (partial) => {
       settings = {
         ...settings,
@@ -435,11 +458,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
     orca.panels.handle('openInEditor', async (input) => {
       if (!workspaceRoot) return { opened: false, error: 'No workspace' };
+      const rawPath = (input.path || '').trim();
+      if (!rawPath) return { opened: false, error: 'Missing path' };
+      const abs = path.resolve(workspaceRoot, rawPath);
+      const rel = path.relative(workspaceRoot, abs);
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return { opened: false, error: 'Outside workspace' };
+      }
       try {
-        const target = path.isAbsolute(input.path) ? input.path : path.join(workspaceRoot, input.path);
-        await orca.host.call('editor.open', { path: target, workspaceId: workspaceId ?? undefined });
+        await orca.host.call('editor.open', { path: abs, workspaceId: workspaceId ?? undefined });
         return { opened: true };
       } catch (err) {
+        if (workspaceId && rel) {
+          try {
+            const relPosix = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+            await orca.host.call('editor.open', { path: relPosix, workspaceId });
+            return { opened: true };
+          } catch (retryErr) {
+            return {
+              opened: false,
+              error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+            };
+          }
+        }
         return { opened: false, error: err instanceof Error ? err.message : String(err) };
       }
     }),
@@ -450,7 +491,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           workspaceRoot,
           relPath: input.path,
         });
-        if (res.reverted) void refreshGit();
+        if (res.reverted) {
+          await refreshGit();
+          orca.panels.post('state:delta', { gitChanges } as unknown as DeltaPanelEvent);
+        }
         return res;
       } catch (err) {
         return { reverted: false, error: err instanceof Error ? err.message : String(err) };
@@ -458,9 +502,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
     orca.panels.handle('revealInFolder', async (input) => {
       if (!workspaceRoot) return { ok: false, error: 'No workspace' };
-      const abs = path.resolve(workspaceRoot, input.path || '');
+      const rawPath = (input.path || '').trim();
+      if (!rawPath) return { ok: false, error: 'Missing path' };
+      const abs = path.resolve(workspaceRoot, rawPath);
       const rel = path.relative(workspaceRoot, abs);
-      if (rel.startsWith('..') || path.isAbsolute(rel)) return { ok: false, error: 'Outside workspace' };
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return { ok: false, error: 'Outside workspace' };
+      }
       try {
         let child;
         if (process.platform === 'win32') {

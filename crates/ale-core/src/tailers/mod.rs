@@ -142,7 +142,8 @@ pub fn extract_tool_summary_from_map(
         if clean.is_empty() {
             None
         } else {
-            Some(clean.chars().take(160).collect())
+            let redacted = crate::redact::redact_preview(clean, 160, false);
+            if redacted.is_empty() { None } else { Some(redacted) }
         }
     };
     if let (Some(role), Some(tn)) = (get_str("Role"), get_str("TypeName")) {
@@ -470,5 +471,22 @@ impl TailerHandle {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_tool_summary_redacts_url_credentials_past_160_chars() {
+        let mut map = serde_json::Map::new();
+        let long_pad = "a".repeat(165);
+        map.insert(
+            "url".into(),
+            serde_json::Value::String(format!("https://alice:secretpass123@{long_pad}.example.com/path")),
+        );
+        let sum = extract_tool_summary_from_map(&map).unwrap();
+        assert!(!sum.contains("secretpass123"));
     }
 }

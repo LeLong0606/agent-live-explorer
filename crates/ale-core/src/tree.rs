@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 use serde::Serialize;
 
@@ -32,6 +33,62 @@ pub struct TreeNode {
     pub children: Option<Vec<TreeNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loaded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<bool>,
+}
+
+fn build_gitignore_chain(root: &Path, target: &Path) -> Vec<Gitignore> {
+    let base = crate::git::discover_work_dir(root)
+        .and_then(|wd| wd.canonicalize().ok())
+        .or_else(|| root.canonicalize().ok())
+        .unwrap_or_else(|| root.to_path_buf());
+
+    let mut dirs = Vec::new();
+    if let Ok(rel) = target.strip_prefix(&base) {
+        let mut cur = base.clone();
+        dirs.push(cur.clone());
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur = cur.join(seg);
+                dirs.push(cur.clone());
+            }
+        }
+    } else {
+        dirs.push(target.to_path_buf());
+    }
+
+    let mut matchers = Vec::new();
+    let exclude_path = base.join(".git/info/exclude");
+    if exclude_path.is_file() {
+        let mut b = GitignoreBuilder::new(&base);
+        b.add(&exclude_path);
+        if let Ok(gi) = b.build() {
+            matchers.push(gi);
+        }
+    }
+    for dir in dirs {
+        let gi_path = dir.join(".gitignore");
+        if gi_path.is_file() {
+            let mut b = GitignoreBuilder::new(&dir);
+            b.add(&gi_path);
+            if let Ok(gi) = b.build() {
+                matchers.push(gi);
+            }
+        }
+    }
+    matchers
+}
+
+fn is_path_gitignored(matchers: &[Gitignore], abs_path: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for gi in matchers {
+        match gi.matched_path_or_any_parents(abs_path, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
+        }
+    }
+    ignored
 }
 
 pub fn resolve_inside_root(root: &Path, rel: &str) -> Result<(PathBuf, String), String> {
@@ -57,16 +114,17 @@ pub fn resolve_inside_root(root: &Path, rel: &str) -> Result<(PathBuf, String), 
 pub fn read_dir_one_level(root: &Path, rel: &str) -> Result<Vec<TreeNode>, String> {
     let (target, normalized) = resolve_inside_root(root, rel)?;
     let depth = if normalized.is_empty() { 0 } else { normalized.split('/').count() };
+    let matchers = build_gitignore_chain(root, &target);
 
     let mut builder = WalkBuilder::new(&target);
     builder
         .max_depth(Some(1))
         .hidden(false)
         .follow_links(false)
-        .git_ignore(true)
+        .git_ignore(false)
         .git_global(false)
-        .git_exclude(true)
-        .parents(true)
+        .git_exclude(false)
+        .parents(false)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             entry.depth() == 0 || !is_ignored_name(&name)
@@ -97,6 +155,11 @@ pub fn read_dir_one_level(root: &Path, rel: &str) -> Result<Vec<TreeNode>, Strin
         } else {
             format!("{normalized}/{name}")
         };
+        let ignored = if !matchers.is_empty() && is_path_gitignored(&matchers, entry.path(), ft.is_dir()) {
+            Some(true)
+        } else {
+            None
+        };
         if ft.is_dir() {
             nodes.push(TreeNode {
                 name,
@@ -105,6 +168,7 @@ pub fn read_dir_one_level(root: &Path, rel: &str) -> Result<Vec<TreeNode>, Strin
                 depth,
                 children: Some(Vec::new()),
                 loaded: Some(false),
+                ignored,
             });
         } else if ft.is_file() {
             nodes.push(TreeNode {
@@ -114,6 +178,7 @@ pub fn read_dir_one_level(root: &Path, rel: &str) -> Result<Vec<TreeNode>, Strin
                 depth,
                 children: None,
                 loaded: None,
+                ignored,
             });
         }
     }
@@ -160,14 +225,28 @@ mod tests {
         fs::create_dir_all(dir.join("src/sub")).unwrap();
         fs::write(dir.join("src/a.ts"), "").unwrap();
         fs::write(dir.join("README.md"), "").unwrap();
+        fs::write(dir.join(".gitignore"), ".env.local\n*.log\n").unwrap();
+        fs::write(dir.join(".env.local"), "SECRET=1\n").unwrap();
+        fs::write(dir.join("src/debug.log"), "trace\n").unwrap();
 
         let top = read_dir_one_level(&dir, "").unwrap();
         let names: Vec<_> = top.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, vec!["src", "README.md"]);
+        assert!(names.contains(&".env.local"));
+        assert!(names.contains(&"src"));
+        assert!(names.contains(&"README.md"));
+        assert!(!names.contains(&"node_modules"));
+
+        let env_node = top.iter().find(|n| n.name == ".env.local").unwrap();
+        assert_eq!(env_node.ignored, Some(true));
+        let readme_node = top.iter().find(|n| n.name == "README.md").unwrap();
+        assert_eq!(readme_node.ignored, None);
+
         assert!(read_dir_one_level(&dir, "../").is_err());
 
         let batch = read_dirs(&dir, &["src".into(), "src\\sub".into(), "../bad".into()]).unwrap();
-        assert_eq!(batch.get("src").map(|v| v.len()), Some(2));
+        let src_nodes = batch.get("src").unwrap();
+        let log_node = src_nodes.iter().find(|n| n.name == "debug.log").unwrap();
+        assert_eq!(log_node.ignored, Some(true));
         assert!(batch.contains_key("src/sub"));
         assert!(!batch.contains_key("../bad"));
 

@@ -158,6 +158,20 @@ impl CommandStore {
             if self.commands.contains_key(&r.id) {
                 continue;
             }
+            let norm_status = if r.status == "running" {
+                if r.exit_code.unwrap_or(0) == 0 {
+                    "done".to_string()
+                } else {
+                    "error".to_string()
+                }
+            } else {
+                r.status
+            };
+            let norm_finished = if norm_status == "running" {
+                r.finished_at
+            } else {
+                r.finished_at.or(Some(r.started_at))
+            };
             self.commands.insert(
                 r.id.clone(),
                 CommandWindowEntry {
@@ -174,11 +188,11 @@ impl CommandStore {
                     provider: r.provider,
                     command_line: r.command_line,
                     tool_summary: r.tool_summary,
-                    status: r.status,
+                    status: norm_status,
                     exit_code: r.exit_code,
                     output_preview: r.output_preview,
                     started_at: r.started_at,
-                    finished_at: r.finished_at,
+                    finished_at: norm_finished,
                 },
             );
         }
@@ -220,5 +234,30 @@ mod tests {
         let drained = store.drain_unpersisted_commands();
         assert_eq!(drained.len(), 100);
         assert!(store.drain_unpersisted_commands().is_empty());
+    }
+
+    #[test]
+    fn hydrate_restored_normalizes_stale_running_commands() {
+        let mut store = CommandStore::default();
+        store.hydrate_restored(vec![CommandRow {
+            id: "old-run-1".into(),
+            session_id: "sess-1".into(),
+            agent_id: "ag-1".into(),
+            project: "proj".into(),
+            provider: "codex".into(),
+            command_line: "npm test".into(),
+            tool_summary: "npm test".into(),
+            status: "running".into(),
+            exit_code: None,
+            output_preview: String::new(),
+            started_at: 1000,
+            finished_at: None,
+        }]);
+        let list = store.get_commands();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, "done");
+        assert_eq!(list[0].finished_at, Some(1000));
+        assert!(store.clear_completed());
+        assert!(store.get_commands().is_empty());
     }
 }

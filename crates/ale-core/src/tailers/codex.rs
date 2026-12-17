@@ -650,10 +650,12 @@ impl CodexTailer {
             let Some(p) = payload else { return };
             let ptype = p.get("type").and_then(|x| x.as_str()).unwrap_or("");
             if matches!(ptype, "function_call_output" | "custom_tool_call_output") {
-                if let Some(cid) = p.get("call_id").and_then(|x| x.as_str()) {
-                    let out_str = p.get("output").and_then(|x| x.as_str()).unwrap_or("");
-                    let exit_code = super::parse_command_exit_code(out_str).or(Some(0));
-                    state.record_command_finish(cid, exit_code, out_str, ts);
+                if cursor.affinity == WorkspaceAffinity::Match {
+                    if let Some(cid) = p.get("call_id").and_then(|x| x.as_str()) {
+                        let out_str = p.get("output").and_then(|x| x.as_str()).unwrap_or("");
+                        let exit_code = super::parse_command_exit_code(out_str).or(Some(0));
+                        state.record_command_finish(cid, exit_code, out_str, ts);
+                    }
                 }
                 return;
             }
@@ -740,7 +742,8 @@ impl CodexTailer {
                         } else if !is_shared_system_path(wd) {
                             continue;
                         }
-                    } else if cursor.affinity != WorkspaceAffinity::Match {
+                    }
+                    if cursor.affinity != WorkspaceAffinity::Match {
                         continue;
                     }
                     let cid = call_id_opt
@@ -832,7 +835,8 @@ impl CodexTailer {
                     } else if !is_shared_system_path(wd) {
                         return;
                     }
-                } else if cursor.affinity != WorkspaceAffinity::Match {
+                }
+                if cursor.affinity != WorkspaceAffinity::Match {
                     return;
                 }
                 let cmd_str = parsed_args
@@ -956,6 +960,50 @@ mod tests {
         let found = collect_session_files(&root, future_cutoff);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, rollout);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_session_with_shared_tmp_workdir_does_not_leak_commands() {
+        let root = std::env::temp_dir().join(format!("ale-codex-shared-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let active_ws = root.join("active-repo");
+        let other_ws = root.join("other-repo");
+        let sessions = root.join("sessions");
+        let (y, m, d) = utc_ymd_parts(now_ms());
+        let day_dir = sessions.join(y).join(m).join(d);
+        fs::create_dir_all(&active_ws).unwrap();
+        fs::create_dir_all(&other_ws).unwrap();
+        fs::create_dir_all(&day_dir).unwrap();
+
+        let rollout = day_dir.join("rollout-foreign.jsonl");
+        let l1 = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": "foreign-1", "cwd": other_ws.to_string_lossy() }
+        });
+        let tmp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let l2 = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "foreign-call-1",
+                "arguments": serde_json::json!({
+                    "cmd": "echo leak-probe",
+                    "workdir": tmp_dir
+                }).to_string()
+            }
+        });
+        fs::write(&rollout, format!("{l1}\n{l2}\n")).unwrap();
+
+        let mut tailer = CodexTailer::new(Some(sessions));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(active_ws.to_string_lossy().into_owned());
+        tailer.hydrate(&mut state);
+        tailer.poll(&mut state);
+
+        assert!(state.commands.get_commands().is_empty());
+        assert!(state.subagents.get_agents().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

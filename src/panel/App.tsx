@@ -5,6 +5,7 @@ import {
   type AgentInfo,
   type CommandWindowEntry,
   type DeltaPanelEvent,
+  type FileRefsPayload,
   type FileStatusEntry,
   type GitFileChange,
   type PluginSettings,
@@ -20,6 +21,7 @@ import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { ConversationSwitcher } from './components/ConversationSwitcher.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
+import { RefGraphView } from './components/RefGraphView.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
@@ -111,6 +113,14 @@ export function App() {
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
+  const [editorNotice, setEditorNotice] = useState<string | null>(null);
+  const [filesViewMode, setFilesViewMode] = useState<'tree' | 'refs'>('tree');
+  const [refAutoFollow, setRefAutoFollow] = useState<boolean>(true);
+  const [refFocusPath, setRefFocusPath] = useState<string | null>(null);
+  const [refHistory, setRefHistory] = useState<string[]>([]);
+  const [fileRefs, setFileRefs] = useState<FileRefsPayload | null>(null);
+  const [refsLoading, setRefsLoading] = useState<boolean>(false);
+  const [refsError, setRefsError] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
@@ -581,10 +591,119 @@ export function App() {
     [transport]
   );
 
-  const handleOpenFile = (relPath: string) => {
-    setSelectedPath(relPath);
-    void transport.openInEditor(relPath);
-  };
+  const handleOpenFile = useCallback(
+    async (relPath: string) => {
+      setSelectedPath(relPath);
+      try {
+        const res = await transport.openInEditor(relPath);
+        if (!res.opened) {
+          setEditorNotice(res.error ?? `Unable to open ${relPath} in Orca editor.`);
+        } else {
+          setEditorNotice(null);
+        }
+      } catch (err) {
+        setEditorNotice(err instanceof Error ? err.message : `Unable to open ${relPath} in Orca editor.`);
+      }
+    },
+    [transport]
+  );
+
+  useEffect(() => {
+    if (!editorNotice) return;
+    const timer = setTimeout(() => setEditorNotice(null), 5000);
+    return () => clearTimeout(timer);
+  }, [editorNotice]);
+
+  useEffect(() => {
+    setRefFocusPath(null);
+    setRefHistory([]);
+    setFileRefs(null);
+    setRefsError(null);
+  }, [workspaceRoot]);
+
+  const effectiveRefFocus = useMemo(() => {
+    if (!refAutoFollow && refFocusPath) return refFocusPath;
+    let bestPath: string | null = null;
+    let bestAt = -1;
+    for (const [relPath, entry] of Object.entries(statuses)) {
+      if (entry.state === 'idle' || entry.state === 'recently_modified') continue;
+      if (entry.updatedAt > bestAt) {
+        bestAt = entry.updatedAt;
+        bestPath = relPath;
+      }
+    }
+    if (bestPath) return bestPath;
+    if (lastModifiedFile) return lastModifiedFile;
+    if (selectedPath) return selectedPath;
+    if (pinnedFiles.length > 0) return pinnedFiles[0].relPath;
+    const gitKeys = Object.keys(gitChanges);
+    return gitKeys.length > 0 ? gitKeys[0] : null;
+  }, [refAutoFollow, refFocusPath, statuses, lastModifiedFile, selectedPath, pinnedFiles, gitChanges]);
+
+  const gitChangeCount = Object.keys(gitChanges).length;
+
+  useEffect(() => {
+    if (activeTab !== 'files' || filesViewMode !== 'refs' || !workspaceRoot || !effectiveRefFocus) {
+      setRefsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRefsLoading(true);
+    setRefsError(null);
+    void transport
+      .getFileRefs(effectiveRefFocus)
+      .then((res) => {
+        if (cancelled) return;
+        setFileRefs(res);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRefsError(err instanceof Error ? err.message : 'Failed to load references.');
+      })
+      .finally(() => {
+        if (!cancelled) setRefsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    filesViewMode,
+    workspaceRoot,
+    effectiveRefFocus,
+    lastModifiedFile,
+    gitChangeCount,
+    transport,
+  ]);
+
+  const handleFocusRefFile = useCallback(
+    (relPath: string) => {
+      setSelectedPath(relPath);
+      setRefAutoFollow(false);
+      if (effectiveRefFocus && effectiveRefFocus !== relPath) {
+        setRefHistory((prev) => [...prev.slice(-29), effectiveRefFocus]);
+      }
+      setRefFocusPath(relPath);
+    },
+    [effectiveRefFocus]
+  );
+
+  const handleRefBack = useCallback(() => {
+    if (refHistory.length === 0) return;
+    const nextFocus = refHistory[refHistory.length - 1];
+    setRefHistory((prev) => prev.slice(0, -1));
+    setRefAutoFollow(false);
+    setRefFocusPath(nextFocus);
+    setSelectedPath(nextFocus);
+  }, [refHistory]);
+
+  const handleToggleRefAuto = useCallback(() => {
+    setRefAutoFollow((prev) => {
+      const next = !prev;
+      if (next) setRefFocusPath(null);
+      return next;
+    });
+  }, []);
 
   const handleRefreshTree = useCallback(async () => {
     setTreeLoading(true);
@@ -740,37 +859,109 @@ export function App() {
         </div>
       ) : activeTab === 'files' ? (
         <div className="ag-files-tab ag-tab-panel">
-          <LiveFileTree
-            key={workspaceRoot ?? 'none'}
-            tree={tree}
-            treeMeta={treeMeta}
-            treeLoading={treeLoading}
-            treeError={treeError}
-            statuses={statuses}
-            gitChanges={gitChanges}
-            selectedPath={selectedPath}
-            workspaceRoot={workspaceRoot}
-            autoExpandActiveFolders={settings.autoExpandActiveFolders}
-            onSelectFile={handleOpenFile}
-            onInspectInAgents={handleInspectInAgents}
-            guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
-            onToggleGuard={(pattern) => {
-              const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
-              const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
-              void handleUpdateSettings({ guardedPaths: next });
-            }}
-            onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
-            onRevertFile={(p) => transport.revertFile(p).catch(() => ({ reverted: false }))}
-            onRefreshTree={() => void handleRefreshTree()}
-            onExpandDir={handleExpandDir}
-            onExpandDirs={handleExpandDirs}
-            isSyncing={isSyncing}
-            onRetryTree={() => void handleRefreshTree()}
-          />
+          <div className="ag-files-mode-bar">
+            <div className="ag-mode-switch" role="tablist" aria-label="Files view mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filesViewMode === 'tree'}
+                className={`ag-mode-btn ${filesViewMode === 'tree' ? 'active' : ''}`}
+                onClick={() => setFilesViewMode('tree')}
+              >
+                Tree
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filesViewMode === 'refs'}
+                className={`ag-mode-btn ${filesViewMode === 'refs' ? 'active' : ''}`}
+                onClick={() => setFilesViewMode('refs')}
+              >
+                Refs
+              </button>
+            </div>
+            {filesViewMode === 'refs' && effectiveRefFocus && (
+              <span className="ag-files-mode-hint" title={effectiveRefFocus}>
+                {effectiveRefFocus.split('/').pop()}
+              </span>
+            )}
+          </div>
+          {editorNotice && (
+            <div className="ag-tree-notice" role="alert">
+              <span>{editorNotice}</span>
+              <button
+                type="button"
+                className="ag-icon-btn"
+                onClick={() => setEditorNotice(null)}
+                aria-label="Dismiss error"
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {filesViewMode === 'tree' ? (
+            <LiveFileTree
+              key={workspaceRoot ?? 'none'}
+              tree={tree}
+              treeMeta={treeMeta}
+              treeLoading={treeLoading}
+              treeError={treeError}
+              statuses={statuses}
+              gitChanges={gitChanges}
+              selectedPath={selectedPath}
+              workspaceRoot={workspaceRoot}
+              autoExpandActiveFolders={settings.autoExpandActiveFolders}
+              onSelectFile={setSelectedPath}
+              onOpenFile={(p) => void handleOpenFile(p)}
+              onInspectInAgents={handleInspectInAgents}
+              guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
+              onToggleGuard={(pattern) => {
+                const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
+                const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
+                void handleUpdateSettings({ guardedPaths: next });
+              }}
+              onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
+              onRevertFile={async (p) => {
+                try {
+                  const res = await transport.revertFile(p);
+                  if (!res.reverted) {
+                    setEditorNotice(res.error ?? `Failed to revert ${p}.`);
+                  }
+                  return res;
+                } catch (err) {
+                  setEditorNotice(err instanceof Error ? err.message : `Failed to revert ${p}.`);
+                  return { reverted: false };
+                }
+              }}
+              onRefreshTree={() => void handleRefreshTree()}
+              onExpandDir={handleExpandDir}
+              onExpandDirs={handleExpandDirs}
+              isSyncing={isSyncing}
+              onRetryTree={() => void handleRefreshTree()}
+            />
+          ) : (
+            <RefGraphView
+              focusPath={effectiveRefFocus}
+              refs={fileRefs}
+              loading={refsLoading}
+              error={refsError}
+              autoFollow={refAutoFollow}
+              canGoBack={refHistory.length > 0}
+              statuses={statuses}
+              gitChanges={gitChanges}
+              workspaceRoot={workspaceRoot}
+              onToggleAuto={handleToggleRefAuto}
+              onBack={handleRefBack}
+              onFocusFile={handleFocusRefFile}
+              onOpenFile={(p) => void handleOpenFile(p)}
+              onInspectInAgents={handleInspectInAgents}
+              onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
+            />
+          )}
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}
             selectedPath={selectedPath}
-            onSelect={handleOpenFile}
+            onSelect={(p) => void handleOpenFile(p)}
           />
         </div>
       ) : activeTab === 'agents' ? (
@@ -796,14 +987,14 @@ export function App() {
       ) : (
         <div className="ag-timeline-wrap ag-tab-panel">
           <AgentTimeline
-            key={`${workspaceRoot ?? 'none'}:${activeRootId ?? 'all'}`}
+            key={`${workspaceRoot ?? 'none'}:${follow.mode === 'pinned' ? (activeRootId ?? 'none') : 'auto'}`}
             agents={agents}
             timeline={timeline}
             settings={settings}
             usageSummary={usageSummary}
             onQueryLogs={(cursorTs, cursorId, query) =>
               transport.queryActivityLogs({
-                sessionId: activeRootId ?? undefined,
+                sessionId: follow.mode === 'pinned' ? (activeRootId ?? undefined) : undefined,
                 cursorTs,
                 cursorId,
                 query,

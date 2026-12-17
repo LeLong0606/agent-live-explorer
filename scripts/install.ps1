@@ -309,10 +309,11 @@ function Find-OrcaCli([string]$ExplicitPath) {
     Write-Warn "orca.exe was not found at custom path: $ExplicitPath"
   }
 
-  # 2. PATH lookup
+  # 2. PATH lookup (resolve through Resolve-OrcaFromCandidate to avoid GUI app false-match)
   $cmd = Get-Command orca -ErrorAction SilentlyContinue
-  if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
-    return $cmd.Source
+  if ($cmd -and $cmd.Source) {
+    $hit = Resolve-OrcaFromCandidate $cmd.Source
+    if ($hit) { return $hit }
   }
 
   # 3. Standard Windows installation directories
@@ -706,6 +707,10 @@ try {
     }
 
     $confirm = Read-Host 'Approve these permissions and install the plugin into Orca? [Y/n]'
+    if ($null -eq $confirm -or ([Console]::IsInputRedirected -and [string]::IsNullOrWhiteSpace($confirm))) {
+      Write-Err 'Installation cancelled (no approval received on non-interactive input). Pass --approve <fingerprint> for unattended install.'
+      exit 1
+    }
     if ($confirm -match '^(?i)(n|no)$') {
       Write-Warn 'Installation cancelled. No changes were made.'
       exit 0

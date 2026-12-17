@@ -311,8 +311,14 @@ impl EndpointHandle {
                         let fields_c = search_fields;
                         let tx_c = write_tx.clone();
                         std::thread::spawn(move || {
+                            struct ConnGuard(Arc<AtomicUsize>);
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = ConnGuard(active_guard);
                             handle_connection(stream, &tok, &db_c, &idx_c, &rdr_c, &fields_c, &tx_c);
-                            active_guard.fetch_sub(1, Ordering::AcqRel);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {

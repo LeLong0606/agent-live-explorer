@@ -4,6 +4,7 @@ mod git;
 mod pricing;
 mod protocol;
 mod redact;
+mod refs;
 mod state;
 mod tailers;
 mod tree;
@@ -83,6 +84,14 @@ fn handle_heavy(req: Request) -> Response {
                 Err(e) => Response::ok(req.id, json!({ "reverted": false, "error": e })),
             }
         }
+        "get_file_refs" => {
+            let root = req.args["root"].as_str().unwrap_or("");
+            let rel = req.args["rel"].as_str().unwrap_or("");
+            match refs::get_file_refs(&PathBuf::from(root), rel) {
+                Ok(res) => Response::ok(req.id, serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => Response::err(req.id, e),
+            }
+        }
         other => Response::err(req.id, format!("Unknown heavy command: {other}")),
     }
 }
@@ -94,7 +103,7 @@ fn is_git_cmd(cmd: &str) -> bool {
 
 /// IO/diff pool: read-only disk work that never touches StateEngine.
 fn is_io_cmd(cmd: &str) -> bool {
-    matches!(cmd, "read_dir" | "read_dirs" | "file_diff")
+    matches!(cmd, "read_dir" | "read_dirs" | "file_diff" | "get_file_refs")
 }
 
 fn run_lane_request(req: Request) -> Response {
@@ -358,7 +367,6 @@ fn handle_request(
                     st.update_settings(settings);
                     let seq = st.seq;
                     drop(st);
-                    tailer.hydrate();
                     Response::ok(req.id, json!({ "seq": seq }))
                 }
                 Err(e) => Response::err(req.id, format!("Invalid settings payload: {e}")),
