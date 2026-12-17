@@ -7,6 +7,7 @@ import type { JsonValue } from 'orca/host';
 import { detectLanguage } from '../shared/languages.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
+  type ActivityLogRow,
   type AgentInfo,
   type DeltaPanelEvent,
   type DiffPayload,
@@ -75,6 +76,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const coreClient = new CoreClient(pluginRoot);
   const coreReady = await coreClient.start();
   let activeDataDir = settings.dataDir?.trim() || defaultDataDir();
+  let initializedDataDir: string | null = null;
   const statusBar = new StatusBarUpdater(orca);
   const notifier = new SmartNotifier(orca);
   statusBar.updateSettings(settings);
@@ -85,7 +87,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     coreEpoch = 0;
     coreLastSeq = 0;
     try {
-      await coreClient.request('db_init', { dataDir: activeDataDir });
+      if (initializedDataDir !== activeDataDir) {
+        await coreClient.request('db_init', { dataDir: activeDataDir });
+        initializedDataDir = activeDataDir;
+      }
       await coreClient.request('update_settings', {
         settings: { ...settings, tzOffsetMinutes: -new Date().getTimezoneOffset() },
       });
@@ -105,7 +110,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  coreClient.setOnRestart(syncCoreContext);
+  coreClient.setOnRestart(async () => {
+    initializedDataDir = null;
+    await syncCoreContext();
+  });
 
   let treeBusy = false;
   let treePending = false;
@@ -166,28 +174,46 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  let resolveBusy = false;
+  let resolvePending = false;
+  let pendingTargetId: string | undefined;
   const resolveWorkspace = async (targetId?: string) => {
+    pendingTargetId = targetId;
+    if (resolveBusy) {
+      resolvePending = true;
+      return;
+    }
+    resolveBusy = true;
     try {
-      const list = (await orca.host.call('workspace.list')) as {
-        workspaces?: Array<{ id?: string; rootPath?: string; path?: string; name?: string; branch?: string }>;
-        activeWorkspaceId?: string;
-      } | null;
-      const pick =
-        list?.workspaces?.find((w) => w.id === (targetId ?? list.activeWorkspaceId)) ??
-        list?.workspaces?.[0];
-      const nextRoot = pick?.rootPath ?? pick?.path ?? null;
-      workspaceId = pick?.id ?? null;
-      workspaceName = pick?.name ?? (nextRoot ? path.basename(nextRoot) : null);
-      branch = pick?.branch ?? null;
-      if (nextRoot !== workspaceRoot) {
-        workspaceRoot = nextRoot;
-        await syncCoreContext();
-        await Promise.all([refreshTree(), refreshGit()]);
-        const snap = await buildSnapshot();
-        orca.panels.post('workspace:switched', snap);
-      }
-    } catch (err) {
-      orca.log(`[agent-live-explorer] Workspace resolve failed: ${String(err)}`);
+      do {
+        resolvePending = false;
+        const currentTargetId = pendingTargetId;
+        pendingTargetId = undefined;
+        try {
+          const list = (await orca.host.call('workspace.list')) as {
+            workspaces?: Array<{ id?: string; rootPath?: string; path?: string; name?: string; branch?: string }>;
+            activeWorkspaceId?: string;
+          } | null;
+          const pick =
+            list?.workspaces?.find((w) => w.id === (currentTargetId ?? list.activeWorkspaceId)) ??
+            list?.workspaces?.[0];
+          const nextRoot = pick?.rootPath ?? pick?.path ?? null;
+          workspaceId = pick?.id ?? null;
+          workspaceName = pick?.name ?? (nextRoot ? path.basename(nextRoot) : null);
+          branch = pick?.branch ?? null;
+          if (nextRoot !== workspaceRoot) {
+            workspaceRoot = nextRoot;
+            await syncCoreContext();
+            await Promise.all([refreshTree(), refreshGit()]);
+            const snap = await buildSnapshot();
+            orca.panels.post('workspace:switched', snap);
+          }
+        } catch (err) {
+          orca.log(`[agent-live-explorer] Workspace resolve failed: ${String(err)}`);
+        }
+      } while (resolvePending);
+    } finally {
+      resolveBusy = false;
     }
   };
 
@@ -462,14 +488,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('queryActivityLogs', async (input) => {
       if (!coreClient.isReady()) return { rows: [], nextCursor: null };
       try {
-        return await coreClient.request('query_logs', {
-          project: input.project || (workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default'),
-          sessionId: input.sessionId ?? '',
-          query: input.query ?? '',
-          cursorTs: input.cursorTs,
-          cursorId: input.cursorId,
-          limit: input.limit ?? 50,
-        });
+        const res = await coreClient.request<{ rows?: ActivityLogRow[]; nextCursor?: [number, number] | null }>(
+          'query_logs',
+          {
+            project: input.project || (workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default'),
+            sessionId: input.sessionId ?? '',
+            query: input.query ?? '',
+            cursorTs: input.cursorTs,
+            cursorId: input.cursorId,
+            limit: input.limit ?? 50,
+          }
+        );
+        return {
+          rows: Array.isArray(res?.rows) ? res.rows : [],
+          nextCursor: res?.nextCursor ?? null,
+        };
       } catch {
         return { rows: [], nextCursor: null };
       }
@@ -482,6 +515,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return { ok: false, dataDir: activeDataDir, error: err instanceof Error ? err.message : String(err) };
       }
       activeDataDir = input.dataDir;
+      initializedDataDir = input.dataDir;
       settings = { ...settings, dataDir: input.dataDir };
       await orca.storage.set(SETTINGS_KEY, settings as unknown as JsonValue).catch(() => {});
       return { ok: true, dataDir: input.dataDir };

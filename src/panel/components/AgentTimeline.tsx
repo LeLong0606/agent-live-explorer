@@ -69,8 +69,10 @@ export function AgentTimeline({
         ? await onQueryLogs(undefined, undefined, term)
         : await onQueryLogs(nextCursor?.[0], nextCursor?.[1], term);
       if (seq !== reqSeqRef.current) return; // stale response (newer query / mode / workspace)
-      setPersistedRows((prev) => (reset ? page.rows : [...prev, ...page.rows]));
-      setNextCursor(page.nextCursor);
+      const incomingRows = Array.isArray(page?.rows) ? page.rows : [];
+      const nextCur = page?.nextCursor ?? null;
+      setPersistedRows((prev) => (reset ? incomingRows : [...prev, ...incomingRows]));
+      setNextCursor(nextCur);
     } catch {
       if (seq === reqSeqRef.current && reset) {
         setPersistedRows([]);
@@ -97,14 +99,15 @@ export function AgentTimeline({
 
   const trimmedQuery = query.trim().toLowerCase();
   const filtered = useMemo(() => {
-    const byKind = filter === 'all' ? timeline : timeline.filter((ev) => ev.kind === filter);
+    const safeTimeline = Array.isArray(timeline) ? timeline : [];
+    const byKind = filter === 'all' ? safeTimeline : safeTimeline.filter((ev) => ev.kind === filter);
     if (!trimmedQuery) return byKind;
     return byKind.filter(
       (ev) =>
-        ev.title.toLowerCase().includes(trimmedQuery) ||
+        (ev.title ?? '').toLowerCase().includes(trimmedQuery) ||
         (ev.detail?.toLowerCase().includes(trimmedQuery) ?? false) ||
-        ev.agentRole.toLowerCase().includes(trimmedQuery) ||
-        ev.kind.includes(trimmedQuery)
+        (ev.agentRole ?? '').toLowerCase().includes(trimmedQuery) ||
+        (ev.kind ?? '').toLowerCase().includes(trimmedQuery)
     );
   }, [timeline, filter, trimmedQuery]);
   return (
@@ -225,15 +228,21 @@ export function AgentTimeline({
               <strong>{loadingLogs ? 'Loading persisted logs...' : 'No persisted logs yet'}</strong>
             </div>
           ) : (
-            persistedRows.map((row) => (
-              <div key={row.id} className="ag-timeline-item">
-                <span className="ag-timeline-time">{formatRelative(row.ts)}</span>
-                <span className="ag-kind-badge">{row.kind}</span>
-                <div className="ag-timeline-content">
-                  <div className="ag-timeline-title">[{row.project}] {row.payload}</div>
+            persistedRows.map((row) => {
+              const rawPayload = row.payload || row.title || '';
+              const preview = rawPayload.length > 240 ? `${rawPayload.slice(0, 240)}…` : rawPayload;
+              return (
+                <div key={row.id} className="ag-timeline-item">
+                  <span className="ag-timeline-time">{formatRelative(row.ts)}</span>
+                  <span className="ag-kind-badge">{row.kind}</span>
+                  <div className="ag-timeline-content">
+                    <div className="ag-timeline-title" title={rawPayload.slice(0, 1000)}>
+                      [{row.project || 'default'}] {preview}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
           {nextCursor && (
             <button

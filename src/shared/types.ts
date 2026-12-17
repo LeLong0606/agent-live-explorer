@@ -217,6 +217,9 @@ export type ActivityLogRow = {
   day: string;
   ts: number;
   payload: string;
+  title?: string;
+  detail?: string;
+  provider?: string;
 };
 
 export type ActivityLogsPage = {

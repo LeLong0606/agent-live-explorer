@@ -1,20 +1,22 @@
 [package]
 name = "ale-core"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 
 [dependencies]
 crossbeam-channel = "0.5"
 # Pure-Rust Git engine; minimal features to keep compile fast and binary small
 gix = { version = "0.70", default-features = false, features = ["status", "index", "revision", "blob-diff"] }
+getrandom = "0.3"
 ignore = "0.4"
 notify = "8.0"
 notify-debouncer-mini = "0.6"
-rusqlite = { version = "0.32", features = ["bundled"] }
+redb = "5.0.1"
 ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2"
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"] }
 
 [profile.release]
 opt-level = "s"

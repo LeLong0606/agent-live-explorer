@@ -5,6 +5,19 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-17
+
+### Changed
+- **Clean-slate Redb + Tantivy Graph & BM25 Storage Engine:** Replaced SQLite (`rusqlite`) with pure-Rust embedded `redb 5.0.1` (document tables + bidirectional graph adjacency `contains`, `spawned`, `thought`, `touched`, `ran`) and `tantivy 0.27.0` (Lucene BM25 full-text search with ASCII folding). Data now lives cleanly under `<dataDir>/ale.graph/` (legacy `ale.db*` files are ignored).
+
+### Added
+- **Lossless DB Ingestion & Command Capture:** Decoupled `pending_db_logs` from the 200-entry UI timeline cap, preserved full redacted thinking up to 4KB per turn, wired command start/finish persistence (`run_command`, `Bash`, `exec`, `exec_command`) across all 3 providers, and raised DB write batching to `16,384` queued items / `200`-item transactions.
+- **Authenticated Loopback Query Endpoint & Graph/Search CLI:** `DbHandle` binds `127.0.0.1:0` with a per-boot 256-bit bearer token (`<dataDir>/ale-query.json`) so `ale-core query` reads live uncommitted/in-flight state with zero file-lock conflicts and falls back transparently to direct `ale.graph/` reads when Orca is stopped. Added `--kind graph` (`--file <relPath>` / `--session <id>`) and `--kind search` (`--q <keywords>`).
+- **Upgraded Cross-Platform Installer UI:** Redesigned `scripts/install.ps1` (`install.bat`) and `install.sh` with a pure-English terminal interface featuring a Capabilities & Privacy summary card, 10-slot progress bar with elapsed timing, transparent `trusted-worker` approval framing, Quick-Start instructions, and graceful Unicode-to-ASCII fallback.
+
+### Fixed
+- **Multi-Conversation & Workspace Switch Stability:** Made `db_init` idempotent for unchanged `dataDir`, replaced blocking loopback `TcpListener` shutdown with non-blocking polling + active-connection draining, batched workspace restore behind a single DB flush (`query_workspace_restore`), added single-flight coalescing to `resolveWorkspace`, preserved `provider` during timeline hydration, and scoped `AgentTimeline` persisted queries/state by `activeRootId` with defensive response guards.
+
 ## [0.9.2] - 2026-12-16
 
 ### Added

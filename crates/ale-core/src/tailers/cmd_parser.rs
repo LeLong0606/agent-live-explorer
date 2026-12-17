@@ -169,12 +169,24 @@ fn tokenize_shell(input: &str) -> Vec<Vec<ShellToken>> {
             } else {
                 push_token(&mut tokens, &mut cur, &mut has, &mut redirect_next);
             }
-            redirect_next = true;
             if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                 i += 2;
             } else {
                 i += 1;
             }
+            // Ignore fd duplications like `2>&1` or `>&2` so they do not emit a fake file `"1"`.
+            if i < bytes.len() && bytes[i] == b'&' {
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > i + 1 {
+                    i = k;
+                    redirect_next = false;
+                    continue;
+                }
+            }
+            redirect_next = true;
             continue;
         }
         if ch.is_ascii_whitespace() {
@@ -235,7 +247,13 @@ fn is_path_flag(flag: &str) -> bool {
     matches!(flag, "path" | "literalpath" | "filepath" | "lp" | "pspath")
 }
 
-fn is_value_flag(flag: &str) -> bool {
+fn is_value_flag_for(cmd: &str, flag: &str) -> bool {
+    if matches!(cmd, "head" | "tail") && matches!(flag, "n" | "c") {
+        return true;
+    }
+    if matches!(cmd, "rg" | "grep" | "egrep" | "findstr") && matches!(flag, "a" | "b") {
+        return true;
+    }
     matches!(
         flag,
         "encoding"
@@ -262,11 +280,45 @@ fn is_value_flag(flag: &str) -> bool {
             | "type"
             | "regexp"
             | "max-count"
+            | "erroraction"
+            | "ea"
+            | "warningaction"
+            | "wa"
+            | "informationaction"
+            | "infa"
+            | "outvariable"
+            | "ov"
+            | "errorvariable"
+            | "ev"
+            | "after-context"
+            | "before-context"
     )
 }
 
 fn is_ignored_target(t: &str) -> bool {
-    matches!(t.to_lowercase().as_str(), "$null" | "nul" | "/dev/null" | "null")
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "$null" | "nul" | "/dev/null" | "null" | "silentlycontinue" | "continue" | "stop" | "inquire" | "ignore"
+    ) {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if trimmed.starts_with('$') || trimmed.starts_with('@') || trimmed.starts_with('(') || trimmed.ends_with(',') {
+        return true;
+    }
+    if trimmed.matches('(').count() != trimmed.matches(')').count() {
+        return true;
+    }
+    trimmed
+        .chars()
+        .any(|c| matches!(c, ';' | '{' | '}' | '|' | '<' | '>' | '*' | '?' | '='))
 }
 
 pub fn extract_workspace_file_actions(
@@ -346,9 +398,11 @@ pub fn extract_workspace_file_actions(
             let t = tok.text.as_str();
             if expect_path {
                 expect_path = false;
-                if let Some(rel) = to_workspace_relative(&resolve_candidate(t, &cur_dir), workspace_root) {
-                    if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
-                        results.push(WorkspaceFileAction { rel_path: rel, action });
+                if !is_ignored_target(t) {
+                    if let Some(rel) = to_workspace_relative(&resolve_candidate(t, &cur_dir), workspace_root) {
+                        if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
+                            results.push(WorkspaceFileAction { rel_path: rel, action });
+                        }
                     }
                 }
                 continue;
@@ -356,7 +410,7 @@ pub fn extract_workspace_file_actions(
             if t.starts_with('-') && t.len() > 1 {
                 let flag = t.trim_start_matches('-').to_lowercase();
                 if let Some((k, v)) = flag.split_once(':') {
-                    if is_path_flag(k) {
+                    if is_path_flag(k) && !is_ignored_target(v) {
                         if let Some(rel) = to_workspace_relative(&resolve_candidate(v, &cur_dir), workspace_root) {
                             if !rel.is_empty() && seen.insert(format!("{action}:{rel}")) {
                                 results.push(WorkspaceFileAction { rel_path: rel, action });
@@ -365,7 +419,10 @@ pub fn extract_workspace_file_actions(
                     }
                 } else if is_path_flag(&flag) {
                     expect_path = true;
-                } else if is_value_flag(&flag) {
+                } else if is_value_flag_for(&cmd, &flag) {
+                    if matches!(flag.as_str(), "e" | "regexp" | "pattern") {
+                        skipped_pattern = true;
+                    }
                     i += 1;
                 }
                 continue;
@@ -442,7 +499,7 @@ fn unescape_js_string(raw: &str, quote: u8) -> String {
                     out.push(other as char);
                     i += 2;
                 }
-                other => {
+                _other => {
                     out.push('\\');
                     let step = raw[i + 1..].chars().next().map(|c| {
                         out.push(c);
@@ -610,6 +667,15 @@ mod tests {
         assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/out.ts".into(), action: "writing" }));
         assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/lib.rs".into(), action: "reading" }));
         assert!(actions.contains(&WorkspaceFileAction { rel_path: "src/log.txt".into(), action: "writing" }));
+
+        let clean = extract_workspace_file_actions(
+            "cargo test 2>&1; head -n 20 src/main.rs; rg -e foo src/lib.rs; Remove-Item -LiteralPath (Join-Path $dd \"ale.db\"), (Join-Path $dd \"ale.db-wal\") -ErrorAction SilentlyContinue",
+            &ws,
+            None,
+        );
+        assert!(clean.contains(&WorkspaceFileAction { rel_path: "src/main.rs".into(), action: "reading" }));
+        assert!(clean.contains(&WorkspaceFileAction { rel_path: "src/lib.rs".into(), action: "reading" }));
+        assert_eq!(clean.len(), 2, "unexpected phantom actions: {clean:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

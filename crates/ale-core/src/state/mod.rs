@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::db::DbHandle;
 use crate::pricing::CustomRateOverride;
-use commands::CommandStore;
+use commands::{summarize_command, CommandStore, CommandWindowEntry};
 use file_state::{FileStateMachine, NormalizedToolEvent};
 use path_utils::clear_canonical_cache;
 use subagents::SubagentRegistry;
@@ -134,9 +134,21 @@ pub struct StateEngine {
     pub commands: CommandStore,
     pub codex_diagnostics: CodexDiagnostics,
     pub dirty: DirtyFlags,
+    pub db_dirty_agents: bool,
+    cmd_seq: u64,
 }
 
 impl StateEngine {
+    pub fn next_cmd_seq(&mut self) -> u64 {
+        self.cmd_seq += 1;
+        self.cmd_seq
+    }
+
+    pub fn has_pending_db_work(&self) -> bool {
+        self.db_dirty_agents
+            || self.subagents.has_pending_db_logs()
+            || self.commands.has_pending_db_commands()
+    }
     pub fn set_workspace(
         &mut self,
         workspace_root: Option<String>,
@@ -155,21 +167,14 @@ impl StateEngine {
         self.commands.clear();
         self.codex_diagnostics = CodexDiagnostics::default();
         self.dirty.clear();
+        self.db_dirty_agents = false;
 
         let mut restored_session = None;
         if let Some(db) = db {
-            if !project_key.is_empty() {
-                if let Ok(Some(sid)) = db.query_latest_session(&project_key) {
-                    let agents = db.query_agents(Some(&project_key), Some(&sid), 50).unwrap_or_default();
-                    let cmds = db.query_commands(Some(&project_key), Some(&sid), 30).unwrap_or_default();
-                    let logs = db
-                        .query_logs(Some(&project_key), Some(&sid), None, None, 50)
-                        .map(|p| p.rows)
-                        .unwrap_or_default();
-                    self.subagents.hydrate_restored(agents, logs);
-                    self.commands.hydrate_restored(cmds);
-                    restored_session = Some(sid);
-                }
+            if let Some((sid, agents, cmds, logs)) = db.query_workspace_restore(&project_key) {
+                self.subagents.hydrate_restored(agents, logs);
+                self.commands.hydrate_restored(cmds);
+                restored_session = Some(sid);
             }
         }
 
@@ -210,6 +215,7 @@ impl StateEngine {
                 ev.timestamp,
             );
             self.dirty.agents = true;
+            self.db_dirty_agents = true;
             self.dirty.timeline = true;
             self.dirty.metrics = true;
         }
@@ -225,6 +231,65 @@ impl StateEngine {
         }
         if self.subagents.expire_stale_working(now_ms) {
             self.dirty.agents = true;
+            self.db_dirty_agents = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_command_start(
+        &mut self,
+        cmd_id: String,
+        agent_id: &str,
+        provider: &str,
+        role: Option<&str>,
+        model: Option<&str>,
+        cmd_line: &str,
+        summary_hint: Option<&str>,
+        ts: i64,
+    ) {
+        if cmd_line.trim().is_empty() {
+            return;
+        }
+        let redacted_cmd = crate::redact::redact_preview(cmd_line, 2048, false);
+        let redacted_hint = summary_hint.map(|h| crate::redact::redact_preview(h, 256, false));
+        let agent = self
+            .subagents
+            .ensure_agent(agent_id, Some(provider), role, model, ts);
+        self.commands.upsert_command(CommandWindowEntry {
+            id: cmd_id,
+            root_conv_id: agent.root_conv_id,
+            agent_id: agent.id,
+            agent_role: agent.role,
+            agent_model: agent.model,
+            agent_color: agent.color,
+            provider: provider.to_string(),
+            command_line: redacted_cmd.clone(),
+            tool_summary: summarize_command(&redacted_cmd, redacted_hint.as_deref()),
+            status: "running".to_string(),
+            exit_code: None,
+            output_preview: String::new(),
+            started_at: ts,
+            finished_at: None,
+        });
+        self.dirty.agents = true;
+        self.db_dirty_agents = true;
+        self.dirty.commands = true;
+    }
+
+    pub fn record_command_finish(
+        &mut self,
+        cmd_id: &str,
+        exit_code: Option<i64>,
+        output: &str,
+        ts: i64,
+    ) {
+        let preview: String = output.chars().take(2048).collect();
+        if self
+            .commands
+            .finish_commands_with_prefix(cmd_id, exit_code, &preview, ts)
+            > 0
+        {
+            self.dirty.commands = true;
         }
     }
 
@@ -279,5 +344,66 @@ impl StateEngine {
         }
         self.dirty.clear();
         Some(serde_json::Value::Object(obj))
+    }
+}
+
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+
+    #[test]
+    fn burst_1600_events_all_queued_losslessly_for_db() {
+        let mut st = StateEngine::default();
+        let long_thinking = "T".repeat(1500);
+        for i in 0..1000i64 {
+            st.subagents.record_thinking(
+                "main",
+                "codex",
+                &format!("step-{i}: {long_thinking}"),
+                10_000 + i,
+            );
+        }
+        for i in 0..500i64 {
+            let rel = format!("src/mod_{i}.rs");
+            st.ingest_event(&NormalizedToolEvent {
+                kind: "tool_start".into(),
+                tool_name: "edit_file".into(),
+                file_path: format!("/repo/{rel}"),
+                rel_path: rel,
+                action: "writing".into(),
+                timestamp: 20_000 + i,
+                source: "transcript".into(),
+                agent_id: Some("main".into()),
+                agent_role: Some("Codex CLI".into()),
+                agent_model: Some("gpt-5".into()),
+                agent_color: None,
+                provider: Some("codex".into()),
+                root_conv_id: Some("sess-stress".into()),
+            });
+        }
+        for i in 0..100i64 {
+            st.record_command_start(
+                format!("cmd-{i}"),
+                "main",
+                "codex",
+                Some("Codex CLI"),
+                Some("gpt-5"),
+                &format!("cargo test --case {i}"),
+                None,
+                30_000 + i,
+            );
+        }
+
+        let ui_timeline = st.subagents.get_timeline();
+        assert_eq!(ui_timeline.len(), 200);
+        assert!(ui_timeline.iter().all(|t| t.title.chars().count() <= 180));
+
+        let db_logs = st.subagents.drain_unpersisted_logs();
+        let db_cmds = st.commands.drain_unpersisted_commands();
+        assert_eq!(db_logs.len() + db_cmds.len(), 1600);
+        assert_eq!(db_logs.iter().filter(|l| l.kind == "thinking").count(), 1000);
+        assert_eq!(db_logs.iter().filter(|l| l.kind == "file").count(), 500);
+        assert_eq!(db_cmds.len(), 100);
+        assert!(db_logs.iter().filter(|l| l.kind == "thinking").all(|l| l.full_payload.len() >= 1500));
     }
 }

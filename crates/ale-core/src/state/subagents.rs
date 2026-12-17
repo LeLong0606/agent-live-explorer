@@ -9,6 +9,19 @@ const TIMELINE_MAX: usize = 200;
 const AGENTS_MAX: usize = 40;
 const AGENT_EVICT_IDLE_MS: i64 = 10 * 60 * 1000;
 const SEEN_STEP_KEYS_MAX: usize = 50_000;
+const PENDING_DB_LOGS_MAX: usize = 32_768;
+const THINKING_DB_MAX_BYTES: usize = 4096;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
 
 fn is_generic_role(role: &str) -> bool {
     matches!(role, "Antigravity" | "Claude Code" | "Codex CLI" | "Agent" | "")
@@ -78,6 +91,23 @@ pub struct TimelineEvent {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DbLogEvent {
+    pub timestamp: i64,
+    pub agent_id: String,
+    pub agent_role: String,
+    pub agent_color: String,
+    pub provider: Option<String>,
+    pub root_conv_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub full_payload: String,
+    pub detail: Option<String>,
+    pub rel_path: Option<String>,
+    pub action: Option<String>,
+    pub step_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenMetrics {
@@ -100,12 +130,14 @@ pub struct SubagentRegistry {
     seen_step_keys: HashSet<String>,
     touched_files: HashMap<String, HashSet<String>>,
     timeline: Vec<TimelineEvent>,
+    pending_db_logs: Vec<DbLogEvent>,
+    latest_step_key: HashMap<String, String>,
     timeline_seq: u64,
-    persisted_seq: u64,
     color_idx: usize,
     custom_rates: HashMap<String, CustomRateOverride>,
     hydrate_skip: HashSet<String>,
     spawn_meta: HashMap<String, (Option<String>, Option<String>)>,
+    db_overflow_warned: bool,
 }
 
 impl SubagentRegistry {
@@ -148,8 +180,11 @@ impl SubagentRegistry {
         self.seen_step_keys.clear();
         self.touched_files.clear();
         self.timeline.clear();
+        self.pending_db_logs.clear();
+        self.latest_step_key.clear();
         self.hydrate_skip.clear();
         self.spawn_meta.clear();
+        self.db_overflow_warned = false;
     }
 
     pub fn has_agent(&self, id: &str) -> bool {
@@ -317,6 +352,9 @@ impl SubagentRegistry {
         cache_write_1h: u64,
         now_ms: i64,
     ) -> bool {
+        if let Some(sk) = step_key {
+            self.latest_step_key.insert(conv_id.to_string(), sk.to_string());
+        }
         let is_new_step = if let Some(sk) = step_key {
             let full = format!("{conv_id}:{sk}");
             self.seen_step_keys.insert(full)
@@ -414,6 +452,7 @@ impl SubagentRegistry {
             a.active_file = Some(rel_path.to_string());
             a.active_action = Some(action.to_string());
         }
+        let title = format!("{verb} {rel_path}");
         self.push_timeline(
             conv_id,
             &agent.role,
@@ -421,10 +460,25 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "file",
-            format!("{verb} {rel_path}"),
+            title.clone(),
             None,
             now_ms,
         );
+        self.push_db_log(DbLogEvent {
+            timestamp: now_ms,
+            agent_id: conv_id.to_string(),
+            agent_role: agent.role,
+            agent_color: agent.color,
+            provider: Some(provider.to_string()),
+            root_conv_id: agent.root_conv_id,
+            kind: "file".to_string(),
+            title: title.clone(),
+            full_payload: title,
+            detail: None,
+            rel_path: Some(rel_path.to_string()),
+            action: Some(action.to_string()),
+            step_key: self.latest_step_key.get(conv_id).cloned(),
+        });
     }
 
     pub fn record_thinking(
@@ -434,10 +488,12 @@ impl SubagentRegistry {
         text: &str,
         now_ms: i64,
     ) {
-        let snippet: String = text.trim().chars().take(180).collect();
+        let trimmed = text.trim();
+        let snippet: String = trimmed.chars().take(180).collect();
         if snippet.is_empty() {
             return;
         }
+        let full_payload = truncate_utf8_bytes(trimmed, THINKING_DB_MAX_BYTES);
         let agent = self.ensure_agent(conv_id, Some(provider), None, None, now_ms);
         if let Some(a) = self.agents.get_mut(conv_id) {
             a.last_thinking = Some(snippet.clone());
@@ -449,10 +505,47 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "thinking",
-            snippet,
+            snippet.clone(),
             None,
             now_ms,
         );
+        self.push_db_log(DbLogEvent {
+            timestamp: now_ms,
+            agent_id: conv_id.to_string(),
+            agent_role: agent.role,
+            agent_color: agent.color,
+            provider: Some(provider.to_string()),
+            root_conv_id: agent.root_conv_id,
+            kind: "thinking".to_string(),
+            title: snippet,
+            full_payload,
+            detail: None,
+            rel_path: None,
+            action: None,
+            step_key: self.latest_step_key.get(conv_id).cloned(),
+        });
+    }
+
+    fn push_db_log(&mut self, ev: DbLogEvent) {
+        if self.pending_db_logs.len() >= PENDING_DB_LOGS_MAX {
+            if !self.db_overflow_warned {
+                self.db_overflow_warned = true;
+                eprintln!(
+                    "[ale-core] pending_db_logs exceeded safety cap ({PENDING_DB_LOGS_MAX}); dropping oldest buffered entry"
+                );
+            }
+            self.pending_db_logs.remove(0);
+        }
+        self.pending_db_logs.push(ev);
+    }
+
+    pub fn has_pending_db_logs(&self) -> bool {
+        !self.pending_db_logs.is_empty()
+    }
+
+    pub fn drain_unpersisted_logs(&mut self) -> Vec<DbLogEvent> {
+        self.db_overflow_warned = false;
+        std::mem::take(&mut self.pending_db_logs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -504,16 +597,20 @@ impl SubagentRegistry {
                 row.color
             };
             let model_str = row.model.clone();
-            let cost_usd = calculate_cost(
-                &model_str,
-                row.input_tokens,
-                row.output_tokens,
-                0,
-                0,
-                row.cache_read_tokens,
-                None,
-            )
-            .cost_usd;
+            let cost_usd = if row.cost_usd > 0.0 {
+                row.cost_usd
+            } else {
+                calculate_cost(
+                    &model_str,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cache_write_5m_tokens,
+                    row.cache_write_1h_tokens,
+                    row.cache_read_tokens,
+                    Some(&self.custom_rates),
+                )
+                .cost_usd
+            };
             if row.turns > 0 {
                 self.hydrate_skip.insert(row.id.clone());
             }
@@ -525,7 +622,7 @@ impl SubagentRegistry {
                     type_name: row.type_name,
                     provider: if row.provider.is_empty() { None } else { Some(row.provider) },
                     root_conv_id: Some(root),
-                    parent_conv_id: None,
+                    parent_conv_id: row.parent_agent_id.clone(),
                     restored: Some(true),
                     model: if row.model.is_empty() { None } else { Some(row.model) },
                     color,
@@ -541,8 +638,8 @@ impl SubagentRegistry {
                     turns: row.turns,
                     files_touched: row.files_touched,
                     cost_usd,
-                    cache_write_5m_tokens: 0,
-                    cache_write_1h_tokens: 0,
+                    cache_write_5m_tokens: row.cache_write_5m_tokens,
+                    cache_write_1h_tokens: row.cache_write_1h_tokens,
                     cur_step_out: 0,
                     last_thinking: if row.last_thinking.is_empty() {
                         None
@@ -574,7 +671,11 @@ impl SubagentRegistry {
                 } else {
                     log.agent_color
                 },
-                provider: None,
+                provider: if log.provider.is_empty() {
+                    None
+                } else {
+                    Some(log.provider)
+                },
                 root_conv_id: root,
                 kind: log.kind,
                 title: if log.title.is_empty() {
@@ -646,19 +747,9 @@ impl SubagentRegistry {
         true
     }
 
+    #[allow(dead_code)]
     pub fn drain_unpersisted_timeline(&mut self) -> Vec<TimelineEvent> {
-        let mut out = Vec::new();
-        for ev in &self.timeline {
-            if let Some(seq_str) = ev.id.rsplit('-').next() {
-                if let Ok(seq) = seq_str.parse::<u64>() {
-                    if ev.id.starts_with("tl-") && seq > self.persisted_seq {
-                        self.persisted_seq = seq;
-                        out.push(ev.clone());
-                    }
-                }
-            }
-        }
-        out
+        std::mem::take(&mut self.timeline)
     }
 
     pub fn get_agents(&self) -> Vec<AgentInfo> {
@@ -758,5 +849,33 @@ mod billing_tests {
         assert_eq!(a.model.as_deref(), Some("flash"));
         let a = reg.ensure_agent("kid", Some("antigravity"), None, Some("gemini-4-hydrogen-tiered-high"), 2);
         assert_eq!(a.model.as_deref(), Some("gemini-4-hydrogen-tiered-high"));
+    }
+
+    #[test]
+    fn lossless_db_queue_preserves_full_thinking_when_ui_timeline_caps() {
+        let mut reg = SubagentRegistry::default();
+        let long_thought = "R".repeat(1500);
+        for i in 0..1000i64 {
+            reg.record_thinking("main", "antigravity", &format!("thought-{i} {long_thought}"), 1000 + i);
+        }
+        for i in 0..500i64 {
+            reg.record_file_touch(
+                "main",
+                &format!("src/file_{i}.rs"),
+                "Modified",
+                "writing",
+                "antigravity",
+                None,
+                None,
+                2000 + i,
+            );
+        }
+        assert_eq!(reg.get_timeline().len(), TIMELINE_MAX);
+        assert!(reg.get_timeline().iter().all(|t| t.title.chars().count() <= 180));
+
+        let drained = reg.drain_unpersisted_logs();
+        assert_eq!(drained.len(), 1500);
+        assert!(drained[0].full_payload.len() > 1500);
+        assert!(reg.drain_unpersisted_logs().is_empty());
     }
 }

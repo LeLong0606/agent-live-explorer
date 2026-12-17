@@ -308,6 +308,7 @@ impl AntigravityTailer {
                         )
                     {
                         state.dirty.agents = true;
+                        state.db_dirty_agents = true;
                         state.dirty.metrics = true;
                     }
                 }
@@ -439,6 +440,7 @@ impl AntigravityTailer {
                 if v.get("model").is_some() {
                     state.subagents.ensure_agent(&cursor.conv_id, Some("antigravity"), None, Some(&m), ts);
                     state.dirty.agents = true;
+                    state.db_dirty_agents = true;
                 }
             }
         }
@@ -527,6 +529,30 @@ impl AntigravityTailer {
                                 .and_then(|x| x.as_str())
                             {
                                 let cmd = unquote_json_arg(raw_cmd);
+                                let summary = tc
+                                    .get("args")
+                                    .and_then(|a| a.get("toolSummary"))
+                                    .and_then(|x| x.as_str())
+                                    .map(unquote_json_arg);
+                                let cmd_id = tc
+                                    .get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| {
+                                        let seq = state.next_cmd_seq();
+                                        format!("agy:{}:{ts}:{seq}", cursor.conv_id)
+                                    });
+                                let role_hint = state.subagents.role_of(&cursor.conv_id);
+                                state.record_command_start(
+                                    cmd_id,
+                                    &cursor.conv_id,
+                                    "antigravity",
+                                    role_hint.as_deref().or(Some("Antigravity")),
+                                    cursor.model.as_deref(),
+                                    &cmd,
+                                    summary.as_deref(),
+                                    ts,
+                                );
                                 let cwd = tc
                                     .get("args")
                                     .and_then(|a| a.get("Cwd").or_else(|| a.get("cwd")))
@@ -593,9 +619,27 @@ impl AntigravityTailer {
         }
 
         if cursor.affinity == WorkspaceAffinity::Match {
+            if let Some(cid) = v
+                .get("tool_call_id")
+                .or_else(|| v.get("call_id"))
+                .and_then(|x| x.as_str())
+            {
+                let out_str = v
+                    .get("content")
+                    .or_else(|| v.get("output"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let exit_code = v
+                    .get("exit_code")
+                    .and_then(|x| x.as_i64())
+                    .or_else(|| super::parse_command_exit_code(out_str))
+                    .or(Some(0));
+                state.record_command_finish(cid, exit_code, out_str, ts);
+            }
             if let Some(thinking) = v.get("thinking").and_then(|x| x.as_str()) {
                 state.subagents.record_thinking(&cursor.conv_id, "antigravity", thinking, ts);
                 state.dirty.agents = true;
+                state.db_dirty_agents = true;
                 state.dirty.timeline = true;
             }
             if let Some(in_tok) = v.get("input_tokens").and_then(|x| x.as_u64()) {
@@ -620,6 +664,7 @@ impl AntigravityTailer {
                     )
                 {
                     state.dirty.agents = true;
+                    state.db_dirty_agents = true;
                     state.dirty.metrics = true;
                 }
             }

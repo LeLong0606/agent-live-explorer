@@ -60,8 +60,50 @@ fn resolve_canonical(norm: &str) -> String {
     norm.to_string()
 }
 
+fn normalize_lexical(norm: &str) -> String {
+    let (prefix, rest) = if norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':' {
+        let (drv, r) = norm.split_at(2);
+        if r.starts_with('/') {
+            (format!("{drv}/"), &r[1..])
+        } else {
+            (drv.to_string(), r)
+        }
+    } else if let Some(r) = norm.strip_prefix('/') {
+        ("/".to_string(), r)
+    } else {
+        (String::new(), norm)
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last() {
+                    if *last != ".." {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if prefix.is_empty() {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    if prefix.is_empty() {
+        joined
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
 pub fn canonicalize_path(input: &str) -> String {
-    let norm = normalize_windows_path(input);
+    let norm = normalize_lexical(&normalize_windows_path(input));
     if !cfg!(windows) {
         return norm;
     }
@@ -205,6 +247,8 @@ mod tests {
             to_workspace_relative("C:\\repo\\src\\a.ts", "C:/repo"),
             Some("src/a.ts".to_string())
         );
+        assert!(!is_inside_workspace("C:/repo/../outside/secret.txt", "C:/repo"));
+        assert!(!is_inside_workspace("/ws/../outside/secret.txt", "/ws"));
     }
 
     #[test]

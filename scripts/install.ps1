@@ -81,12 +81,134 @@ if ($ModeHelp) {
 }
 
 $UseColor = ([string]::IsNullOrEmpty($env:NO_COLOR)) -and (-not [Console]::IsOutputRedirected)
+$UseUnicode = $UseColor
+
+$BTL = if ($UseUnicode) { [string][char]0x256D } else { '+' }
+$BTR = if ($UseUnicode) { [string][char]0x256E } else { '+' }
+$BBL = if ($UseUnicode) { [string][char]0x2570 } else { '+' }
+$BBR = if ($UseUnicode) { [string][char]0x256F } else { '+' }
+$BH  = if ($UseUnicode) { [string][char]0x2500 } else { '-' }
+$BV  = if ($UseUnicode) { [string][char]0x2502 } else { '|' }
+$BML = if ($UseUnicode) { [string][char]0x251C } else { '+' }
+$BMR = if ($UseUnicode) { [string][char]0x2524 } else { '+' }
+$BAR_FULL  = if ($UseUnicode) { [string][char]0x2588 } else { '#' }
+$BAR_EMPTY = if ($UseUnicode) { [string][char]0x2591 } else { '.' }
+$BULLET    = if ($UseUnicode) { [string][char]0x25CF } else { '*' }
+$ARROW     = if ($UseUnicode) { [string][char]0x25B8 } else { '>' }
+$MIDDOT    = if ($UseUnicode) { [string][char]0x00B7 } else { '|' }
+$BOX_W     = 72
 
 function Write-ColorLine([string]$Msg, [string]$Color = '') {
   if ($UseColor -and -not [string]::IsNullOrEmpty($Color)) {
     Write-Host $Msg -ForegroundColor $Color
   } else {
     Write-Host $Msg
+  }
+}
+
+function Write-BoxTop([string]$Title = '', [string]$BorderColor = 'DarkCyan', [string]$TitleColor = 'Cyan') {
+  if ([string]::IsNullOrEmpty($Title)) {
+    Write-ColorLine ("  $BTL" + ($BH * $BOX_W) + $BTR) $BorderColor
+    return
+  }
+  $label = " $Title "
+  $rem = [Math]::Max(1, $BOX_W - 1 - $label.Length)
+  if ($UseColor) {
+    Write-Host "  $BTL$BH" -NoNewline -ForegroundColor $BorderColor
+    Write-Host $label -NoNewline -ForegroundColor $TitleColor
+    Write-Host (($BH * $rem) + $BTR) -ForegroundColor $BorderColor
+  } else {
+    Write-Host ("  $BTL$BH$label" + ($BH * $rem) + $BTR)
+  }
+}
+
+function Write-BoxDivider([string]$Title = '', [string]$BorderColor = 'DarkCyan', [string]$TitleColor = 'Cyan') {
+  if ([string]::IsNullOrEmpty($Title)) {
+    Write-ColorLine ("  $BML" + ($BH * $BOX_W) + $BMR) $BorderColor
+    return
+  }
+  $label = " $Title "
+  $rem = [Math]::Max(1, $BOX_W - 1 - $label.Length)
+  if ($UseColor) {
+    Write-Host "  $BML$BH" -NoNewline -ForegroundColor $BorderColor
+    Write-Host $label -NoNewline -ForegroundColor $TitleColor
+    Write-Host (($BH * $rem) + $BMR) -ForegroundColor $BorderColor
+  } else {
+    Write-Host ("  $BML$BH$label" + ($BH * $rem) + $BMR)
+  }
+}
+
+function Write-BoxBottom([string]$BorderColor = 'DarkCyan') {
+  Write-ColorLine ("  $BBL" + ($BH * $BOX_W) + $BBR) $BorderColor
+}
+
+function Write-BoxRow([string]$Text, [string]$BorderColor = 'DarkCyan', [string]$TextColor = 'Gray') {
+  $innerMax = $BOX_W - 4
+  $remaining = if ($null -eq $Text) { '' } else { $Text }
+  do {
+    if ($remaining.Length -le $innerMax) {
+      $chunk = $remaining
+      $remaining = ''
+    } else {
+      $chunk = $remaining.Substring(0, $innerMax)
+      $remaining = $remaining.Substring($innerMax)
+    }
+    $pad = ' ' * ($innerMax - $chunk.Length)
+    if ($UseColor) {
+      Write-Host "  $BV  " -NoNewline -ForegroundColor $BorderColor
+      Write-Host ($chunk + $pad) -NoNewline -ForegroundColor $TextColor
+      Write-Host "  $BV" -ForegroundColor $BorderColor
+    } else {
+      Write-Host ("  $BV  $chunk$pad  $BV")
+    }
+  } while ($remaining.Length -gt 0)
+}
+
+function Write-BoxKv([string]$Key, [string]$Val, [string]$BorderColor = 'DarkCyan', [string]$ValColor = 'Gray') {
+  $prefix = ($Key.PadRight(9)) + ' : '
+  $innerMax = $BOX_W - 4
+  $valMax = [Math]::Max(10, $innerMax - $prefix.Length)
+  $remaining = if ($null -eq $Val) { '' } else { $Val }
+  $first = $true
+  do {
+    $lead = if ($first) { $prefix } else { ' ' * $prefix.Length }
+    $first = $false
+    if ($remaining.Length -le $valMax) {
+      $chunk = $remaining
+      $remaining = ''
+    } else {
+      $chunk = $remaining.Substring(0, $valMax)
+      $remaining = $remaining.Substring($valMax)
+    }
+    $line = $lead + $chunk
+    $pad = ' ' * ($innerMax - $line.Length)
+    if ($UseColor) {
+      Write-Host "  $BV  " -NoNewline -ForegroundColor $BorderColor
+      Write-Host $lead -NoNewline -ForegroundColor DarkGray
+      Write-Host ($chunk + $pad) -NoNewline -ForegroundColor $ValColor
+      Write-Host "  $BV" -ForegroundColor $BorderColor
+    } else {
+      Write-Host ("  $BV  $line$pad  $BV")
+    }
+  } while ($remaining.Length -gt 0)
+}
+
+function Write-StepBar([int]$Step, [int]$Total, [string]$Stage, [string]$Msg) {
+  $slots = 10
+  $filled = [Math]::Min($slots, [Math]::Max(0, [int][Math]::Round(($Step / $Total) * $slots)))
+  $empty = $slots - $filled
+  $barDone = $BAR_FULL * $filled
+  $barTodo = $BAR_EMPTY * $empty
+  $stagePad = $Stage.PadRight(11)
+  if ($UseColor) {
+    Write-Host '  [' -NoNewline -ForegroundColor DarkGray
+    Write-Host $barDone -NoNewline -ForegroundColor Cyan
+    Write-Host $barTodo -NoNewline -ForegroundColor DarkGray
+    Write-Host "] $Step/$Total  " -NoNewline -ForegroundColor Cyan
+    Write-Host $stagePad -NoNewline -ForegroundColor White
+    Write-Host " $Msg" -ForegroundColor Gray
+  } else {
+    Write-Host "  [$barDone$barTodo] $Step/$Total  $stagePad $Msg"
   }
 }
 
@@ -108,13 +230,11 @@ function Write-Err([string]$Msg) {
 
 function Write-Card([string]$Title, [string[]]$Lines, [string]$BorderColor = 'DarkCyan', [string]$TitleColor = 'Cyan') {
   Write-Host ''
-  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
-  Write-ColorLine "  |  $Title" $TitleColor
-  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
+  Write-BoxTop $Title $BorderColor $TitleColor
   foreach ($line in $Lines) {
-    Write-ColorLine "  |  $line" 'Gray'
+    Write-BoxRow $line $BorderColor 'Gray'
   }
-  Write-ColorLine '  +----------------------------------------------------------' $BorderColor
+  Write-BoxBottom $BorderColor
   Write-Host ''
 }
 
@@ -370,18 +490,31 @@ function Ensure-DistReady([string]$Root) {
   }
 }
 
-$modeTag = if ($ModeDev) { 'Developer (--dev)' } elseif ($ModeUninstall) { 'Uninstall' } elseif ($ModeCheckOnly) { 'Check-Only' } else { 'Standard (1-Click)' }
+$InstallTimer = [System.Diagnostics.Stopwatch]::StartNew()
+$modeTag = if ($ModeDev) { 'Developer --dev' } elseif ($ModeUninstall) { 'Uninstall' } elseif ($ModeCheckOnly) { 'Check-Only' } else { 'Standard 1-Click' }
 Write-Host ''
-Write-ColorLine '  +----------------------------------------------------------' 'DarkCyan'
-Write-ColorLine "  |  AGENT LIVE EXPLORER  v$PluginVersion  [$modeTag]" 'Cyan'
-Write-ColorLine '  |  Real-time Explorer | Rust Core | Local Cost & Logs' 'DarkGray'
-Write-ColorLine '  +----------------------------------------------------------' 'DarkCyan'
-Write-ColorLine "  |  Source : $RepoRoot" 'DarkGray'
-Write-ColorLine "  |  Engine : $EngineLabel" 'DarkGray'
+Write-BoxTop '' 'DarkCyan' 'Cyan'
+Write-BoxRow "AGENT LIVE EXPLORER  v$PluginVersion  [$modeTag]" 'DarkCyan' 'Cyan'
+Write-BoxRow 'Real-Time AI Agent Observatory for Orca IDE' 'DarkCyan' 'White'
+Write-BoxDivider '' 'DarkCyan' 'Cyan'
+Write-BoxKv 'Engine' $EngineLabel 'DarkCyan' 'Gray'
+Write-BoxKv 'Storage' 'Redb + Tantivy Local Graph DB' 'DarkCyan' 'Gray'
+Write-BoxKv 'Source' $RepoRoot 'DarkCyan' 'DarkGray'
+if (-not $ModeUninstall) {
+  Write-BoxDivider 'CAPABILITIES' 'DarkCyan' 'Cyan'
+  Write-BoxRow "$BULLET Live Worktree & Files  Real-time C/R/U/D badges & live diff" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Multi-Agent Monitor    Antigravity, Claude Code & Codex CLI" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Timeline & Graph DB    Redb + Tantivy logs & session recall" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Context & Cost Ribbon  Window %, cache hits & model spend" 'DarkCyan' 'Gray'
+  Write-BoxDivider 'PRIVACY & LOCAL STORAGE' 'DarkCyan' 'DarkCyan'
+  Write-BoxRow "$ARROW 100% local-first $MIDDOT Zero telemetry $MIDDOT Secrets auto-masked" 'DarkCyan' 'DarkGray'
+  Write-BoxKv 'Data Dir' $DataDir 'DarkCyan' 'DarkGray'
+}
+Write-BoxBottom 'DarkCyan'
 Write-Host ''
 
 # Step 1: Auto-discover Orca CLI
-Write-Step '[1/5] Environment   Scanning for Orca IDE installation...'
+Write-StepBar 1 5 'Environment' 'Scanning for Orca IDE installation...'
 $orcaCli = Find-OrcaCli $CustomOrcaPath
 
 if (-not $orcaCli -and -not $ModeCheckOnly) {
@@ -416,19 +549,21 @@ if ($ModeCheckOnly) {
       $runtimeState = 'Active (plugin not installed yet)'
     }
   }
-  Write-Card 'ENVIRONMENT CHECK' @(
-    "Version  : v$PluginVersion",
-    "Orca CLI : $orcaCli",
-    "Runtime  : $runtimeState",
-    "Engine   : $EngineLabel",
-    "Data Dir : $DataDir"
-  ) 'DarkCyan' 'Cyan'
+  Write-Host ''
+  Write-BoxTop 'ENVIRONMENT CHECK' 'DarkCyan' 'Cyan'
+  Write-BoxKv 'Version' "v$PluginVersion" 'DarkCyan' 'White'
+  Write-BoxKv 'Orca CLI' $orcaCli 'DarkCyan' 'Gray'
+  Write-BoxKv 'Runtime' $runtimeState 'DarkCyan' 'Gray'
+  Write-BoxKv 'Engine' $EngineLabel 'DarkCyan' 'Gray'
+  Write-BoxKv 'Data Dir' $DataDir 'DarkCyan' 'Gray'
+  Write-BoxBottom 'DarkCyan'
+  Write-Host ''
   Write-Ok 'Check-only completed.'
   exit 0
 }
 
 # Step 3: Ensure Orca Desktop is running
-Write-Step '[2/5] Runtime       Checking Orca Desktop runtime...'
+Write-StepBar 2 5 'Runtime' 'Checking Orca Desktop runtime...'
 $installedPlugins = Ensure-OrcaRunning $orcaCli
 $existingPlugin = $installedPlugins | Where-Object { $_.pluginKey -eq $PLUGIN_KEY } | Select-Object -First 1
 
@@ -453,14 +588,14 @@ if ($ModeUninstall) {
   Write-Card 'UNINSTALLED' @(
     "Plugin   : $PLUGIN_KEY removed from Orca",
     "Data Dir : $DataDir",
-    'Note     : Your local SQLite DB, logs, and cost history were preserved.',
+    'Note     : Your local Graph DB, logs, and cost history were preserved.',
     "Cleanup  : Remove-Item -Recurse -Force `"$DataDir`" (to wipe)"
   ) 'DarkYellow' 'Yellow'
   exit 0
 }
 
 # Step 4: Validate manifest and enable plugin system
-Write-Step '[3/5] Validate      Validating manifest & enabling plugin system...'
+Write-StepBar 3 5 'Validate' 'Validating manifest & enabling plugin system...'
 $valRes = Invoke-OrcaRaw $orcaCli @('plugin', 'validate', $RepoRoot)
 if ($valRes.ExitCode -ne 0) {
   Write-Err 'Manifest validation failed for orca-plugin.json:'
@@ -523,7 +658,7 @@ try {
   $actionArgs = if ($ModeDev) { @('plugin', 'dev', 'load', $installTarget, '--json') } else { @('plugin', 'install', $installTarget, '--json') }
   $initialArgs = if (-not [string]::IsNullOrWhiteSpace($ExplicitApprove)) { $actionArgs + @('--approve', $ExplicitApprove) } else { $actionArgs }
   $modeLabel = if ($ModeDev) { 'Developer mode (dev load)' } else { 'Standard mode (install)' }
-  Write-Step "[4/5] Install       Installing plugin [$modeLabel]..."
+  Write-StepBar 4 5 'Install' "Installing plugin [$modeLabel]..."
 
   $instRes = Invoke-OrcaRaw $orcaCli $initialArgs
 
@@ -537,26 +672,32 @@ try {
     }
 
     Write-Host ''
-    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
-    Write-Host '  ORCA REQUIRES APPROVAL FOR THIS PLUGIN (TRUSTED-WORKER)' -ForegroundColor Yellow
-    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
+    Write-BoxTop 'ORCA PERMISSION APPROVAL REQUIRED (TRUSTED-WORKER)' 'DarkYellow' 'Yellow'
+    Write-BoxRow 'Why: Runs the local Rust sidecar to watch your workspace' 'DarkYellow' 'Gray'
+    Write-BoxRow 'and read local agent transcripts. Zero external uploads.' 'DarkYellow' 'Gray'
+    Write-BoxDivider 'GRANTED CAPABILITIES' 'DarkYellow' 'Yellow'
     if ($errJson -and $errJson.error -and $errJson.error.data -and $errJson.error.data.grants) {
       $grants = $errJson.error.data.grants
       if ($grants.executionDescription) {
-        Write-Host "  * Execution: $($grants.executionDescription)"
+        Write-BoxRow "$ARROW Execution: $($grants.executionDescription)" 'DarkYellow' 'Gray'
       }
       if ($grants.capabilities) {
         foreach ($cap in $grants.capabilities) {
-          Write-Host "  * [$($cap.kind)] $($cap.description)"
+          Write-BoxRow "$BULLET [$($cap.kind)] $($cap.description)" 'DarkYellow' 'Gray'
         }
       }
     } else {
-      Write-Host $instRes.Output
+      foreach ($rawLine in ($instRes.Output -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($rawLine)) {
+          Write-BoxRow $rawLine 'DarkYellow' 'Gray'
+        }
+      }
     }
     if ($fingerprint) {
-      Write-Host "  * Fingerprint: $fingerprint" -ForegroundColor DarkYellow
+      Write-BoxDivider '' 'DarkYellow' 'Yellow'
+      Write-BoxKv 'Approve ID' $fingerprint 'DarkYellow' 'Yellow'
     }
-    Write-Host '--------------------------------------------------------------' -ForegroundColor Yellow
+    Write-BoxBottom 'DarkYellow'
     Write-Host ''
 
     if (-not $fingerprint) {
@@ -589,7 +730,7 @@ try {
 Write-Ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
 # Step 6: Open plugin panel in Orca right sidebar
-Write-Step '[5/5] Verify        Opening the Agent Live panel in Orca...'
+Write-StepBar 5 5 'Verify' 'Opening the Agent Live panel in Orca...'
 $openRes = Invoke-OrcaRaw $orcaCli @('plugin', 'open', $PLUGIN_KEY, '--panel', $PANEL_ID)
 if ($openRes.ExitCode -eq 0) {
   Write-Ok 'Panel "Agent Live" is now open in the Orca right sidebar.'
@@ -597,13 +738,21 @@ if ($openRes.ExitCode -eq 0) {
   Write-Warn 'Plugin installed. Open any workspace in Orca and select the "Agent Live" tab in the right sidebar.'
 }
 
-Write-Card 'INSTALLED SUCCESSFULLY' @(
-  "Version   : v$PluginVersion",
-  "Plugin    : $PLUGIN_KEY",
-  "Engine    : $EngineLabel",
-  "Data Dir  : $DataDir (preserved across reinstalls)",
-  'Next Step : Open Orca IDE -> Right Sidebar -> Agent Live'
-) 'Green' 'Green'
+$InstallTimer.Stop()
+$elapsedSec = [Math]::Round($InstallTimer.Elapsed.TotalSeconds, 1)
+
+Write-Host ''
+Write-BoxTop "INSTALLED SUCCESSFULLY (${elapsedSec}s)" 'DarkGreen' 'Green'
+Write-BoxKv 'Version' "v$PluginVersion ($modeTag)" 'DarkGreen' 'White'
+Write-BoxKv 'Plugin' $PLUGIN_KEY 'DarkGreen' 'Gray'
+Write-BoxKv 'Engine' $EngineLabel 'DarkGreen' 'Gray'
+Write-BoxKv 'Data Dir' $DataDir 'DarkGreen' 'Gray'
+Write-BoxRow "$ARROW Local data & logs are preserved across reinstalls." 'DarkGreen' 'DarkGray'
+Write-BoxDivider 'QUICK START' 'DarkGreen' 'Green'
+Write-BoxRow '1. Open Orca IDE -> Right Sidebar -> Agent Live' 'DarkGreen' 'Gray'
+Write-BoxRow '2. Switch tabs: Files (tree) | Agents (diffs) | Timeline (logs)' 'DarkGreen' 'Gray'
+Write-BoxRow '3. Right-click any file for Diff, Reveal, Copy Path, or Guard' 'DarkGreen' 'Gray'
+Write-BoxBottom 'DarkGreen'
 
 Write-Host ''
 Write-Ok 'INSTALLATION COMPLETE! You may close this window.'

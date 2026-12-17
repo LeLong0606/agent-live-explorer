@@ -233,6 +233,7 @@ impl ClaudeTailer {
                             now_ms(),
                         ) {
                             state.dirty.agents = true;
+                            state.db_dirty_agents = true;
                             state.dirty.metrics = true;
                         }
                     }
@@ -394,6 +395,7 @@ impl ClaudeTailer {
                 ts,
             ) {
                 state.dirty.agents = true;
+                state.db_dirty_agents = true;
                 state.dirty.metrics = true;
             }
         }
@@ -405,15 +407,35 @@ impl ClaudeTailer {
                     if let Some(txt) = b.get("thinking").and_then(|x| x.as_str()) {
                         state.subagents.record_thinking(&cursor.conv_id, "claude-code", txt, ts);
                         state.dirty.agents = true;
+                        state.db_dirty_agents = true;
                         state.dirty.timeline = true;
+                    }
+                    continue;
+                }
+                if btype == "tool_result" {
+                    if let Some(tid) = b.get("tool_use_id").and_then(|x| x.as_str()) {
+                        let out_text = match b.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(|item| item.get("text").and_then(|x| x.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        };
+                        let is_err = b.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let exit_code = super::parse_command_exit_code(&out_text)
+                            .or(Some(if is_err { 1 } else { 0 }));
+                        state.record_command_finish(tid, exit_code, &out_text, ts);
                     }
                     continue;
                 }
                 if btype != "tool_use" {
                     continue;
                 }
-                if let Some(tid) = b.get("id").and_then(|x| x.as_str()) {
-                    if !cursor.seen_tool_ids.insert(tid.to_string()) {
+                let tid_opt = b.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                if let Some(ref tid) = tid_opt {
+                    if !cursor.seen_tool_ids.insert(tid.clone()) {
                         continue;
                     }
                 }
@@ -421,6 +443,21 @@ impl ClaudeTailer {
                 let input = b.get("input");
                 if name == "Bash" {
                     if let Some(cmd) = input.and_then(|i| i.get("command")).and_then(|x| x.as_str()) {
+                        let cmd_id = tid_opt.unwrap_or_else(|| {
+                            let seq = state.next_cmd_seq();
+                            format!("claude:{}:{ts}:{seq}", cursor.conv_id)
+                        });
+                        let desc = input.and_then(|i| i.get("description")).and_then(|x| x.as_str());
+                        state.record_command_start(
+                            cmd_id,
+                            &cursor.conv_id,
+                            "claude-code",
+                            Some("Claude Code"),
+                            model,
+                            cmd,
+                            desc,
+                            ts,
+                        );
                         for act in extract_workspace_file_actions(cmd, root, None) {
                             let ev = NormalizedToolEvent {
                                 kind: "tool_start".into(),

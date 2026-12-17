@@ -796,13 +796,19 @@ export function App() {
       ) : (
         <div className="ag-timeline-wrap ag-tab-panel">
           <AgentTimeline
-            key={workspaceRoot ?? 'none'}
+            key={`${workspaceRoot ?? 'none'}:${activeRootId ?? 'all'}`}
             agents={agents}
             timeline={timeline}
             settings={settings}
             usageSummary={usageSummary}
             onQueryLogs={(cursorTs, cursorId, query) =>
-              transport.queryActivityLogs({ cursorTs, cursorId, query, limit: 50 })
+              transport.queryActivityLogs({
+                sessionId: activeRootId ?? undefined,
+                cursorTs,
+                cursorId,
+                query,
+                limit: 50,
+              })
             }
           />
         </div>

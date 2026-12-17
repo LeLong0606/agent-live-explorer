@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{bounded, select, tick, unbounded, Sender};
 
-use crate::db::{AgentInput, DbHandle, LogInput, UsageInput};
+use crate::db::{AgentInput, CommandInput, DbHandle, LogInput, UsageInput};
 use crate::state::StateEngine;
 use antigravity::AntigravityTailer;
 use claude::ClaudeTailer;
@@ -113,6 +113,22 @@ fn guarded<F: FnOnce()>(label: &str, f: F) {
 /// Cap for a transcript line fragment waiting for its newline.
 pub const MAX_PARTIAL_BYTES: usize = 4 * 1024 * 1024;
 
+pub fn parse_command_exit_code(output: &str) -> Option<i64> {
+    for prefix in ["Exit code:", "Process exited with code ", "exit code:"] {
+        if let Some(pos) = output.find(prefix) {
+            let rest = output[pos + prefix.len()..].trim_start();
+            let num: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = num.parse::<i64>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHandle>>>) {
     if state.project_key.is_empty() {
         return;
@@ -123,8 +139,10 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
     let Some(ref db) = *guard else {
         return;
     };
-    let new_logs = state.subagents.drain_unpersisted_timeline();
-    let live_agents: Vec<_> = if state.dirty.agents {
+    let new_logs = state.subagents.drain_unpersisted_logs();
+    let new_cmds = state.commands.drain_unpersisted_commands();
+    let live_agents: Vec<_> = if state.db_dirty_agents || state.dirty.agents {
+        state.db_dirty_agents = false;
         state
             .subagents
             .get_agents()
@@ -134,7 +152,7 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
     } else {
         Vec::new()
     };
-    if new_logs.is_empty() && live_agents.is_empty() {
+    if new_logs.is_empty() && new_cmds.is_empty() && live_agents.is_empty() {
         return;
     }
     let tz_ms = state.settings.tz_offset_minutes * 60_000;
@@ -169,6 +187,7 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
             id: a.id.clone(),
             project: project.clone(),
             session_id,
+            parent_agent_id: a.parent_conv_id,
             role: a.role,
             type_name: a.type_name,
             provider: a.provider.unwrap_or_default(),
@@ -183,7 +202,26 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
             input_tokens: a.input_tokens,
             output_tokens: a.output_tokens,
             cache_read_tokens: a.cache_read_tokens,
+            cache_write_5m_tokens: a.cache_write_5m_tokens,
+            cache_write_1h_tokens: a.cache_write_1h_tokens,
+            cost_usd: a.cost_usd,
             last_thinking: a.last_thinking.unwrap_or_default(),
+        });
+    }
+    for c in new_cmds {
+        let _ = db.upsert_command(CommandInput {
+            id: c.id,
+            session_id: c.root_conv_id.unwrap_or_else(|| c.agent_id.clone()),
+            agent_id: c.agent_id,
+            project: project.clone(),
+            provider: c.provider,
+            command_line: c.command_line,
+            tool_summary: c.tool_summary,
+            status: c.status,
+            exit_code: c.exit_code,
+            output_preview: c.output_preview,
+            started_at: c.started_at,
+            finished_at: c.finished_at,
         });
     }
     for ev in new_logs {
@@ -193,13 +231,16 @@ fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHan
             kind: ev.kind,
             day: local_day_utc_fallback(ev.timestamp + tz_ms),
             ts: ev.timestamp,
-            payload: ev.title.clone(),
+            payload: ev.full_payload,
             agent_id: ev.agent_id,
             agent_role: ev.agent_role,
             agent_color: ev.agent_color,
             title: ev.title,
             detail: ev.detail.unwrap_or_default(),
             provider: ev.provider.unwrap_or_default(),
+            rel_path: ev.rel_path.unwrap_or_default(),
+            action: ev.action.unwrap_or_default(),
+            step_key: ev.step_key.unwrap_or_default(),
         });
     }
 }
@@ -310,26 +351,44 @@ impl TailerHandle {
                                     codex_b = codex.read_pending();
                                 }
                             });
-                            // Phase 3: apply and commit cursor positions only if the epoch matches.
-                            if !(agy_b.is_empty() && claude_b.is_empty() && codex_b.is_empty()) {
-                                if let Ok(mut st) = state.lock() {
-                                    if st.epoch == epoch && st.epoch == hydrated_epoch {
+                            // Phase 3: apply and commit cursor positions, or flush hook/idle DB updates.
+                            let has_batches = !(agy_b.is_empty() && claude_b.is_empty() && codex_b.is_empty());
+                            if let Ok(mut st) = state.lock() {
+                                if st.epoch == epoch && st.epoch == hydrated_epoch {
+                                    if has_batches {
                                         guarded("agy.apply", || agy.apply_lines(std::mem::take(&mut agy_b), &mut st));
                                         guarded("claude.apply", || claude.apply_lines(std::mem::take(&mut claude_b), &mut st));
                                         guarded("codex.apply", || codex.apply_lines(std::mem::take(&mut codex_b), &mut st));
                                         guarded("persist", || persist_live_updates(&mut st, &db));
+                                    } else if st.has_pending_db_work() {
+                                        guarded("persist.idle", || persist_live_updates(&mut st, &db));
                                     }
                                 }
                             }
                         }
                     },
                     recv(rescan_tick) -> _ => {
-                        let custom_codex = state.lock().ok().and_then(|s| s.settings.custom_codex_path.clone());
-                        guarded("discover", || {
-                            agy.discover(false);
-                            claude.discover(false);
-                            codex.discover(custom_codex.as_deref(), false);
+                        let rescan_cfg = state.lock().ok().map(|s| {
+                            (
+                                s.settings.enabled_providers.antigravity,
+                                s.settings.enabled_providers.claude_code,
+                                s.settings.enabled_providers.codex,
+                                s.settings.custom_codex_path.clone(),
+                            )
                         });
+                        if let Some((en_agy, en_claude, en_codex, custom_codex)) = rescan_cfg {
+                            guarded("discover", || {
+                                if en_agy {
+                                    agy.discover(false);
+                                }
+                                if en_claude {
+                                    claude.discover(false);
+                                }
+                                if en_codex {
+                                    codex.discover(custom_codex.as_deref(), false);
+                                }
+                            });
+                        }
                         if let Ok(mut st) = state.lock() {
                             if st.codex_diagnostics.dirs_scanned != codex.diagnostics.dirs_scanned
                                 || st.codex_diagnostics.active_files != codex.diagnostics.active_files

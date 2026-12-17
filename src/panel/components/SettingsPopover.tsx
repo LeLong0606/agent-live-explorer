@@ -66,7 +66,7 @@ export function SettingsPopover({
   }, [settings.customModelRates]);
 
   const syncWarning = SYNC_HINTS.some((s) => dataDirInput.toLowerCase().includes(s))
-    ? 'Cloud-synced folder detected (OneDrive/Dropbox/iCloud). Syncing SQLite WAL files may cause DB corruption.'
+    ? 'Cloud-synced folder detected (OneDrive/Dropbox/iCloud). Syncing local database files may cause DB corruption.'
     : null;
 
   const handleApplyDataDir = async () => {

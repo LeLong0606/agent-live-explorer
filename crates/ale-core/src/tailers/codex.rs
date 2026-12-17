@@ -597,6 +597,7 @@ impl CodexTailer {
                     if let Some(txt) = p.get("text").and_then(|x| x.as_str()) {
                         state.subagents.record_thinking(&cursor.conv_id, "codex", txt, ts);
                         state.dirty.agents = true;
+                        state.db_dirty_agents = true;
                         state.dirty.timeline = true;
                     }
                 } else if ptype == "token_count" && cursor.affinity == WorkspaceAffinity::Match {
@@ -636,6 +637,7 @@ impl CodexTailer {
                             ts,
                         ) {
                             state.dirty.agents = true;
+                            state.db_dirty_agents = true;
                             state.dirty.metrics = true;
                         }
                     }
@@ -647,11 +649,20 @@ impl CodexTailer {
         if ltype == "response_item" {
             let Some(p) = payload else { return };
             let ptype = p.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if matches!(ptype, "function_call_output" | "custom_tool_call_output") {
+                if let Some(cid) = p.get("call_id").and_then(|x| x.as_str()) {
+                    let out_str = p.get("output").and_then(|x| x.as_str()).unwrap_or("");
+                    let exit_code = super::parse_command_exit_code(out_str).or(Some(0));
+                    state.record_command_finish(cid, exit_code, out_str, ts);
+                }
+                return;
+            }
             if ptype != "function_call" && ptype != "custom_tool_call" {
                 return;
             }
-            if let Some(cid) = p.get("call_id").and_then(|x| x.as_str()) {
-                if !cursor.seen_call_ids.insert(cid.to_string()) {
+            let call_id_opt = p.get("call_id").and_then(|x| x.as_str()).map(|s| s.to_string());
+            if let Some(ref cid) = call_id_opt {
+                if !cursor.seen_call_ids.insert(cid.clone()) {
                     return;
                 }
             }
@@ -721,7 +732,7 @@ impl CodexTailer {
                         .unwrap_or(""),
                     _ => "",
                 };
-                for call in extract_js_exec_calls(js_src) {
+                for (call_idx, call) in extract_js_exec_calls(js_src).into_iter().enumerate() {
                     if let Some(ref wd) = call.workdir {
                         if is_inside_workspace(wd, root) {
                             cursor.affinity = WorkspaceAffinity::Match;
@@ -732,6 +743,23 @@ impl CodexTailer {
                     } else if cursor.affinity != WorkspaceAffinity::Match {
                         continue;
                     }
+                    let cid = call_id_opt
+                        .as_ref()
+                        .map(|base| if call_idx == 0 { base.clone() } else { format!("{base}:{call_idx}") })
+                        .unwrap_or_else(|| {
+                            let seq = state.next_cmd_seq();
+                            format!("codex:{}:{ts}:{seq}", cursor.conv_id)
+                        });
+                    state.record_command_start(
+                        cid,
+                        &cursor.conv_id,
+                        "codex",
+                        Some("Codex CLI"),
+                        cursor.model.as_deref(),
+                        &call.cmd,
+                        None,
+                        ts,
+                    );
                     for act in extract_workspace_file_actions(&call.cmd, root, call.workdir.as_deref()) {
                         let ev = NormalizedToolEvent {
                             kind: "tool_start".into(),
@@ -813,6 +841,20 @@ impl CodexTailer {
                     .or_else(|| parsed_args.get("script"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("");
+                let cid = call_id_opt.unwrap_or_else(|| {
+                    let seq = state.next_cmd_seq();
+                    format!("codex:{}:{ts}:{seq}", cursor.conv_id)
+                });
+                state.record_command_start(
+                    cid,
+                    &cursor.conv_id,
+                    "codex",
+                    Some("Codex CLI"),
+                    cursor.model.as_deref(),
+                    cmd_str,
+                    None,
+                    ts,
+                );
                 for act in extract_workspace_file_actions(cmd_str, root, workdir) {
                     let ev = NormalizedToolEvent {
                         kind: "tool_start".into(),

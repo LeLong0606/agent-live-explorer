@@ -25,6 +25,43 @@ fn mask_token_after_prefix(input: &str, prefix: &str) -> String {
     out
 }
 
+fn mask_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[start + 11..];
+        let line_end = after_begin.find("-----");
+        let is_secret_pem = line_end
+            .map(|e| {
+                let label = after_begin[..e].to_ascii_uppercase();
+                label.contains("PRIVATE KEY")
+                    || label.contains("OPENSSH")
+                    || label.contains("PGP")
+                    || label.contains("EC ")
+            })
+            .unwrap_or(false);
+        if !is_secret_pem {
+            out.push_str(&rest[..start + 11]);
+            rest = after_begin;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[REDACTED_PEM]");
+        if let Some(end_idx) = rest[start..].find("-----END ") {
+            let after_end = &rest[start + end_idx + 9..];
+            if let Some(dash_end) = after_end.find("-----") {
+                rest = &after_end[dash_end + 5..];
+            } else {
+                rest = "";
+            }
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn mask_case_insensitive_header_or_flag(input: &str, needles: &[&str]) -> String {
     let mut s = input.to_string();
     for needle in needles {
@@ -40,6 +77,24 @@ fn mask_case_insensitive_header_or_flag(input: &str, needles: &[&str]) -> String
             let ws_len = rest.bytes().take_while(|b| *b == b' ' || *b == b'=' || *b == b':' || *b == b'"' || *b == b'\'').count();
             let val_start = &rest[ws_len..];
             let val_len = val_start.bytes().take_while(|b| !b.is_ascii_whitespace() && *b != b'"' && *b != b'\'').count();
+            let tok = &val_start[..val_len];
+            let is_auth_scheme = *needle == "authorization:"
+                && matches!(
+                    tok.to_ascii_lowercase().as_str(),
+                    "basic" | "bearer" | "digest" | "token" | "aws4-hmac-sha256"
+                );
+            if is_auth_scheme {
+                let after_scheme = &val_start[val_len..];
+                let ws2_len = after_scheme.bytes().take_while(|b| *b == b' ').count();
+                let cred_start = &after_scheme[ws2_len..];
+                let cred_len = cred_start.bytes().take_while(|b| !b.is_ascii_whitespace() && *b != b'"' && *b != b'\'').count();
+                if ws2_len > 0 && cred_len >= 4 {
+                    out.push_str(&rest[..ws_len + val_len + ws2_len]);
+                    out.push_str("[REDACTED]");
+                    pos = after_needle + ws_len + val_len + ws2_len + cred_len;
+                    continue;
+                }
+            }
             if val_len >= 4 {
                 out.push_str(&rest[..ws_len]);
                 out.push_str("[REDACTED]");
@@ -82,12 +137,15 @@ pub fn redact_payload(input: &str) -> String {
 }
 
 pub fn redact_preview(input: &str, max_bytes: usize, keep_tail: bool) -> String {
-    let mut s = mask_url_credentials(input);
+    let mut s = mask_pem_blocks(input);
+    s = mask_url_credentials(&s);
     s = mask_case_insensitive_header_or_flag(
         &s,
         &[
-            "bearer",
             "authorization:",
+            "x-api-key",
+            "x-auth-token",
+            "bearer",
             "--token",
             "--password",
             "--api-key",
@@ -144,5 +202,15 @@ mod tests {
         let tail = redact_preview(&raw, 2048, true);
         assert_eq!(tail.len(), 2048);
         assert!(tail.ends_with("TAIL_ERR"));
+    }
+
+    #[test]
+    fn masks_basic_auth_x_api_key_and_pem_private_key() {
+        let raw = "curl -H 'Authorization: Basic dXNlcjpzZWNyZXQ=' -H 'X-API-Key: supersecretkey123' -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----";
+        let clean = redact_payload(raw);
+        assert!(!clean.contains("dXNlcjpzZWNyZXQ="));
+        assert!(!clean.contains("supersecretkey123"));
+        assert!(!clean.contains("MIIEvQIBADANBg"));
+        assert!(clean.contains("[REDACTED_PEM]"));
     }
 }

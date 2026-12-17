@@ -144,13 +144,23 @@ fn handle_request(
             if dir.is_empty() {
                 return Response::err(req.id, "Missing dataDir");
             }
+            let target = PathBuf::from(dir);
             let Ok(mut db_guard) = db_arc.lock() else {
                 return Response::err(req.id, "DB lock poisoned");
             };
+            if let Some(ref existing) = *db_guard {
+                let canon_existing = std::fs::canonicalize(existing.data_dir())
+                    .unwrap_or_else(|_| existing.data_dir().to_path_buf());
+                let canon_target =
+                    std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                if canon_existing == canon_target {
+                    return Response::ok(req.id, json!({ "dataDir": dir, "reused": true }));
+                }
+            }
             if let Some(mut old) = db_guard.take() {
                 old.shutdown();
             }
-            match DbHandle::open(&PathBuf::from(dir)) {
+            match DbHandle::open(&target) {
                 Ok(h) => {
                     *db_guard = Some(h);
                     Response::ok(req.id, json!({ "dataDir": dir }))
@@ -324,7 +334,7 @@ fn handle_request(
             let epoch = st.epoch;
             let seq = st.seq;
             drop(st);
-            tailer.hydrate_and_wait(Duration::from_millis(800));
+            tailer.hydrate_and_wait(Duration::from_millis(150));
             Response::ok(
                 req.id,
                 json!({
@@ -426,6 +436,8 @@ fn run_cli_query(args: &[String]) -> i32 {
     let mut provider: Option<String> = None;
     let mut cursor_ts: Option<i64> = None;
     let mut cursor_id: Option<i64> = None;
+    let mut file: Option<String> = None;
+    let mut q: Option<String> = None;
     let mut data_dir = default_orca_data_dir();
 
     let mut i = 0;
@@ -479,6 +491,8 @@ fn run_cli_query(args: &[String]) -> i32 {
                 since_ms = Some(parse_since_ms(&v)?);
                 Ok(())
             }),
+            "--file" => next_val(&mut i, val_opt).map(|v| file = Some(v)),
+            "--q" => next_val(&mut i, val_opt).map(|v| q = Some(v)),
             "--data-dir" => next_val(&mut i, val_opt).map(|v| data_dir = PathBuf::from(v)),
             other => Err(format!("Unknown flag: {other}")),
         };
@@ -508,6 +522,8 @@ fn run_cli_query(args: &[String]) -> i32 {
             kinds: kinds.as_deref(),
             provider: provider.as_deref(),
             cursor,
+            file: file.as_deref(),
+            q: q.as_deref(),
         },
     ) {
         Ok(val) => {
