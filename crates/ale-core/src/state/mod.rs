@@ -172,8 +172,40 @@ impl StateEngine {
         let mut restored_session = None;
         if let Some(db) = db {
             if let Some((sid, agents, cmds, logs)) = db.query_workspace_restore(&project_key) {
+                let n_agents = agents.len();
+                let n_logs = logs.len();
+                let first_agent = agents.first().cloned();
                 self.subagents.hydrate_restored(agents, logs);
                 self.commands.hydrate_restored(cmds);
+                if n_agents > 0 || n_logs > 0 {
+                    let (aid, arole, acolor, aprov) = first_agent
+                        .map(|a| {
+                            (
+                                a.id,
+                                if a.role.is_empty() { "Agent".to_string() } else { a.role },
+                                if a.color.is_empty() { "#6366f1".to_string() } else { a.color },
+                                if a.provider.is_empty() { None } else { Some(a.provider) },
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (sid.clone(), "System".to_string(), "#6366f1".to_string(), None)
+                        });
+                    let restore_ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    self.subagents.push_timeline(
+                        &aid,
+                        &arole,
+                        &acolor,
+                        aprov.as_deref(),
+                        Some(&sid),
+                        "status",
+                        "Session restored".to_string(),
+                        Some(format!("{n_agents} agents · {n_logs} logs")),
+                        restore_ts,
+                    );
+                }
                 restored_session = Some(sid);
             }
         }
@@ -232,6 +264,7 @@ impl StateEngine {
         if self.subagents.expire_stale_working(now_ms) {
             self.dirty.agents = true;
             self.db_dirty_agents = true;
+            self.dirty.timeline = true;
         }
     }
 
@@ -252,28 +285,45 @@ impl StateEngine {
         }
         let redacted_cmd = crate::redact::redact_preview(cmd_line, 2048, false);
         let redacted_hint = summary_hint.map(|h| crate::redact::redact_preview(h, 256, false));
+        let tool_summary = summarize_command(&redacted_cmd, redacted_hint.as_deref());
         let agent = self
             .subagents
             .ensure_agent(agent_id, Some(provider), role, model, ts);
         self.commands.upsert_command(CommandWindowEntry {
-            id: cmd_id,
+            id: cmd_id.clone(),
             root_conv_id: agent.root_conv_id,
-            agent_id: agent.id,
+            agent_id: agent.id.clone(),
             agent_role: agent.role,
             agent_model: agent.model,
             agent_color: agent.color,
             provider: provider.to_string(),
-            command_line: redacted_cmd.clone(),
-            tool_summary: summarize_command(&redacted_cmd, redacted_hint.as_deref()),
+            command_line: redacted_cmd,
+            tool_summary: tool_summary.clone(),
             status: "running".to_string(),
             exit_code: None,
             output_preview: String::new(),
             started_at: ts,
             finished_at: None,
         });
+        let tl_title = if cfg!(windows) {
+            format!("PS> {tool_summary}")
+        } else {
+            format!("$ {tool_summary}")
+        };
+        self.subagents.record_tool_event(
+            agent_id,
+            provider,
+            role,
+            model,
+            Some(&cmd_id),
+            tl_title,
+            Some("Running...".to_string()),
+            ts,
+        );
         self.dirty.agents = true;
         self.db_dirty_agents = true;
         self.dirty.commands = true;
+        self.dirty.timeline = true;
     }
 
     pub fn record_command_finish(
@@ -284,13 +334,66 @@ impl StateEngine {
         ts: i64,
     ) {
         let preview: String = output.chars().take(2048).collect();
-        if self
+        let finished = self
             .commands
-            .finish_commands_with_prefix(cmd_id, exit_code, &preview, ts)
-            > 0
-        {
+            .finish_commands_with_prefix(cmd_id, exit_code, &preview, ts);
+        if !finished.is_empty() {
             self.dirty.commands = true;
+            self.dirty.timeline = true;
+            let code = exit_code.unwrap_or(0);
+            for entry in finished {
+                let elapsed = (ts - entry.started_at).max(0);
+                let dur = if elapsed < 1000 {
+                    format!("{elapsed}ms")
+                } else {
+                    format!("{:.1}s", (elapsed as f64) / 1000.0)
+                };
+                let exit_detail = format!("Exit {code} · {dur}");
+                self.subagents.update_tool_detail(&entry.id, exit_detail);
+                if code != 0 {
+                    self.subagents.record_status_event(
+                        &entry.agent_id,
+                        &entry.provider,
+                        Some(&entry.agent_role),
+                        entry.agent_model.as_deref(),
+                        format!("Command failed (Exit {code}): {}", entry.tool_summary),
+                        None,
+                        ts,
+                    );
+                }
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_call(
+        &mut self,
+        agent_id: &str,
+        provider: &str,
+        role: Option<&str>,
+        model: Option<&str>,
+        tool_name: &str,
+        summary: Option<&str>,
+        ts: i64,
+    ) {
+        let tname = tool_name.trim();
+        if tname.is_empty() {
+            return;
+        }
+        let redacted = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::redact::redact_preview(s, 180, false))
+            .filter(|s| !s.is_empty());
+        let title = match redacted {
+            Some(ref s) => format!("{tname} · {s}"),
+            None => tname.to_string(),
+        };
+        self.subagents
+            .record_tool_event(agent_id, provider, role, model, None, title, None, ts);
+        self.dirty.timeline = true;
+        self.dirty.agents = true;
+        self.db_dirty_agents = true;
     }
 
     pub fn build_snapshot(&mut self) -> serde_json::Value {
@@ -400,10 +503,112 @@ mod stress_tests {
 
         let db_logs = st.subagents.drain_unpersisted_logs();
         let db_cmds = st.commands.drain_unpersisted_commands();
-        assert_eq!(db_logs.len() + db_cmds.len(), 1600);
+        assert_eq!(db_logs.iter().filter(|l| l.kind == "status").count(), 1);
+        assert_eq!(db_logs.iter().filter(|l| l.kind == "tool").count(), 100);
         assert_eq!(db_logs.iter().filter(|l| l.kind == "thinking").count(), 1000);
         assert_eq!(db_logs.iter().filter(|l| l.kind == "file").count(), 500);
         assert_eq!(db_cmds.len(), 100);
         assert!(db_logs.iter().filter(|l| l.kind == "thinking").all(|l| l.full_payload.len() >= 1500));
+    }
+
+    #[test]
+    fn command_start_and_finish_updates_tool_row_in_place() {
+        let mut st = StateEngine::default();
+        st.record_command_start(
+            "cid-1".into(),
+            "main",
+            "antigravity",
+            Some("Antigravity"),
+            Some("gemini-4"),
+            "powershell -Command Get-ChildItem",
+            Some("List directory"),
+            10_000,
+        );
+        let tl1 = st.subagents.get_timeline();
+        let tools1: Vec<_> = tl1.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools1.len(), 1);
+        assert_eq!(tools1[0].detail.as_deref(), Some("Running..."));
+        assert!(tools1[0].title.contains("List directory"));
+
+        st.record_command_finish("cid-1", Some(0), "ok\nExit code: 0", 11_250);
+        let tl2 = st.subagents.get_timeline();
+        let tools2: Vec<_> = tl2.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools2.len(), 1);
+        assert!(tools2[0].detail.as_deref().unwrap_or("").starts_with("Exit 0 · 1.2"));
+        assert_eq!(tl2.iter().filter(|e| e.kind == "status" && e.title.contains("failed")).count(), 0);
+    }
+
+    #[test]
+    fn nonzero_command_exit_emits_status_error() {
+        let mut st = StateEngine::default();
+        st.record_command_start(
+            "cid-err".into(),
+            "main",
+            "codex",
+            Some("Codex CLI"),
+            None,
+            "npm test",
+            None,
+            20_000,
+        );
+        st.record_command_finish("cid-err", Some(2), "failed", 20_500);
+        let tl = st.subagents.get_timeline();
+        let tools: Vec<_> = tl.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools.len(), 1);
+        assert!(tools[0].detail.as_deref().unwrap_or("").starts_with("Exit 2"));
+
+        let err_status: Vec<_> = tl
+            .iter()
+            .filter(|e| e.kind == "status" && e.title.contains("Command failed (Exit 2)"))
+            .collect();
+        assert_eq!(err_status.len(), 1);
+
+        let db_logs = st.subagents.drain_unpersisted_logs();
+        assert!(db_logs.iter().any(|l| l.kind == "tool"));
+        assert!(db_logs
+            .iter()
+            .any(|l| l.kind == "status" && l.title.contains("Command failed (Exit 2)")));
+    }
+
+    #[test]
+    fn record_tool_call_emits_tool_without_file_duplicate() {
+        let mut st = StateEngine::default();
+        st.record_tool_call(
+            "main",
+            "claude-code",
+            Some("Claude Code"),
+            Some("claude-sonnet"),
+            "WebSearch",
+            Some("rust redb tantivy benchmark"),
+            30_000,
+        );
+        let tl = st.subagents.get_timeline();
+        assert_eq!(tl.iter().filter(|e| e.kind == "tool").count(), 1);
+        assert_eq!(tl.iter().filter(|e| e.kind == "file").count(), 0);
+        let tool_ev = tl.iter().find(|e| e.kind == "tool").unwrap();
+        assert!(tool_ev.title.contains("WebSearch"));
+        assert!(tool_ev.title.contains("rust redb tantivy benchmark"));
+    }
+
+    #[test]
+    fn lifecycle_status_milestones_without_idle_noise() {
+        let mut st = StateEngine::default();
+        st.subagents.register_parent("sub-1", "main");
+        st.subagents.ensure_agent("main", Some("antigravity"), None, None, 1_000);
+        st.subagents.ensure_agent("sub-1", Some("antigravity"), Some("Reviewer"), Some("flash"), 1_100);
+
+        // Give main turns=1 so working->idle emits a completion status, while sub-1 has turns=0, files=0
+        st.subagents.record_turn_metrics("main", "antigravity", Some("s1"), None, 100, 0, 100, Some(20), 1_200);
+
+        // Advance clock past AGENT_IDLE_TTL_MS (25_000)
+        assert!(st.subagents.expire_stale_working(30_000));
+        let tl = st.subagents.get_timeline();
+        let statuses: Vec<_> = tl.iter().filter(|e| e.kind == "status").collect();
+        // Expect 1 Agent active + 1 Subagent spawned + 1 Turn idle (for main only, NOT sub-1)
+        assert_eq!(statuses.len(), 3);
+        assert!(statuses.iter().any(|s| s.title.contains("Agent active")));
+        assert!(statuses.iter().any(|s| s.title.contains("Subagent spawned: Reviewer")));
+        assert!(statuses.iter().any(|s| s.title.contains("Turn idle")));
+        assert_eq!(statuses.iter().filter(|s| s.title.contains("Turn idle")).count(), 1);
     }
 }

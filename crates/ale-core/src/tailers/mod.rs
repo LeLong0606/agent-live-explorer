@@ -129,6 +129,53 @@ pub fn parse_command_exit_code(output: &str) -> Option<i64> {
     None
 }
 
+pub fn extract_tool_summary_from_map(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let get_str = |k: &str| -> Option<String> {
+        let s = args.get(k)?.as_str()?.trim();
+        let clean = s
+            .strip_prefix('"')
+            .and_then(|x| x.strip_suffix('"'))
+            .unwrap_or(s)
+            .trim();
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean.chars().take(160).collect())
+        }
+    };
+    if let (Some(role), Some(tn)) = (get_str("Role"), get_str("TypeName")) {
+        return Some(format!("{role} ({tn})"));
+    }
+    if let Some(srv) = get_str("ServerName") {
+        if let Some(uri) = get_str("Uri") {
+            return Some(format!("{srv} · {uri}"));
+        }
+        return Some(srv);
+    }
+    for k in [
+        "query",
+        "q",
+        "url",
+        "domain",
+        "Role",
+        "subagent_type",
+        "description",
+        "Description",
+        "toolSummary",
+        "Action",
+        "Prompt",
+        "prompt",
+        "TaskId",
+    ] {
+        if let Some(val) = get_str(k) {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHandle>>>) {
     if state.project_key.is_empty() {
         return;

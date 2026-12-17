@@ -483,7 +483,23 @@ impl ClaudeTailer {
                     "Read" | "Grep" | "Glob" => "reading",
                     "Write" => "creating",
                     "Edit" | "MultiEdit" => "writing",
-                    _ => continue,
+                    _ => {
+                        if !name.is_empty() {
+                            let summary = input
+                                .and_then(|x| x.as_object())
+                                .and_then(super::extract_tool_summary_from_map);
+                            state.record_tool_call(
+                                &cursor.conv_id,
+                                "claude-code",
+                                Some("Claude Code"),
+                                model,
+                                name,
+                                summary.as_deref(),
+                                ts,
+                            );
+                        }
+                        continue;
+                    }
                 };
                 if let Some(fp) = input
                     .and_then(|i| i.get("file_path").or_else(|| i.get("path")))

@@ -120,7 +120,7 @@ impl CommandStore {
         exit_code: Option<i64>,
         output_preview: &str,
         finished_at: i64,
-    ) -> usize {
+    ) -> Vec<CommandWindowEntry> {
         let prefix = format!("{base_id}:");
         let matching_ids: Vec<String> = self
             .commands
@@ -128,7 +128,7 @@ impl CommandStore {
             .filter(|id| id.as_str() == base_id || id.starts_with(&prefix))
             .cloned()
             .collect();
-        let mut count = 0;
+        let mut finished = Vec::new();
         for id in matching_ids {
             if let Some(entry) = self.commands.get_mut(&id) {
                 entry.exit_code = exit_code;
@@ -140,11 +140,11 @@ impl CommandStore {
                 entry.output_preview = output_preview.to_string();
                 entry.finished_at = Some(finished_at);
                 let cloned = entry.clone();
-                self.queue_db(cloned);
-                count += 1;
+                self.queue_db(cloned.clone());
+                finished.push(cloned);
             }
         }
-        count
+        finished
     }
 
     pub fn clear_completed(&mut self) -> bool {

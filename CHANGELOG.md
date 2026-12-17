@@ -5,6 +5,14 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-17
+
+### Added
+- **Timeline `tool` & `status` Events:** Emitted real-time and persisted `kind = "tool"` events for shell commands (`PS>`/`$`, updated in-place with `Exit <code> · <duration>` on completion) and non-file tools (`search_web`, `invoke_subagent`, MCP tools) across Antigravity, Claude Code, and Codex, plus `kind = "status"` lifecycle milestones (agent/subagent spawn, DB session restore, `working -> idle` turn completion, and non-zero command failures).
+
+### Fixed
+- **Installer CI (ShellCheck):** Removed unused `MIDDOT` variable (`SC2034`) in `install.sh`.
+
 ## [0.10.0] - 2026-12-17
 
 ### Changed

@@ -873,6 +873,22 @@ impl CodexTailer {
                     };
                     state.ingest_event(&ev);
                 }
+                return;
+            }
+
+            if cursor.affinity == WorkspaceAffinity::Match && !name.is_empty() {
+                let summary = parsed_args
+                    .as_object()
+                    .and_then(super::extract_tool_summary_from_map);
+                state.record_tool_call(
+                    &cursor.conv_id,
+                    "codex",
+                    Some("Codex CLI"),
+                    cursor.model.as_deref(),
+                    name,
+                    summary.as_deref(),
+                    ts,
+                );
             }
         }
     }

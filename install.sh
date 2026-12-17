@@ -83,12 +83,12 @@ if [[ "$USE_UNICODE" -eq 1 ]]; then
   BTL=$'\xe2\x95\xad' BTR=$'\xe2\x95\xae' BBL=$'\xe2\x95\xb0' BBR=$'\xe2\x95\xaf'
   BH=$'\xe2\x94\x80'  BV=$'\xe2\x94\x82'  BML=$'\xe2\x94\x9c' BMR=$'\xe2\x94\xa4'
   BAR_FULL=$'\xe2\x96\x88' BAR_EMPTY=$'\xe2\x96\x91'
-  BULLET=$'\xe2\x97\x8f' ARROW=$'\xe2\x96\xb8' MIDDOT=$'\xc2\xb7'
+  BULLET=$'\xe2\x97\x8f' ARROW=$'\xe2\x96\xb8'
 else
   BTL='+' BTR='+' BBL='+' BBR='+'
   BH='-'  BV='|' BML='+' BMR='+'
   BAR_FULL='#' BAR_EMPTY='.'
-  BULLET='*' ARROW='>' MIDDOT='|'
+  BULLET='*' ARROW='>'
 fi
 
 BOX_W=72

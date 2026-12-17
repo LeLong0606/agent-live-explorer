@@ -583,7 +583,25 @@ impl AntigravityTailer {
                             "read_file" | "view_file" | "grep_search" | "find_by_name" | "list_dir" => "reading",
                             "write_file" | "write_to_file" => "creating",
                             "edit_file" | "replace_file_content" | "multi_replace_file_content" => "writing",
-                            _ => continue,
+                            _ => {
+                                if !name.is_empty() {
+                                    let role_hint = state.subagents.role_of(&cursor.conv_id);
+                                    let summary = tc
+                                        .get("args")
+                                        .and_then(|x| x.as_object())
+                                        .and_then(super::extract_tool_summary_from_map);
+                                    state.record_tool_call(
+                                        &cursor.conv_id,
+                                        "antigravity",
+                                        role_hint.as_deref().or(Some("Antigravity")),
+                                        cursor.model.as_deref(),
+                                        name,
+                                        summary.as_deref(),
+                                        ts,
+                                    );
+                                }
+                                continue;
+                            }
                         };
                         if let Some(args) = tc.get("args").and_then(|x| x.as_object()) {
                             for k in PATH_ARG_KEYS {

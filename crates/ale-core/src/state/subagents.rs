@@ -287,7 +287,47 @@ impl SubagentRegistry {
                 active_file: None,
                 active_action: None,
             };
+            let is_main_agent = info.is_main;
+            let spawn_color = info.color.clone();
+            let spawn_root = info.root_conv_id.clone();
+            let spawn_model = info.model.clone();
             self.agents.insert(id.to_string(), info);
+            let spawn_title = if is_main_agent {
+                format!("Agent active: {role_str}")
+            } else {
+                format!("Subagent spawned: {role_str}")
+            };
+            let spawn_detail = spawn_model.or_else(|| provider.map(|p| p.to_string()));
+            self.push_timeline(
+                id,
+                &role_str,
+                &spawn_color,
+                provider,
+                spawn_root.as_deref(),
+                "status",
+                spawn_title.clone(),
+                spawn_detail.clone(),
+                now_ms,
+            );
+            let spawn_payload = match spawn_detail.as_deref() {
+                Some(d) if !d.is_empty() => format!("{spawn_title} ({d})"),
+                _ => spawn_title.clone(),
+            };
+            self.push_db_log(DbLogEvent {
+                timestamp: now_ms,
+                agent_id: id.to_string(),
+                agent_role: role_str,
+                agent_color: spawn_color,
+                provider: provider.map(|s| s.to_string()),
+                root_conv_id: spawn_root,
+                kind: "status".to_string(),
+                title: spawn_title,
+                full_payload: spawn_payload,
+                detail: spawn_detail,
+                rel_path: None,
+                action: None,
+                step_key: self.latest_step_key.get(id).cloned(),
+            });
         }
         let a = self.agents.get_mut(id).unwrap();
         a.restored = None;
@@ -526,6 +566,117 @@ impl SubagentRegistry {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_event(
+        &mut self,
+        conv_id: &str,
+        provider: &str,
+        role: Option<&str>,
+        model: Option<&str>,
+        tool_id: Option<&str>,
+        title: String,
+        detail: Option<String>,
+        now_ms: i64,
+    ) {
+        let short_title: String = title.trim().chars().take(180).collect();
+        if short_title.is_empty() {
+            return;
+        }
+        let agent = self.ensure_agent(conv_id, Some(provider), role, model, now_ms);
+        let explicit_id = tool_id.filter(|s| !s.is_empty()).map(|s| format!("cmd-{s}"));
+        self.push_timeline_inner(
+            conv_id,
+            &agent.role,
+            &agent.color,
+            Some(provider),
+            agent.root_conv_id.as_deref(),
+            "tool",
+            short_title.clone(),
+            detail.clone(),
+            now_ms,
+            explicit_id,
+        );
+        let full_payload = match detail.as_deref() {
+            Some(d) if !d.is_empty() && d != "Running..." => format!("{short_title} ({d})"),
+            _ => short_title.clone(),
+        };
+        self.push_db_log(DbLogEvent {
+            timestamp: now_ms,
+            agent_id: conv_id.to_string(),
+            agent_role: agent.role,
+            agent_color: agent.color,
+            provider: Some(provider.to_string()),
+            root_conv_id: agent.root_conv_id,
+            kind: "tool".to_string(),
+            title: short_title,
+            full_payload,
+            detail,
+            rel_path: None,
+            action: None,
+            step_key: self.latest_step_key.get(conv_id).cloned(),
+        });
+    }
+
+    pub fn update_tool_detail(&mut self, tool_id: &str, detail: String) -> bool {
+        let exact = format!("cmd-{tool_id}");
+        let prefix = format!("cmd-{tool_id}:");
+        for ev in self.timeline.iter_mut().rev() {
+            if ev.kind == "tool" && (ev.id == exact || ev.id.starts_with(&prefix)) {
+                ev.detail = Some(detail);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_status_event(
+        &mut self,
+        conv_id: &str,
+        provider: &str,
+        role: Option<&str>,
+        model: Option<&str>,
+        title: String,
+        detail: Option<String>,
+        now_ms: i64,
+    ) {
+        let short_title: String = title.trim().chars().take(180).collect();
+        if short_title.is_empty() {
+            return;
+        }
+        let agent = self.ensure_agent(conv_id, Some(provider), role, model, now_ms);
+        self.push_timeline(
+            conv_id,
+            &agent.role,
+            &agent.color,
+            Some(provider),
+            agent.root_conv_id.as_deref(),
+            "status",
+            short_title.clone(),
+            detail.clone(),
+            now_ms,
+        );
+        let full_payload = match detail.as_deref() {
+            Some(d) if !d.is_empty() => format!("{short_title} ({d})"),
+            _ => short_title.clone(),
+        };
+        self.push_db_log(DbLogEvent {
+            timestamp: now_ms,
+            agent_id: conv_id.to_string(),
+            agent_role: agent.role,
+            agent_color: agent.color,
+            provider: Some(provider.to_string()),
+            root_conv_id: agent.root_conv_id,
+            kind: "status".to_string(),
+            title: short_title,
+            full_payload,
+            detail,
+            rel_path: None,
+            action: None,
+            step_key: self.latest_step_key.get(conv_id).cloned(),
+        });
+    }
+
     fn push_db_log(&mut self, ev: DbLogEvent) {
         if self.pending_db_logs.len() >= PENDING_DB_LOGS_MAX {
             if !self.db_overflow_warned {
@@ -561,8 +712,36 @@ impl SubagentRegistry {
         detail: Option<String>,
         timestamp: i64,
     ) {
+        self.push_timeline_inner(
+            agent_id,
+            agent_role,
+            agent_color,
+            provider,
+            root_conv_id,
+            kind,
+            title,
+            detail,
+            timestamp,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_timeline_inner(
+        &mut self,
+        agent_id: &str,
+        agent_role: &str,
+        agent_color: &str,
+        provider: Option<&str>,
+        root_conv_id: Option<&str>,
+        kind: &str,
+        title: String,
+        detail: Option<String>,
+        timestamp: i64,
+        explicit_id: Option<String>,
+    ) {
         self.timeline_seq += 1;
-        let id = format!("tl-{timestamp}-{}", self.timeline_seq);
+        let id = explicit_id.unwrap_or_else(|| format!("tl-{timestamp}-{}", self.timeline_seq));
         self.timeline.push(TimelineEvent {
             id,
             timestamp,
@@ -694,13 +873,56 @@ impl SubagentRegistry {
 
     pub fn expire_stale_working(&mut self, now_ms: i64) -> bool {
         let mut changed = false;
+        let mut completed_agents: Vec<(String, String, String, Option<String>, Option<String>, u64, u64)> =
+            Vec::new();
         for a in self.agents.values_mut() {
             if a.status == "working" && now_ms - a.last_activity_at > AGENT_IDLE_TTL_MS {
                 a.status = "idle".to_string();
                 a.active_file = None;
                 a.active_action = None;
                 changed = true;
+                if a.turns > 0 || a.files_touched > 0 {
+                    completed_agents.push((
+                        a.id.clone(),
+                        a.role.clone(),
+                        a.color.clone(),
+                        a.provider.clone(),
+                        a.root_conv_id.clone(),
+                        a.turns,
+                        a.files_touched,
+                    ));
+                }
             }
+        }
+        for (aid, arole, acolor, aprov, aroot, turns, files) in completed_agents {
+            let title = format!("Turn idle: {arole}");
+            let detail = format!("{turns}t · {files}f");
+            self.push_timeline(
+                &aid,
+                &arole,
+                &acolor,
+                aprov.as_deref(),
+                aroot.as_deref(),
+                "status",
+                title.clone(),
+                Some(detail.clone()),
+                now_ms,
+            );
+            self.push_db_log(DbLogEvent {
+                timestamp: now_ms,
+                agent_id: aid,
+                agent_role: arole,
+                agent_color: acolor,
+                provider: aprov,
+                root_conv_id: aroot,
+                kind: "status".to_string(),
+                title: title.clone(),
+                full_payload: format!("{title} ({detail})"),
+                detail: Some(detail),
+                rel_path: None,
+                action: None,
+                step_key: None,
+            });
         }
         if self.evict_idle(now_ms) {
             changed = true;
@@ -874,8 +1096,12 @@ mod billing_tests {
         assert!(reg.get_timeline().iter().all(|t| t.title.chars().count() <= 180));
 
         let drained = reg.drain_unpersisted_logs();
-        assert_eq!(drained.len(), 1500);
-        assert!(drained[0].full_payload.len() > 1500);
+        assert_eq!(drained.iter().filter(|l| l.kind == "status").count(), 1);
+        assert_eq!(drained.iter().filter(|l| l.kind == "thinking").count(), 1000);
+        assert_eq!(drained.iter().filter(|l| l.kind == "file").count(), 500);
+        assert!(drained
+            .iter()
+            .any(|l| l.kind == "thinking" && l.full_payload.len() > 1500));
         assert!(reg.drain_unpersisted_logs().is_empty());
     }
 }

@@ -1255,4 +1255,99 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(1200));
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn db_query_kinds_tool_and_status() {
+        let base = std::env::temp_dir().join(format!(
+            "ale-tool-status-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).expect("open");
+        let (today, _) = today_utc_strings();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        db.record_log(LogInput {
+            session_id: "sessTS".into(),
+            project: "projTS".into(),
+            kind: "tool".into(),
+            day: today.clone(),
+            ts: now_ms - 3000,
+            payload: "PS> npm test (Exit 0)".into(),
+            agent_id: "ag-1".into(),
+            agent_role: "Antigravity".into(),
+            agent_color: "#6366f1".into(),
+            title: "PS> npm test".into(),
+            detail: "Exit 0".into(),
+            provider: "antigravity".into(),
+            rel_path: String::new(),
+            action: String::new(),
+            step_key: String::new(),
+        })
+        .unwrap();
+        db.record_log(LogInput {
+            session_id: "sessTS".into(),
+            project: "projTS".into(),
+            kind: "status".into(),
+            day: today.clone(),
+            ts: now_ms - 2000,
+            payload: "Subagent spawned: Reviewer".into(),
+            agent_id: "ag-2".into(),
+            agent_role: "Reviewer".into(),
+            agent_color: "#10b981".into(),
+            title: "Subagent spawned: Reviewer".into(),
+            detail: "flash".into(),
+            provider: "antigravity".into(),
+            rel_path: String::new(),
+            action: String::new(),
+            step_key: String::new(),
+        })
+        .unwrap();
+        db.record_log(LogInput {
+            session_id: "sessTS".into(),
+            project: "projTS".into(),
+            kind: "file".into(),
+            day: today,
+            ts: now_ms - 1000,
+            payload: "Read README.md".into(),
+            agent_id: "ag-1".into(),
+            agent_role: "Antigravity".into(),
+            agent_color: "#6366f1".into(),
+            title: "Read README.md".into(),
+            detail: String::new(),
+            provider: "antigravity".into(),
+            rel_path: "README.md".into(),
+            action: "reading".into(),
+            step_key: String::new(),
+        })
+        .unwrap();
+        db.flush();
+
+        let kinds = vec!["tool".to_string(), "status".to_string()];
+        let res = query_cli_opts(
+            &base,
+            "skill",
+            CliQueryOpts {
+                project: Some("projTS"),
+                session: Some("sessTS"),
+                kinds: Some(&kinds),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        let rows = res["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r["kind"] == "tool"));
+        assert!(rows.iter().any(|r| r["kind"] == "status"));
+
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
 }
