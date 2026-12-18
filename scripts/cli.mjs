@@ -4,9 +4,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 
 const REPO_SLUG = 'LeLong0606/agent-live-explorer';
+const DEFAULT_GATE_URL = 'https://ale-release-gate.lelong-06062002.workers.dev';
 
 const PLATFORM_MAP = {
   'win32:x64': 'windows-x64',
@@ -53,6 +55,8 @@ export function parseCliArgs(argv, defaultVersion) {
   let uninstall = false;
   let version = String(defaultVersion).replace(/^v/i, '').trim();
   let orcaPath = null;
+  let key = null;
+  let gateUrl = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -80,12 +84,30 @@ export function parseCliArgs(argv, defaultVersion) {
       i += 1;
     } else if (arg.startsWith('--orca-path=')) {
       orcaPath = arg.slice('--orca-path='.length);
+    } else if (arg === '--key') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --key');
+      }
+      key = next.trim();
+      i += 1;
+    } else if (arg.startsWith('--key=')) {
+      key = arg.slice('--key='.length).trim();
+    } else if (arg === '--gate-url') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --gate-url');
+      }
+      gateUrl = next.trim();
+      i += 1;
+    } else if (arg.startsWith('--gate-url=')) {
+      gateUrl = arg.slice('--gate-url='.length).trim();
     } else {
       throw new Error(`Unknown option: ${arg}. Run with --help for usage.`);
     }
   }
 
-  return { help, checkOnly, uninstall, version, orcaPath };
+  return { help, checkOnly, uninstall, version, orcaPath, key, gateUrl };
 }
 
 /**
@@ -133,6 +155,8 @@ export function formatUsage(version) {
     '  npx agent-live-explorer [options]',
     '',
     'Options:',
+    '  --key <code>         Access code for private release gate (or set ALE_ACCESS_KEY)',
+    '  --gate-url <url>     Custom release gate Worker URL (or set ALE_GATE_URL)',
     '  --check-only         Check Orca IDE environment without installing',
     '  --orca-path <path>   Explicit Orca IDE directory or CLI binary path',
     '  --uninstall          Remove Agent Live Explorer from Orca IDE',
@@ -157,11 +181,44 @@ async function resolveExtractedRoot(extractDir, bundleName) {
   }
 }
 
-async function downloadBuffer(url) {
+export function resolveDownloadBaseUrl(version, gateUrl = '') {
+  const cleanGate = String(gateUrl || '').trim().replace(/\/+$/, '');
+  if (cleanGate) {
+    return `${cleanGate}/v/${version}`;
+  }
+  return `https://github.com/${REPO_SLUG}/releases/download/v${version}`;
+}
+
+async function resolveAccessKey(cliKey) {
+  const direct = (cliKey || process.env.ALE_ACCESS_KEY || '').trim();
+  if (direct) return direct;
+  if (!process.stdin.isTTY) {
+    throw new Error('Missing access code. Pass --key <code> or set ALE_ACCESS_KEY.');
+  }
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question('  Enter access code: ')).trim();
+    if (!answer) {
+      throw new Error('Access code cannot be empty.');
+    }
+    return answer;
+  } finally {
+    rl.close();
+  }
+}
+
+export async function downloadBuffer(url, accessKey = null) {
+  const headers = { 'User-Agent': 'agent-live-explorer-cli' };
+  if (accessKey) {
+    headers.Authorization = `Bearer ${accessKey}`;
+  }
   const res = await fetch(url, {
-    headers: { 'User-Agent': 'agent-live-explorer-cli' },
+    headers,
     redirect: 'follow',
   });
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('Access denied: invalid, expired, or revoked access code.');
+  }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
@@ -183,17 +240,20 @@ export async function main(argv = process.argv.slice(2)) {
     opts.version
   );
 
-  const baseUrl = `https://github.com/${REPO_SLUG}/releases/download/v${version}`;
+  const effectiveGateUrl = opts.gateUrl || process.env.ALE_GATE_URL || DEFAULT_GATE_URL;
+  const baseUrl = resolveDownloadBaseUrl(version, effectiveGateUrl);
   const zipUrl = `${baseUrl}/${assetName}`;
   const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
 
   console.log(`Agent Live Explorer v${version} — One-Click Installer`);
   console.log(`  Platform : ${process.platform} (${process.arch} -> ${suffix})`);
+
+  const accessKey = effectiveGateUrl ? await resolveAccessKey(opts.key) : opts.key;
   console.log(`  Fetching : ${zipUrl}`);
 
   const [sumsBuf, zipBuf] = await Promise.all([
-    downloadBuffer(sumsUrl),
-    downloadBuffer(zipUrl),
+    downloadBuffer(sumsUrl, accessKey),
+    downloadBuffer(zipUrl, accessKey),
   ]);
 
   const expectedHash = parseSha256Sums(sumsBuf.toString('utf8'), assetName);

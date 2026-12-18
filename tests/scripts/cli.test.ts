@@ -1,18 +1,28 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
+  downloadBuffer,
   formatUsage,
   parseCliArgs,
   parseSha256Sums,
+  resolveDownloadBaseUrl,
   resolvePlatformAsset,
   verifySha256,
   // @ts-expect-error - plain ESM CLI script without .d.ts
 } from '../../scripts/cli.mjs';
+import {
+  generateAccessCode,
+  // @ts-expect-error - plain ESM admin script without .d.ts
+} from '../../scripts/access-key.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'cli.mjs');
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe('npx CLI installer (scripts/cli.mjs)', () => {
   it('resolves all 4 supported release targets', () => {
@@ -42,18 +52,29 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
     );
   });
 
-  it('parses CLI flags including --version, --check-only, --uninstall, and --orca-path', () => {
+  it('parses CLI flags including --key, --gate-url, --version, --check-only, and --orca-path', () => {
     expect(parseCliArgs([], '0.12.0')).toEqual({
       help: false,
       checkOnly: false,
       uninstall: false,
       version: '0.12.0',
       orcaPath: null,
+      key: null,
+      gateUrl: null,
     });
 
     expect(
       parseCliArgs(
-        ['--version', 'v0.12.1', '--check-only', '--orca-path', 'C:\\Program Files\\Orca'],
+        [
+          '--version',
+          'v0.12.1',
+          '--check-only',
+          '--key',
+          'ALE-8K2P-9X4M-7Q2R',
+          '--gate-url=https://ale-release-gate.example.workers.dev/',
+          '--orca-path',
+          'C:\\Program Files\\Orca',
+        ],
         '0.12.0'
       )
     ).toEqual({
@@ -62,15 +83,52 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
       uninstall: false,
       version: '0.12.1',
       orcaPath: 'C:\\Program Files\\Orca',
+      key: 'ALE-8K2P-9X4M-7Q2R',
+      gateUrl: 'https://ale-release-gate.example.workers.dev/',
     });
 
-    expect(parseCliArgs(['--uninstall', '-h'], '0.12.0')).toEqual({
+    expect(parseCliArgs(['--uninstall', '-h', '--key=ALE-TEST-1234'], '0.12.0')).toEqual({
       help: true,
       checkOnly: false,
       uninstall: true,
       version: '0.12.0',
       orcaPath: null,
+      key: 'ALE-TEST-1234',
+      gateUrl: null,
     });
+  });
+
+  it('resolves gate base URL vs GitHub Releases URL and sends Bearer auth', async () => {
+    expect(resolveDownloadBaseUrl('0.12.1', '')).toBe(
+      'https://github.com/LeLong0606/agent-live-explorer/releases/download/v0.12.1'
+    );
+    expect(resolveDownloadBaseUrl('0.12.1', 'https://ale-gate.workers.dev/')).toBe(
+      'https://ale-gate.workers.dev/v/0.12.1'
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      downloadBuffer('https://ale-gate.workers.dev/v/0.12.1/SHA256SUMS.txt', 'ALE-BAD-KEY')
+    ).rejects.toThrow(/Access denied: invalid, expired, or revoked access code/);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://ale-gate.workers.dev/v/0.12.1/SHA256SUMS.txt',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer ALE-BAD-KEY',
+        }),
+      })
+    );
+  });
+
+  it('generates valid ALE-XXXX-XXXX-XXXX access codes', () => {
+    const code = generateAccessCode();
+    expect(code).toMatch(/^ALE-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/);
   });
 
   it('parses SHA256SUMS.txt and verifies matching/mismatching buffers', () => {
@@ -91,6 +149,7 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
   it('prints usage cleanly with --help and exits 0', () => {
     const out = execFileSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
     expect(out).toContain('npx agent-live-explorer');
+    expect(out).toContain('--key');
     expect(out).toContain('--check-only');
     expect(out).toContain('--orca-path');
     expect(formatUsage('0.12.0')).toContain('v0.12.0');
