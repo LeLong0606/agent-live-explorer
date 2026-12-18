@@ -5,6 +5,14 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-18
+
+### Added
+- **Cloudflare Worker + KV Private Release Gate:** Added `workers/release-gate/` and `scripts/access-key.mjs` so Private GitHub Releases can be distributed via per-user access codes (`ALE-XXXX-XXXX-XXXX`) through `npx agent-live-explorer`.
+
+### Fixed
+- **npm `bin` Manifest Normalization:** Normalized `"bin"` (`scripts/cli.mjs`) and `"repository.url"` (`git+https://...`) in `package.json` so `npm publish` preserves the `agent-live-explorer` executable for `npx`.
+
 ## [0.12.1] - 2026-12-18
 
 ### Added
