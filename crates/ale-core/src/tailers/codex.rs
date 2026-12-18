@@ -311,6 +311,9 @@ impl CodexTailer {
             };
             let size = meta.len();
             if size == 0 {
+                cursor.offset = 0;
+                cursor.partial.clear();
+                cursor.last_file_size = 0;
                 continue;
             }
             let (head_line, tail_text) = if cursor.is_zst {
@@ -325,6 +328,9 @@ impl CodexTailer {
                 let tail = String::from_utf8_lossy(&decomp[tail_start..]).into_owned();
                 (head, tail)
             } else {
+                cursor.offset = size;
+                cursor.partial.clear();
+                cursor.last_file_size = size;
                 let head = read_first_head_line(&path, size);
                 let tail_len = (size as usize).min(TAIL_HYDRATE_BYTES);
                 let tail_off = size.saturating_sub(tail_len as u64);

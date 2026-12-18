@@ -49,7 +49,15 @@ A real-time file explorer, live code/diff stream, and multi-agent monitor for **
 
 ## Installation
 
-### Option 1: 1-Click Auto-Installer (Recommended — No Node.js Required)
+### Option 1: One-Command `npx` Install (Recommended — Node.js >= 18)
+
+```bash
+npx agent-live-explorer
+```
+
+Downloads the verified OS/architecture release bundle from [GitHub Releases](https://github.com/LeLong0606/agent-live-explorer/releases), checks its `SHA-256` digest, and runs the bundled Orca IDE installer. Supports `--check-only`, `--orca-path <path>`, `--uninstall`, and `--version <ver>`.
+
+### Option 2: 1-Click Auto-Installer (No Node.js Required)
 
 Download the latest clean release archive (`agent-live-explorer-vX.Y.Z.zip` or `.tar.gz`) from [GitHub Releases](https://github.com/LeLong0606/agent-live-explorer/releases), extract it, and run **one file**:
 
@@ -72,7 +80,7 @@ The installer automatically locates Orca IDE (`PATH`, standard installation dire
 | `--orca-path <path>` | Explicitly points to a custom Orca installation directory or CLI binary. |
 | `--help` | Prints usage instructions. |
 
-### Option 2: 1-Line Orca CLI Install
+### Option 3: 1-Line Orca CLI Install
 
 If `orca` is already in your `PATH`:
 
@@ -80,7 +88,7 @@ If `orca` is already in your `PATH`:
 orca plugin install LeLong0606/agent-live-explorer
 ```
 
-### Option 3: Manual Developer Setup
+### Option 4: Manual Developer Setup
 
 ```bash
 git clone https://github.com/LeLong0606/agent-live-explorer.git

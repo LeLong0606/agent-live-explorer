@@ -149,6 +149,8 @@ impl ClaudeTailer {
                 continue;
             };
             let size = meta.len();
+            cursor.offset = size;
+            cursor.partial.clear();
             if size == 0 {
                 continue;
             }

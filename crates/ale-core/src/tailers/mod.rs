@@ -416,13 +416,17 @@ impl TailerHandle {
                         }
                     },
                     recv(rescan_tick) -> _ => {
-                        let rescan_cfg = state.lock().ok().map(|s| {
-                            (
-                                s.settings.enabled_providers.antigravity,
-                                s.settings.enabled_providers.claude_code,
-                                s.settings.enabled_providers.codex,
-                                s.settings.custom_codex_path.clone(),
-                            )
+                        let rescan_cfg = state.lock().ok().and_then(|s| {
+                            if s.workspace_root.is_none() || s.epoch != hydrated_epoch {
+                                None
+                            } else {
+                                Some((
+                                    s.settings.enabled_providers.antigravity,
+                                    s.settings.enabled_providers.claude_code,
+                                    s.settings.enabled_providers.codex,
+                                    s.settings.custom_codex_path.clone(),
+                                ))
+                            }
                         });
                         if let Some((en_agy, en_claude, en_codex, custom_codex)) = rescan_cfg {
                             guarded("discover", || {

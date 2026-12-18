@@ -1,10 +1,21 @@
 {
   "name": "agent-live-explorer",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Real-time file explorer, live diff, and multi-agent monitor for Antigravity, Claude Code, and OpenAI Codex CLI in Orca IDE.",
   "license": "MIT",
   "author": "LeLong0606",
   "type": "module",
+  "bin": {
+    "agent-live-explorer": "./scripts/cli.mjs"
+  },
+  "files": [
+    "scripts/cli.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/LeLong0606/agent-live-explorer.git"

@@ -5,6 +5,14 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-18
+
+### Added
+- **One-Command `npx agent-live-explorer` CLI Installer:** Added zero-dependency `scripts/cli.mjs` (resolves OS/arch release zip, verifies `SHA256SUMS.txt`, extracts, and runs the bundled `install.ps1` / `install.sh` installer) and added `publish-npm` job (`needs: [package]`) in `.github/workflows/release.yml`.
+
+### Fixed
+- **Startup/Reload Historical Transcript Replay Storm:** Gated `rescan_tick` (`discover(false)`) until workspace hydration completes for the current epoch and ensured `hydrate()` seeks all existing cursors to EOF across Antigravity, Claude Code, and Codex tailers, preventing `"too many request"` bursts after Orca reloads the plugin.
+
 ## [0.12.0] - 2026-12-17
 
 ### Added

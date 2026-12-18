@@ -213,6 +213,8 @@ impl AntigravityTailer {
                 continue;
             };
             let size = meta.len();
+            cursor.offset = size;
+            cursor.partial.clear();
             if size == 0 {
                 continue;
             }
@@ -867,6 +869,37 @@ mod subagent_link_tests {
         assert_eq!(retry.len(), 1);
         tailer.apply_lines(retry, &mut state);
         assert!(state.file_state.statuses_map().contains_key("keep.rs"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydrate_seeks_existing_zero_offset_cursors_to_eof_without_replaying_history() {
+        let root = std::env::temp_dir().join(format!("ale-agy-no-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("repo");
+        let conv = root.join("brain").join("conv-hist").join(".system_generated").join("logs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&conv).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let file_str = ws.join("old.rs").to_string_lossy().into_owned();
+        let line = serde_json::json!({
+            "step_index": 1,
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": file_str } }]
+        });
+        fs::write(conv.join("transcript.jsonl"), format!("{line}\n")).unwrap();
+
+        let mut tailer = AntigravityTailer::new(Some(root.join("brain")));
+        // Simulate premature rescan_tick calling discover(false) before set_workspace.
+        tailer.discover(false);
+
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str);
+        tailer.hydrate(&mut state);
+
+        assert!(tailer.read_pending().is_empty());
+        assert!(state.file_state.statuses_map().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }
