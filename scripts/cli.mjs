@@ -225,6 +225,34 @@ export async function downloadBuffer(url, accessKey = null) {
   return Buffer.from(await res.arrayBuffer());
 }
 
+function cleanWindowsPsEnv() {
+  const env = { ...process.env };
+  delete env.PSModulePath;
+  return env;
+}
+
+function extractZipWindows(zipPath, extractDir) {
+  try {
+    execFileSync('tar.exe', ['-xf', zipPath, '-C', extractDir], { stdio: 'inherit' });
+    return;
+  } catch {
+    // Fallback to .NET ZipFile (2-arg overload works on both PS 5.1 and PS 7)
+  }
+  const zipEsc = zipPath.replace(/'/g, "''");
+  const dirEsc = extractDir.replace(/'/g, "''");
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipEsc}', '${dirEsc}')`,
+    ],
+    { stdio: 'inherit', env: cleanWindowsPsEnv() }
+  );
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const pkgVersion = await readPackageVersion();
   const opts = parseCliArgs(argv, pkgVersion);
@@ -271,17 +299,7 @@ export async function main(argv = process.argv.slice(2)) {
     await fs.writeFile(zipPath, zipBuf);
 
     if (process.platform === 'win32') {
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-Command',
-          `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-        ],
-        { stdio: 'inherit' }
-      );
+      extractZipWindows(zipPath, extractDir);
     } else {
       execFileSync('unzip', ['-q', zipPath, '-d', extractDir], { stdio: 'inherit' });
     }
@@ -298,7 +316,7 @@ export async function main(argv = process.argv.slice(2)) {
       result = spawnSync(
         'powershell.exe',
         ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path, '--no-pause', ...forwarded],
-        { stdio: 'inherit' }
+        { stdio: 'inherit', env: cleanWindowsPsEnv() }
       );
     } else {
       const shPath = path.join(bundleRoot, 'install.sh');

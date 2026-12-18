@@ -5,6 +5,11 @@ All notable changes to **Agent Live Explorer** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-12-18
+
+### Fixed
+- **Windows PS5/PS7 Archive Extraction Conflict:** Replaced `Expand-Archive` in `scripts/cli.mjs` with native `tar.exe` extraction (and `.NET ZipFile::ExtractToDirectory` 2-arg fallback) and stripped inherited `PSModulePath` when invoking `powershell.exe`, fixing `ExtractToDirectory` overload errors on machines with PowerShell 7 installed.
+
 ## [0.12.2] - 2026-12-18
 
 ### Added
