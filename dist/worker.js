@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 
 // src/worker/index.ts
+import fs2 from "node:fs/promises";
 import os from "node:os";
 import { spawn as spawn2 } from "node:child_process";
 import path2 from "node:path";
@@ -122,8 +123,44 @@ var DEFAULT_PLUGIN_SETTINGS = {
   dailyBudgetUsd: null,
   monthlyBudgetUsd: null,
   customModelRates: {},
-  subscriptionProviders: ["antigravity", "codex"]
+  subscriptionProviders: ["antigravity", "codex"],
+  checkForUpdates: true
 };
+
+// src/shared/update-check.ts
+var NPM_LATEST_URL = "https://registry.npmjs.org/agent-live-explorer/latest";
+var UPDATE_INSTALL_CMD = "npx agent-live-explorer@latest";
+function parseSemverTuple(raw) {
+  const cleaned = String(raw || "").trim().replace(/^v/i, "").split("-")[0].split("+")[0];
+  const parts = cleaned.split(".");
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => /^\d+$/.test(p) ? Number(p) : NaN);
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return [nums[0], nums[1], nums[2]];
+}
+function isNewerSemver(latest, current) {
+  const a = parseSemverTuple(latest);
+  const b = parseSemverTuple(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] > b[i]) return true;
+    if (a[i] < b[i]) return false;
+  }
+  return false;
+}
+async function fetchLatestVersion(registryUrl = NPM_LATEST_URL, timeoutMs = 5e3) {
+  try {
+    const res = await fetch(registryUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.version === "string" && data.version.trim() ? data.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 // src/worker/core-client.ts
 import { spawn } from "node:child_process";
@@ -714,6 +751,42 @@ async function activate(orca) {
   } catch {
   }
   const pluginRoot = path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..");
+  let currentVersion = "0.0.0";
+  try {
+    const manifest = JSON.parse(
+      await fs2.readFile(path2.join(pluginRoot, "orca-plugin.json"), "utf8")
+    );
+    if (typeof manifest.version === "string" && manifest.version.trim()) {
+      currentVersion = manifest.version.trim();
+    }
+  } catch {
+  }
+  let latestUpdateInfo = null;
+  let updateBootTimer = null;
+  let updateIntervalTimer = null;
+  const checkForPluginUpdate = async () => {
+    if (settings.checkForUpdates === false) {
+      if (latestUpdateInfo !== null) {
+        latestUpdateInfo = null;
+        orca.panels.post("state:delta", { updateInfo: null });
+      }
+      return;
+    }
+    const latest = await fetchLatestVersion();
+    if (!latest) return;
+    const nextInfo = isNewerSemver(latest, currentVersion) ? { currentVersion, latestVersion: latest, command: UPDATE_INSTALL_CMD } : null;
+    if (nextInfo?.latestVersion !== latestUpdateInfo?.latestVersion) {
+      latestUpdateInfo = nextInfo;
+      orca.panels.post("state:delta", { updateInfo: nextInfo });
+    }
+  };
+  updateBootTimer = setTimeout(() => {
+    updateBootTimer = null;
+    void checkForPluginUpdate();
+  }, 3e3);
+  updateIntervalTimer = setInterval(() => {
+    void checkForPluginUpdate();
+  }, 6 * 60 * 60 * 1e3);
   const coreClient = new CoreClient(pluginRoot);
   const coreReady = await coreClient.start();
   let activeDataDir = settings.dataDir?.trim() || defaultDataDir();
@@ -911,7 +984,8 @@ async function activate(orca) {
       tokenMetrics: lastMetrics,
       timeline: core.timeline ?? [],
       settings,
-      codexDiagnostics: core.codexDiagnostics
+      codexDiagnostics: core.codexDiagnostics,
+      updateInfo: latestUpdateInfo
     };
   };
   if (coreReady) {
@@ -1071,6 +1145,9 @@ async function activate(orca) {
       }
       await orca.storage.set(SETTINGS_KEY, settings).catch(() => {
       });
+      if (partial.checkForUpdates !== void 0) {
+        void checkForPluginUpdate();
+      }
       return settings;
     }),
     orca.panels.handle("clearCompletedCommands", async () => {
@@ -1241,6 +1318,8 @@ async function activate(orca) {
     coreClient.stop();
     statusBar.dispose();
     if (gitTimer) clearTimeout(gitTimer);
+    if (updateBootTimer) clearTimeout(updateBootTimer);
+    if (updateIntervalTimer) clearInterval(updateIntervalTimer);
     for (const d of disposables) d.dispose();
   };
 }

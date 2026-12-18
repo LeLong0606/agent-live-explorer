@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -18,8 +19,10 @@ import {
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
+  type UpdateInfo,
   type WorkspaceSnapshot,
 } from '../shared/types.ts';
+import { fetchLatestVersion, isNewerSemver, UPDATE_INSTALL_CMD } from '../shared/update-check.ts';
 import { CoreClient, resolveCoreBinaryPath } from './core-client.ts';
 import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 
@@ -75,6 +78,48 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  let currentVersion = '0.0.0';
+  try {
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(pluginRoot, 'orca-plugin.json'), 'utf8')
+    ) as { version?: string };
+    if (typeof manifest.version === 'string' && manifest.version.trim()) {
+      currentVersion = manifest.version.trim();
+    }
+  } catch {
+    // Fallback to 0.0.0 if manifest unreadable
+  }
+  let latestUpdateInfo: UpdateInfo | null = null;
+  let updateBootTimer: ReturnType<typeof setTimeout> | null = null;
+  let updateIntervalTimer: ReturnType<typeof setInterval> | null = null;
+
+  const checkForPluginUpdate = async () => {
+    if (settings.checkForUpdates === false) {
+      if (latestUpdateInfo !== null) {
+        latestUpdateInfo = null;
+        orca.panels.post('state:delta', { updateInfo: null } as unknown as DeltaPanelEvent);
+      }
+      return;
+    }
+    const latest = await fetchLatestVersion();
+    if (!latest) return;
+    const nextInfo: UpdateInfo | null = isNewerSemver(latest, currentVersion)
+      ? { currentVersion, latestVersion: latest, command: UPDATE_INSTALL_CMD }
+      : null;
+    if (nextInfo?.latestVersion !== latestUpdateInfo?.latestVersion) {
+      latestUpdateInfo = nextInfo;
+      orca.panels.post('state:delta', { updateInfo: nextInfo } as unknown as DeltaPanelEvent);
+    }
+  };
+
+  updateBootTimer = setTimeout(() => {
+    updateBootTimer = null;
+    void checkForPluginUpdate();
+  }, 3000);
+  updateIntervalTimer = setInterval(() => {
+    void checkForPluginUpdate();
+  }, 6 * 60 * 60 * 1000);
+
   const coreClient = new CoreClient(pluginRoot);
   const coreReady = await coreClient.start();
   let activeDataDir = settings.dataDir?.trim() || defaultDataDir();
@@ -286,6 +331,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       timeline: core.timeline ?? [],
       settings,
       codexDiagnostics: core.codexDiagnostics,
+      updateInfo: latestUpdateInfo,
     };
   };
 
@@ -464,6 +510,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         });
       }
       await orca.storage.set(SETTINGS_KEY, settings as unknown as JsonValue).catch(() => {});
+      if (partial.checkForUpdates !== undefined) {
+        void checkForPluginUpdate();
+      }
       return settings;
     }),
     orca.panels.handle('clearCompletedCommands', async () => {
@@ -635,6 +684,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     coreClient.stop();
     statusBar.dispose();
     if (gitTimer) clearTimeout(gitTimer);
+    if (updateBootTimer) clearTimeout(updateBootTimer);
+    if (updateIntervalTimer) clearInterval(updateIntervalTimer);
     for (const d of disposables) d.dispose();
   };
 }

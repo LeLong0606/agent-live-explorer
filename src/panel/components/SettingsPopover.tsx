@@ -188,6 +188,17 @@ export function SettingsPopover({
               />
             </label>
 
+            <label className="ag-settings-row">
+              <span>Check for Updates</span>
+              <input
+                type="checkbox"
+                checked={settings.checkForUpdates ?? true}
+                onChange={(e) =>
+                  void onUpdateSettings({ checkForUpdates: e.target.checked })
+                }
+              />
+            </label>
+
             <div className="ag-settings-row">
               <label className="ag-settings-check">
                 <span>Sound Cues</span>

@@ -274,6 +274,7 @@ export type PluginSettings = {
   monthlyBudgetUsd?: number | null;
   customModelRates?: Record<string, CustomModelRate>;
   subscriptionProviders?: string[];
+  checkForUpdates?: boolean;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
@@ -294,6 +295,13 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   monthlyBudgetUsd: null,
   customModelRates: {},
   subscriptionProviders: ['antigravity', 'codex'],
+  checkForUpdates: true,
+};
+
+export type UpdateInfo = {
+  currentVersion: string;
+  latestVersion: string;
+  command: string;
 };
 
 export type CodexDiagnostics = {
@@ -319,6 +327,7 @@ export type WorkspaceSnapshot = {
   timeline: TimelineEvent[];
   settings: PluginSettings;
   codexDiagnostics?: CodexDiagnostics;
+  updateInfo?: UpdateInfo | null;
   coreUnavailable?: { binPath: string; error: string };
 };
 
@@ -336,6 +345,7 @@ export type DeltaPanelEvent = {
   treeChanged?: boolean;
   tree?: TreeNode[];
   treeMeta?: TreeScanMeta;
+  updateInfo?: UpdateInfo | null;
 };
 
 declare module 'orca' {

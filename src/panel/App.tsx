@@ -14,6 +14,7 @@ import {
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
+  type UpdateInfo,
   type UsageSummaryPayload,
   type WorkspaceSnapshot,
 } from '../shared/types.ts';
@@ -36,7 +37,10 @@ import {
   resolveAutoFollow,
   type FollowState,
 } from './utils/conversations.ts';
+import { copyToClipboard } from './utils/clipboard.ts';
 import { playChime } from './utils/sound.ts';
+
+const DISMISSED_UPDATE_KEY = 'agent-live-explorer.dismissedUpdate';
 
 const EMPTY_METRICS: TokenMetrics = {
   contextTokens: 0,
@@ -184,6 +188,15 @@ export function App() {
   const workingSinceRef = useRef<number | null>(null);
   const lastGuardedStampRef = useRef<string | null>(null);
   const contextChimedRef = useRef<boolean>(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateCopied, setUpdateCopied] = useState(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
+    try {
+      return localStorage.getItem(DISMISSED_UPDATE_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
 
   const applySnapshot = useCallback((snap: WorkspaceSnapshot) => {
     setWorkspaceRoot(snap.workspaceRoot);
@@ -205,6 +218,7 @@ export function App() {
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
     setCodexDiagnostics(snap.codexDiagnostics);
+    setUpdateInfo(snap.updateInfo ?? null);
     setCoreUnavailable(snap.coreUnavailable);
     if (snap.settings) {
       setSettings({
@@ -451,6 +465,7 @@ export function App() {
       if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
       if (delta.timeline) setTimeline(delta.timeline);
       if (delta.codexDiagnostics) setCodexDiagnostics(delta.codexDiagnostics);
+      if (delta.updateInfo !== undefined) setUpdateInfo(delta.updateInfo);
       if (delta.lastModifiedFile !== undefined) setLastModifiedFile(delta.lastModifiedFile);
       if (delta.treeMeta) {
         setTreeMeta(delta.treeMeta);
@@ -902,6 +917,40 @@ export function App() {
             onUpdateSettings={handleUpdateSettings}
             onSwitchDataDir={handleSwitchDataDir}
           />
+
+          {updateInfo && dismissedUpdateVer !== updateInfo.latestVersion && (
+            <span className="ag-update-pill" title={`Update available: v${updateInfo.latestVersion} (current v${updateInfo.currentVersion}). Click to copy: ${updateInfo.command}`}>
+              <button
+                type="button"
+                className="ag-update-copy"
+                onClick={() => {
+                  void copyToClipboard(updateInfo.command).then((ok) => {
+                    if (ok) {
+                      setUpdateCopied(true);
+                      setTimeout(() => setUpdateCopied(false), 2000);
+                    }
+                  });
+                }}
+              >
+                {updateCopied ? 'Copied!' : `↑ v${updateInfo.latestVersion}`}
+              </button>
+              <button
+                type="button"
+                className="ag-update-dismiss"
+                aria-label="Dismiss update notice"
+                onClick={() => {
+                  setDismissedUpdateVer(updateInfo.latestVersion);
+                  try {
+                    localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latestVersion);
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+              >
+                ×
+              </button>
+            </span>
+          )}
 
           <span
             className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'active' : ''}`}
