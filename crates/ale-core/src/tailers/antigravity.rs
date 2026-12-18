@@ -241,7 +241,7 @@ impl AntigravityTailer {
                     cursor.model = Some(m.to_string());
                 }
                 if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
-                    if cursor.affinity == WorkspaceAffinity::Unknown
+                    if cursor.affinity != WorkspaceAffinity::Match
                         && normalize_windows_path(content).to_lowercase().contains(&norm_root_lower)
                     {
                         cursor.affinity = WorkspaceAffinity::Match;
@@ -270,7 +270,7 @@ impl AntigravityTailer {
                                     }
                                 }
                             }
-                            if cursor.affinity == WorkspaceAffinity::Unknown {
+                            if cursor.affinity != WorkspaceAffinity::Match {
                                 for k in ["CommandLine", "command", "Prompt"] {
                                     if let Some(raw_s) = args.get(k).and_then(|x| x.as_str()) {
                                         let s = unquote_json_arg(raw_s);
@@ -466,7 +466,7 @@ impl AntigravityTailer {
             }
         }
         if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
-            if cursor.affinity == WorkspaceAffinity::Unknown {
+            if cursor.affinity != WorkspaceAffinity::Match {
                 if let Some(root) = ws_root {
                     let norm_root_lower = normalize_windows_path(root).to_lowercase();
                     if normalize_windows_path(content).to_lowercase().contains(&norm_root_lower) {
@@ -504,7 +504,7 @@ impl AntigravityTailer {
                                 }
                             }
                         }
-                        if cursor.affinity == WorkspaceAffinity::Unknown {
+                        if cursor.affinity != WorkspaceAffinity::Match {
                             for k in ["CommandLine", "command", "Prompt"] {
                                 if let Some(raw_s) = args.get(k).and_then(|x| x.as_str()) {
                                     let s = unquote_json_arg(raw_s);
@@ -900,6 +900,60 @@ mod subagent_link_tests {
 
         assert!(tailer.read_pending().is_empty());
         assert!(state.file_state.statuses_map().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_workspace_session_upgrades_from_other_to_match() {
+        let root = std::env::temp_dir().join(format!("ale-agy-cross-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("code-mindmap");
+        let other_ws = root.join("Soft_v3");
+        let brain = root.join("brain");
+        let conv = brain.join("conv-cross").join(".system_generated").join("logs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&other_ws).unwrap();
+        fs::create_dir_all(&conv).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let other_file = other_ws.join("external.txt").to_string_lossy().into_owned();
+        let target_file = ws.join("src").join("main.rs").to_string_lossy().into_owned();
+
+        // Line 1: session first touches an external workspace -> sets affinity = Other.
+        let l1 = serde_json::json!({
+            "step_index": 1,
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": other_file } }]
+        });
+        let transcript = conv.join("transcript.jsonl");
+        fs::write(&transcript, format!("{l1}\n")).unwrap();
+
+        let mut tailer = AntigravityTailer::new(Some(brain));
+        let mut state = StateEngine::default();
+        state.workspace_root = Some(ws_str.clone());
+        tailer.hydrate(&mut state);
+
+        // Line 2: later in the same session, a CommandLine mentions the active workspace,
+        // and Line 3 reads a file inside the active workspace.
+        let l2 = serde_json::json!({
+            "step_index": 2,
+            "tool_calls": [{
+                "name": "run_command",
+                "args": { "CommandLine": format!("dir {ws_str}") }
+            }]
+        });
+        let l3 = serde_json::json!({
+            "step_index": 3,
+            "tool_calls": [{ "name": "read_file", "args": { "Path": target_file } }]
+        });
+        fs::write(&transcript, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
+
+        tailer.poll(&mut state);
+
+        assert!(
+            state.file_state.statuses_map().contains_key("src/main.rs"),
+            "expected cross-workspace session to upgrade from Other to Match and record src/main.rs"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

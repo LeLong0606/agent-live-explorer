@@ -154,4 +154,14 @@ describe('model-context registry & evaluator', () => {
     expect(formatContextLimit(400_000)).toBe('400k');
     expect(formatContextLimit(200_000)).toBe('200k');
   });
+
+  it('allows usedPct to exceed 100% when context overflows model limit', () => {
+    const over = evaluateContextUsage(230_000, 'claude-sonnet-4', {
+      contextWarnMode: 'auto',
+      contextWarnTokens: 450_000,
+      customContextMaxTokens: null,
+    });
+    expect(over.usedPct).toBe(115);
+    expect(over.level).toBe('high');
+  });
 });

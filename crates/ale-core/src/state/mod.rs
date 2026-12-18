@@ -3,7 +3,7 @@ pub mod file_state;
 pub mod path_utils;
 pub mod subagents;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -128,6 +128,38 @@ impl DirtyFlags {
     }
 }
 
+const WORKSPACE_CACHE_CAP: usize = 5;
+
+struct WorkspaceCacheEntry {
+    file_state: FileStateMachine,
+    subagents: SubagentRegistry,
+    commands: CommandStore,
+    codex_diagnostics: CodexDiagnostics,
+}
+
+impl std::fmt::Debug for WorkspaceCacheEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceCacheEntry").finish()
+    }
+}
+
+fn workspace_cache_key(workspace_root: Option<&str>, project_key: &str) -> Option<String> {
+    if !project_key.is_empty() {
+        Some(project_key.to_string())
+    } else {
+        workspace_root
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 #[derive(Debug, Default)]
 pub struct StateEngine {
     pub epoch: u64,
@@ -142,10 +174,16 @@ pub struct StateEngine {
     pub codex_diagnostics: CodexDiagnostics,
     pub dirty: DirtyFlags,
     pub db_dirty_agents: bool,
+    pub last_workspace_cache_hit: bool,
+    workspace_cache: VecDeque<(String, WorkspaceCacheEntry)>,
+    live_hub: Option<crate::db::endpoint::LiveEventHub>,
     cmd_seq: u64,
 }
 
 impl StateEngine {
+    pub fn set_live_hub(&mut self, hub: Option<crate::db::endpoint::LiveEventHub>) {
+        self.live_hub = hub;
+    }
     pub fn next_cmd_seq(&mut self) -> u64 {
         self.cmd_seq += 1;
         self.cmd_seq
@@ -164,17 +202,71 @@ impl StateEngine {
         db: Option<&DbHandle>,
     ) -> Option<String> {
         clear_canonical_cache();
+        let prev_key = workspace_cache_key(self.workspace_root.as_deref(), &self.project_key);
+        let next_key = workspace_cache_key(workspace_root.as_deref(), &project_key);
+
+        let cached_entry = if prev_key.as_deref() != next_key.as_deref() {
+            next_key.as_deref().and_then(|nk| {
+                self.workspace_cache
+                    .iter()
+                    .position(|(k, _)| k == nk)
+                    .and_then(|pos| self.workspace_cache.remove(pos).map(|(_, e)| e))
+            })
+        } else {
+            None
+        };
+
+        if let Some(pk) = prev_key {
+            if next_key.as_deref() != Some(pk.as_str()) {
+                let entry = WorkspaceCacheEntry {
+                    file_state: std::mem::take(&mut self.file_state),
+                    subagents: std::mem::take(&mut self.subagents),
+                    commands: std::mem::take(&mut self.commands),
+                    codex_diagnostics: std::mem::take(&mut self.codex_diagnostics),
+                };
+                self.workspace_cache.retain(|(k, _)| k != &pk);
+                self.workspace_cache.push_back((pk, entry));
+                while self.workspace_cache.len() > WORKSPACE_CACHE_CAP {
+                    self.workspace_cache.pop_front();
+                }
+            }
+        }
+
         self.epoch += 1;
         self.seq = 0;
         self.workspace_root = workspace_root;
         self.workspace_name = workspace_name;
         self.project_key = project_key.clone();
+        self.dirty.clear();
+        self.db_dirty_agents = false;
+
+        if let Some(entry) = cached_entry {
+            self.file_state = entry.file_state;
+            self.subagents = entry.subagents;
+            self.commands = entry.commands;
+            self.codex_diagnostics = entry.codex_diagnostics;
+            self.file_state
+                .set_guarded_patterns(self.settings.guarded_paths.clone());
+            self.subagents
+                .set_custom_rates(self.settings.custom_model_rates.clone());
+            self.subagents
+                .set_subscription_providers(self.settings.subscription_providers.clone());
+            self.file_state.tick_expire(now_epoch_ms());
+            self.last_workspace_cache_hit = true;
+            self.dirty.files = true;
+            self.dirty.agents = true;
+            self.dirty.commands = true;
+            self.dirty.timeline = true;
+            self.dirty.metrics = true;
+            self.dirty.diagnostics = true;
+            return None;
+        }
+
+        self.last_workspace_cache_hit = false;
         self.file_state.clear();
         self.subagents.clear();
         self.commands.clear();
         self.codex_diagnostics = CodexDiagnostics::default();
-        self.dirty.clear();
-        self.db_dirty_agents = false;
 
         let mut restored_session = None;
         if let Some(db) = db {
@@ -226,6 +318,47 @@ impl StateEngine {
         restored_session
     }
 
+    pub fn clear_workspace_cache(&mut self) {
+        clear_canonical_cache();
+        self.workspace_cache.clear();
+        self.last_workspace_cache_hit = false;
+        self.epoch += 1;
+        self.seq = 0;
+        self.file_state.clear();
+        self.subagents.clear();
+        self.commands.clear();
+        self.codex_diagnostics = CodexDiagnostics::default();
+        self.db_dirty_agents = false;
+        self.dirty.files = true;
+        self.dirty.agents = true;
+        self.dirty.commands = true;
+        self.dirty.timeline = true;
+        self.dirty.metrics = true;
+        self.dirty.diagnostics = true;
+    }
+
+    pub fn evict_project_state(&mut self, project: &str) {
+        self.workspace_cache.retain(|(k, _)| k != project);
+        let active_matches = self.project_key == project
+            || self.workspace_root.as_deref() == Some(project);
+        if active_matches {
+            self.last_workspace_cache_hit = false;
+            self.epoch += 1;
+            self.seq = 0;
+            self.file_state.clear();
+            self.subagents.clear();
+            self.commands.clear();
+            self.codex_diagnostics = CodexDiagnostics::default();
+            self.db_dirty_agents = false;
+            self.dirty.files = true;
+            self.dirty.agents = true;
+            self.dirty.commands = true;
+            self.dirty.timeline = true;
+            self.dirty.metrics = true;
+            self.dirty.diagnostics = true;
+        }
+    }
+
     pub fn update_settings(&mut self, settings: PluginSettings) {
         let sub_changed = self.settings.subscription_providers != settings.subscription_providers;
         self.file_state.set_guarded_patterns(settings.guarded_paths.clone());
@@ -241,6 +374,22 @@ impl StateEngine {
     pub fn ingest_event(&mut self, ev: &NormalizedToolEvent) {
         if self.file_state.ingest(ev) {
             self.dirty.files = true;
+            if let Some(hub) = &self.live_hub {
+                let action = match ev.action.as_str() {
+                    "reading" | "read" => "read",
+                    "creating" | "create" => "create",
+                    "deleting" | "delete" => "delete",
+                    _ => "edit",
+                };
+                let payload = json!({
+                    "relPath": ev.rel_path,
+                    "action": action,
+                    "agentId": ev.agent_id,
+                    "provider": ev.provider,
+                    "ts": ev.timestamp,
+                });
+                hub.publish(payload.to_string());
+            }
         }
         if let Some(agent_id) = ev.agent_id.as_deref() {
             let verb = match ev.action.as_str() {
@@ -425,6 +574,7 @@ impl StateEngine {
             "tokenMetrics": self.subagents.get_token_metrics(),
             "timeline": self.subagents.get_timeline(),
             "codexDiagnostics": self.codex_diagnostics,
+            "providerBilling": crate::pricing::detect_provider_billing(),
         })
     }
 
@@ -690,5 +840,81 @@ mod stress_tests {
         assert!(tool_logs
             .iter()
             .all(|l| l.detail.as_deref().unwrap_or("").starts_with("Exit 0")));
+    }
+
+    #[test]
+    fn workspace_lru_cache_evicts_oldest_beyond_five() {
+        let mut st = StateEngine::default();
+        for i in 1..=6 {
+            let ws = format!("ws-{i}");
+            st.set_workspace(Some(ws.clone()), Some(ws.clone()), ws.clone(), None);
+            assert!(!st.last_workspace_cache_hit);
+            st.ingest_event(&NormalizedToolEvent {
+                kind: "tool_start".into(),
+                tool_name: "read_file".into(),
+                file_path: format!("/repo/{ws}/f{i}.rs"),
+                rel_path: format!("f{i}.rs"),
+                action: "reading".into(),
+                timestamp: now_epoch_ms(),
+                source: "transcript".into(),
+                agent_id: Some("main".into()),
+                agent_role: None,
+                agent_model: None,
+                agent_color: None,
+                provider: Some("antigravity".into()),
+                root_conv_id: None,
+            });
+        }
+        // Currently on ws-6; ws-2..=ws-5 are in cache (ws-1 was evicted when ws-6 saved ws-5).
+        // Wait: when we switched to ws-6, ws-5 was saved (cache = [ws-1, ws-2, ws-3, ws-4, ws-5], len 5).
+        // Switching to ws-7 or checking ws-2 first? Let's switch to ws-7 so ws-6 is saved and ws-1 is evicted!
+        st.set_workspace(Some("ws-7".into()), Some("ws-7".into()), "ws-7".into(), None);
+        assert!(!st.last_workspace_cache_hit);
+
+        // Now cache holds [ws-2, ws-3, ws-4, ws-5, ws-6] -> ws-1 must be a cache miss.
+        st.set_workspace(Some("ws-1".into()), Some("ws-1".into()), "ws-1".into(), None);
+        assert!(!st.last_workspace_cache_hit);
+        assert!(st.file_state.statuses_map().is_empty());
+
+        // Switching back to ws-3 (which was not evicted) must hit cache and preserve f3.rs.
+        st.set_workspace(Some("ws-3".into()), Some("ws-3".into()), "ws-3".into(), None);
+        assert!(st.last_workspace_cache_hit);
+        assert!(st.file_state.statuses_map().contains_key("f3.rs"));
+    }
+
+    #[test]
+    fn workspace_lru_cache_expires_stale_reading_and_writing_badges_on_restore() {
+        let mut st = StateEngine::default();
+        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into(), None);
+        let old_ts = now_epoch_ms() - 120_000;
+        for (rel, action) in [("old_read.rs", "reading"), ("old_write.rs", "writing")] {
+            st.ingest_event(&NormalizedToolEvent {
+                kind: "tool_start".into(),
+                tool_name: "tool".into(),
+                file_path: format!("/repo/ws-a/{rel}"),
+                rel_path: rel.into(),
+                action: action.into(),
+                timestamp: old_ts,
+                source: "transcript".into(),
+                agent_id: Some("main".into()),
+                agent_role: None,
+                agent_model: None,
+                agent_color: None,
+                provider: Some("antigravity".into()),
+                root_conv_id: None,
+            });
+        }
+        st.set_workspace(Some("ws-b".into()), Some("ws-b".into()), "ws-b".into(), None);
+        assert!(!st.last_workspace_cache_hit);
+
+        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into(), None);
+        assert!(st.last_workspace_cache_hit);
+        let map = st.file_state.statuses_map();
+        assert!(!map.contains_key("old_read.rs"), "stale reading badge should expire on restore");
+        assert_eq!(
+            map.get("old_write.rs").map(|e| e.state.as_str()),
+            Some("recently_modified"),
+            "stale writing badge should transition to recently_modified on restore"
+        );
     }
 }

@@ -14,7 +14,7 @@ use redb::Database;
 use serde_json::json;
 use tantivy::ReloadPolicy;
 
-use endpoint::{try_query_loopback, EndpointHandle, LoopbackQueryReq};
+use endpoint::{try_query_loopback, EndpointHandle, LiveEventHub, LoopbackQueryReq};
 use queries::{
     query_agents_on_db, query_cli_on_handles, query_commands_on_db, query_latest_session_on_db,
     query_logs_on_db,
@@ -54,6 +54,7 @@ pub struct DbHandle {
     cache: Arc<Mutex<RollupCache>>,
     worker: Option<std::thread::JoinHandle<()>>,
     endpoint: Option<EndpointHandle>,
+    live_hub: LiveEventHub,
     dropped_writes: AtomicU64,
 }
 
@@ -91,6 +92,7 @@ impl DbHandle {
         let search_idx_arc = Arc::new(search_index);
         let search_reader_arc = Arc::new(search_reader);
 
+        let live_hub = LiveEventHub::new();
         let endpoint = EndpointHandle::start(
             data_dir,
             Arc::clone(&db),
@@ -98,6 +100,7 @@ impl DbHandle {
             Arc::clone(&search_reader_arc),
             search_fields,
             tx.clone(),
+            live_hub.clone(),
         )
         .map_err(|e| {
             eprintln!("[ale-core] loopback endpoint disabled: {e}");
@@ -121,8 +124,13 @@ impl DbHandle {
             cache,
             worker: Some(worker),
             endpoint,
+            live_hub,
             dropped_writes: AtomicU64::new(0),
         })
+    }
+
+    pub fn live_hub(&self) -> LiveEventHub {
+        self.live_hub.clone()
     }
 
     fn send_cmd(&self, cmd: WriteCmd) -> Result<(), String> {
@@ -156,6 +164,19 @@ impl DbHandle {
         providers: std::collections::HashSet<String>,
     ) -> Result<(), String> {
         self.send_cmd(WriteCmd::ZeroSubscriptionCosts(providers))
+    }
+
+    pub fn clear_project_data(&self, project: &str) -> Result<(), String> {
+        if project.is_empty() {
+            return Err("Missing project".to_string());
+        }
+        let (ack_tx, ack_rx) = bounded(1);
+        self.tx
+            .send(WriteCmd::ClearProject(project.to_string(), ack_tx))
+            .map_err(|e| format!("DB writer disconnected: {e}"))?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("DB clear project timed out: {e}"))?
     }
 
     pub fn flush(&self) {
@@ -352,6 +373,27 @@ pub fn switch_data_dir(
             Err(format!("Failed to open new DB (rolled back): {e}"))
         }
     }
+}
+
+pub fn reset_all_data(current: &mut Option<DbHandle>) -> Result<PathBuf, String> {
+    let data_dir = current
+        .as_ref()
+        .ok_or_else(|| "DB not initialized".to_string())?
+        .data_dir
+        .clone();
+
+    if let Some(mut handle) = current.take() {
+        handle.shutdown();
+    }
+
+    let gdir = graph_dir(&data_dir);
+    if gdir.exists() {
+        fs::remove_dir_all(&gdir).map_err(|e| format!("Failed to remove ale.graph: {e}"))?;
+    }
+
+    let next = DbHandle::open(&data_dir)?;
+    *current = Some(next);
+    Ok(data_dir)
 }
 
 #[allow(dead_code)]
@@ -1476,6 +1518,155 @@ mod tests {
         assert!((cld.cost_usd - 8.89).abs() < 1e-6);
 
         drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_project_data_removes_only_target_project() {
+        let base = std::env::temp_dir().join(format!("ale-redb-clear-proj-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let db = DbHandle::open(&base).unwrap();
+        let (today, _) = today_utc_strings();
+
+        for (proj, sid, aid) in [("proj-a", "sa", "ag-a"), ("proj-b", "sb", "ag-b")] {
+            db.record_usage(UsageInput {
+                session_id: sid.into(),
+                request_id: aid.into(),
+                message_id: "live-cum".into(),
+                project: proj.into(),
+                model: "claude-sonnet-4".into(),
+                day: today.clone(),
+                ts: 1000,
+                tokens_in: 50_000,
+                tokens_out: 5_000,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+                custom_rates: None,
+                cost_usd_override: Some(1.25),
+            })
+            .unwrap();
+            db.upsert_agent(AgentInput {
+                id: aid.into(),
+                project: proj.into(),
+                session_id: sid.into(),
+                parent_agent_id: None,
+                role: "Coder".into(),
+                type_name: "main".into(),
+                provider: "claude-code".into(),
+                model: "claude-sonnet-4".into(),
+                color: "#fff".into(),
+                is_main: true,
+                status: "idle".into(),
+                started_at: 1000,
+                updated_at: 2000,
+                turns: 1,
+                files_touched: 1,
+                input_tokens: 50_000,
+                output_tokens: 5_000,
+                cache_read_tokens: 0,
+                cache_write_5m_tokens: 0,
+                cache_write_1h_tokens: 0,
+                cost_usd: 1.25,
+                last_thinking: "done".into(),
+            })
+            .unwrap();
+            db.record_log(LogInput {
+                session_id: sid.into(),
+                project: proj.into(),
+                kind: "file".into(),
+                day: today.clone(),
+                ts: 1500,
+                payload: "edited".into(),
+                agent_id: aid.into(),
+                agent_role: "Coder".into(),
+                agent_color: "#fff".into(),
+                title: "Edited main.rs".into(),
+                detail: String::new(),
+                provider: "claude-code".into(),
+                rel_path: "src/main.rs".into(),
+                action: "writing".into(),
+                step_key: "step-1".into(),
+            })
+            .unwrap();
+        }
+
+        let before = db.query_summary_for_day(Some(&today));
+        assert!(before.by_project.contains_key("proj-a"));
+        assert!(before.by_project.contains_key("proj-b"));
+
+        db.clear_project_data("proj-a").unwrap();
+
+        let after = db.query_summary_for_day(Some(&today));
+        assert!(!after.by_project.contains_key("proj-a"));
+        assert!(after.by_project.contains_key("proj-b"));
+        assert_eq!(db.query_logs(Some("proj-a"), None, None, None, 10).unwrap().rows.len(), 0);
+        assert_eq!(db.query_logs(Some("proj-b"), None, None, None, 10).unwrap().rows.len(), 1);
+        assert_eq!(db.query_agents(Some("proj-a"), None, 10).unwrap().len(), 0);
+        assert_eq!(db.query_agents(Some("proj-b"), None, 10).unwrap().len(), 1);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_all_data_recreates_clean_db_without_lock_errors() {
+        let base = std::env::temp_dir().join(format!("ale-redb-reset-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut slot = Some(DbHandle::open(&base).unwrap());
+        let (today, _) = today_utc_strings();
+
+        slot.as_ref()
+            .unwrap()
+            .record_usage(UsageInput {
+                session_id: "s1".into(),
+                request_id: "r1".into(),
+                message_id: "m1".into(),
+                project: "proj-x".into(),
+                model: "claude-sonnet-4".into(),
+                day: today.clone(),
+                ts: 1000,
+                tokens_in: 10_000,
+                tokens_out: 1_000,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+                custom_rates: None,
+                cost_usd_override: Some(0.5),
+            })
+            .unwrap();
+        assert_eq!(slot.as_ref().unwrap().query_summary_for_day(Some(&today)).today.tokens_in, 10_000);
+
+        reset_all_data(&mut slot).unwrap();
+        assert!(slot.is_some());
+        let empty = slot.as_ref().unwrap().query_summary_for_day(Some(&today));
+        assert_eq!(empty.today.tokens_in, 0);
+        assert!(empty.by_project.is_empty());
+
+        // Subsequent writes into recreated DB must succeed cleanly.
+        slot.as_ref()
+            .unwrap()
+            .record_log(LogInput {
+                session_id: "s2".into(),
+                project: "proj-y".into(),
+                kind: "status".into(),
+                day: today.clone(),
+                ts: 2000,
+                payload: "fresh".into(),
+                agent_id: "ag2".into(),
+                agent_role: "Agent".into(),
+                agent_color: "#fff".into(),
+                title: "Fresh".into(),
+                detail: String::new(),
+                provider: "antigravity".into(),
+                rel_path: String::new(),
+                action: String::new(),
+                step_key: String::new(),
+            })
+            .unwrap();
+        assert_eq!(slot.as_ref().unwrap().query_logs(Some("proj-y"), None, None, None, 10).unwrap().rows.len(), 1);
+
+        drop(slot);
         let _ = fs::remove_dir_all(&base);
     }
 }

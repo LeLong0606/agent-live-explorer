@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CodexDiagnostics, PluginSettings } from '../../shared/types.ts';
+import type { CodexDiagnostics, PluginSettings, ProviderBillingInfo } from '../../shared/types.ts';
 import { playChime } from '../utils/sound.ts';
 
 type Props = {
   settings: PluginSettings;
   currentDataDir?: string;
   codexDiagnostics?: CodexDiagnostics;
+  providerBilling?: Record<string, ProviderBillingInfo>;
   onUpdateSettings: (partial: Partial<PluginSettings>) => Promise<void>;
   onSwitchDataDir?: (
     dataDir: string,
     migrate: boolean
   ) => Promise<{ ok: boolean; dataDir: string; warning?: string | null; error?: string }>;
+  onResyncWorkspace?: () => Promise<boolean>;
+  onRestartCore?: () => Promise<boolean>;
+  onClearLocalData?: (scope: 'project' | 'all') => Promise<{ ok: boolean; error?: string }>;
 };
 
 const SYNC_HINTS = ['onedrive', 'dropbox', 'icloud', 'mobile documents'];
@@ -19,8 +23,12 @@ export function SettingsPopover({
   settings,
   currentDataDir,
   codexDiagnostics,
+  providerBilling,
   onUpdateSettings,
   onSwitchDataDir,
+  onResyncWorkspace,
+  onRestartCore,
+  onClearLocalData,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [newPattern, setNewPattern] = useState('');
@@ -28,6 +36,10 @@ export function SettingsPopover({
   const [dataDirInput, setDataDirInput] = useState(settings.dataDir ?? currentDataDir ?? '');
   const [migrateDb, setMigrateDb] = useState(true);
   const [dirStatus, setDirStatus] = useState<string | null>(null);
+  const [maintBusy, setMaintBusy] = useState<string | null>(null);
+  const [maintStatus, setMaintStatus] = useState<string | null>(null);
+  const [confirmClearScope, setConfirmClearScope] = useState<'project' | 'all' | null>(null);
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dailyBudget, setDailyBudget] = useState(
     settings.dailyBudgetUsd != null ? String(settings.dailyBudgetUsd) : ''
   );
@@ -100,6 +112,63 @@ export function SettingsPopover({
       customModelRates: parsedRates,
     });
     setDirStatus('Billing settings saved.');
+  };
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
+  const armConfirmClear = (scope: 'project' | 'all') => {
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    setConfirmClearScope(scope);
+    confirmTimerRef.current = setTimeout(() => {
+      confirmTimerRef.current = null;
+      setConfirmClearScope(null);
+    }, 5000);
+  };
+
+  const handleMaintResync = async () => {
+    if (!onResyncWorkspace || maintBusy) return;
+    setMaintBusy('resync');
+    setMaintStatus('Clearing RAM cache & resyncing...');
+    const ok = await onResyncWorkspace();
+    setMaintBusy(null);
+    setMaintStatus(ok ? 'RAM cache cleared & workspace synced.' : 'Resync failed.');
+  };
+
+  const handleMaintRestart = async () => {
+    if (!onRestartCore || maintBusy) return;
+    setMaintBusy('restart');
+    setMaintStatus('Restarting ale-core engine...');
+    const ok = await onRestartCore();
+    setMaintBusy(null);
+    setMaintStatus(ok ? 'Engine restarted cleanly.' : 'Engine restart failed.');
+  };
+
+  const handleMaintClear = async (scope: 'project' | 'all') => {
+    if (!onClearLocalData || maintBusy) return;
+    if (confirmClearScope !== scope) {
+      armConfirmClear(scope);
+      return;
+    }
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmClearScope(null);
+    setMaintBusy(scope);
+    setMaintStatus(scope === 'all' ? 'Resetting all local DB data...' : 'Clearing project data...');
+    const res = await onClearLocalData(scope);
+    setMaintBusy(null);
+    setMaintStatus(
+      res.ok
+        ? scope === 'all'
+          ? 'All local DB data cleared.'
+          : 'Current project data cleared.'
+        : res.error || 'Failed to clear local data.'
+    );
   };
 
   useEffect(() => {
@@ -306,6 +375,15 @@ export function SettingsPopover({
               ).map((item) => {
                 const subList = settings.subscriptionProviders ?? ['antigravity', 'codex'];
                 const isSub = subList.includes(item.key);
+                const detected = providerBilling?.[item.key];
+                const detectedTag =
+                  detected?.mode === 'subscription'
+                    ? 'Auto: Sub'
+                    : detected?.mode === 'api-gateway'
+                      ? 'Auto: Gateway'
+                      : detected?.mode === 'api'
+                        ? 'Auto: API'
+                        : null;
                 return (
                   <button
                     key={item.key}
@@ -317,13 +395,17 @@ export function SettingsPopover({
                         : [...subList, item.key];
                       void onUpdateSettings({ subscriptionProviders: next });
                     }}
-                    title={
+                    title={[
                       isSub
                         ? `${item.label}: Subscription plan ($0 API spend)`
-                        : `${item.label}: Billed at API token rates`
-                    }
+                        : `${item.label}: Billed at API token rates (~est)`,
+                      detected ? `Detected: ${detected.mode} (${detected.reason})` : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n')}
                   >
                     {item.label}
+                    {detectedTag ? ` · ${detectedTag}` : ''}
                   </button>
                 );
               })}
@@ -508,6 +590,68 @@ export function SettingsPopover({
               </button>
             </div>
             {dirStatus && <div className="ag-settings-hint">{dirStatus}</div>}
+          </div>
+
+          <div className="ag-settings-section">
+            <div className="ag-settings-label">Maintenance &amp; Data</div>
+            <div className="ag-maint-actions">
+              {onResyncWorkspace && (
+                <button
+                  type="button"
+                  className="ag-btn"
+                  disabled={maintBusy !== null}
+                  onClick={() => void handleMaintResync()}
+                  title="Clear 5-workspace RAM cache and reload file tree & git status"
+                >
+                  {maintBusy === 'resync' ? 'Syncing...' : 'Clear RAM Cache & Resync'}
+                </button>
+              )}
+              {onRestartCore && (
+                <button
+                  type="button"
+                  className="ag-btn"
+                  disabled={maintBusy !== null}
+                  onClick={() => void handleMaintRestart()}
+                  title="Restart ale-core.exe sidecar process (keeps DB and settings)"
+                >
+                  {maintBusy === 'restart' ? 'Restarting...' : 'Restart Engine'}
+                </button>
+              )}
+            </div>
+            {onClearLocalData && (
+              <div className="ag-maint-actions" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className={`ag-btn ${confirmClearScope === 'project' ? 'danger' : ''}`}
+                  disabled={maintBusy !== null}
+                  onClick={() => void handleMaintClear('project')}
+                  title="Delete saved logs, agents, and cost rollups for the current project only"
+                >
+                  {maintBusy === 'project'
+                    ? 'Clearing...'
+                    : confirmClearScope === 'project'
+                      ? 'Confirm Clear Project?'
+                      : 'Clear Current Project'}
+                </button>
+                <button
+                  type="button"
+                  className={`ag-btn ${confirmClearScope === 'all' ? 'danger' : ''}`}
+                  disabled={maintBusy !== null}
+                  onClick={() => void handleMaintClear('all')}
+                  title="Wipe entire local Redb + Tantivy database across all projects (keeps settings)"
+                >
+                  {maintBusy === 'all'
+                    ? 'Resetting...'
+                    : confirmClearScope === 'all'
+                      ? 'Confirm Reset All?'
+                      : 'Reset All Data'}
+                </button>
+              </div>
+            )}
+            <div className="ag-settings-hint">
+              Never touches your code or original AI transcripts. Destructive actions require 2 clicks.
+            </div>
+            {maintStatus && <div className="ag-settings-hint">{maintStatus}</div>}
           </div>
         </div>
       )}

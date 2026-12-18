@@ -5,11 +5,9 @@ import {
   type AgentInfo,
   type CommandWindowEntry,
   type DeltaPanelEvent,
-  type FileRefsPayload,
   type FileStatusEntry,
   type GitFileChange,
   type PluginSettings,
-  type RefFileSearchResult,
   type TimelineEvent,
   type TokenMetrics,
   type TreeNode,
@@ -17,17 +15,16 @@ import {
   type UpdateInfo,
   type UsageSummaryPayload,
   type WorkspaceSnapshot,
+  type WorkspaceSummary,
 } from '../shared/types.ts';
 import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
 import { AgentsMonitor } from './components/AgentsMonitor.tsx';
 import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { ConversationSwitcher } from './components/ConversationSwitcher.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
-import { RefGraphView } from './components/RefGraphView.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
 import { createTransport } from './transport.ts';
-import { resolveEffectiveRefFocus, type ManualRefFocus } from './utils/ref-search.ts';
 import { applyDirChildren, collectLoadedDirs, preserveLoadedChildren } from './utils/tree-merge.ts';
 import {
   INITIAL_FOLLOW,
@@ -115,25 +112,18 @@ export function App() {
   const [follow, setFollow] = useState<FollowState>(INITIAL_FOLLOW);
   const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
   const [codexDiagnostics, setCodexDiagnostics] = useState<WorkspaceSnapshot['codexDiagnostics']>();
+  const [providerBilling, setProviderBilling] = useState<WorkspaceSnapshot['providerBilling']>();
   const [coreUnavailable, setCoreUnavailable] = useState<WorkspaceSnapshot['coreUnavailable']>();
   const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [inspectedFile, setInspectedFile] = useState<string | null>(null);
   const [editorNotice, setEditorNotice] = useState<string | null>(null);
-  const [filesViewMode, setFilesViewMode] = useState<'tree' | 'refs'>('tree');
-  const [refAutoFollow, setRefAutoFollow] = useState<boolean>(true);
-  const [refPinnedPath, setRefPinnedPath] = useState<string | null>(null);
-  const [refManualFocus, setRefManualFocus] = useState<ManualRefFocus | null>(null);
-  const [refHistory, setRefHistory] = useState<string[]>([]);
-  const [fileRefs, setFileRefs] = useState<FileRefsPayload | null>(null);
-  const [refsLoading, setRefsLoading] = useState<boolean>(false);
-  const [refsError, setRefsError] = useState<string | null>(null);
-  const [refSearchQuery, setRefSearchQuery] = useState<string>('');
-  const [refSearchResult, setRefSearchResult] = useState<RefFileSearchResult | null>(null);
-  const [refSearchLoading, setRefSearchLoading] = useState<boolean>(false);
-  const [refSearchError, setRefSearchError] = useState<string | null>(null);
-  const refSearchSeqRef = useRef<number>(0);
   const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
+  const [bgSyncing, setBgSyncing] = useState(false);
+  const [resyncBusy, setResyncBusy] = useState(false);
+  const [wsPickerOpen, setWsPickerOpen] = useState(false);
+  const [wsList, setWsList] = useState<WorkspaceSummary[]>([]);
+  const wsPickerRef = useRef<HTMLDivElement | null>(null);
   const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
   const conversations = useMemo(() => buildConversations(allAgents), [allAgents]);
@@ -218,8 +208,10 @@ export function App() {
     setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
     setTimeline(snap.timeline ?? []);
     setCodexDiagnostics(snap.codexDiagnostics);
+    if (snap.providerBilling) setProviderBilling(snap.providerBilling);
     setUpdateInfo(snap.updateInfo ?? null);
     setCoreUnavailable(snap.coreUnavailable);
+    setBgSyncing(Boolean(snap.syncing));
     if (snap.settings) {
       setSettings({
         ...DEFAULT_PLUGIN_SETTINGS,
@@ -456,6 +448,15 @@ export function App() {
 
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
       setCoreUnavailable(undefined);
+      if (delta.needsSnapshot) {
+        void transport
+          .getSnapshot()
+          .then((snap) => {
+            if (!cancelled) applySnapshot(snap);
+          })
+          .catch(() => {});
+        return;
+      }
       if (delta.statuses) setStatuses(delta.statuses);
       if (delta.fileStatuses !== undefined) setFileStatuses(delta.fileStatuses);
       if (delta.gitChanges) setGitChanges(delta.gitChanges);
@@ -637,169 +638,6 @@ export function App() {
     return () => clearTimeout(timer);
   }, [editorNotice]);
 
-  useEffect(() => {
-    refSearchSeqRef.current += 1;
-    setRefPinnedPath(null);
-    setRefManualFocus(null);
-    setRefHistory([]);
-    setFileRefs(null);
-    setRefsError(null);
-    setRefSearchQuery('');
-    setRefSearchResult(null);
-    setRefSearchLoading(false);
-    setRefSearchError(null);
-  }, [workspaceRoot]);
-
-  useEffect(() => {
-    if (!refAutoFollow || !refManualFocus) return;
-    for (const entry of Object.values(statuses)) {
-      if (
-        entry.state !== 'idle' &&
-        entry.state !== 'recently_modified' &&
-        entry.updatedAt > refManualFocus.at
-      ) {
-        setRefManualFocus(null);
-        return;
-      }
-    }
-  }, [refAutoFollow, refManualFocus, statuses]);
-
-  const effectiveRefFocus = useMemo(
-    () =>
-      resolveEffectiveRefFocus({
-        refAutoFollow,
-        refPinnedPath,
-        refManualFocus,
-        statuses,
-        lastModifiedFile,
-        selectedPath,
-        pinnedFiles,
-        gitChanges,
-      }),
-    [refAutoFollow, refPinnedPath, refManualFocus, statuses, lastModifiedFile, selectedPath, pinnedFiles, gitChanges]
-  );
-
-  const gitChangeCount = Object.keys(gitChanges).length;
-
-  useEffect(() => {
-    const trimmed = refSearchQuery.trim();
-    const seq = ++refSearchSeqRef.current;
-    if (activeTab !== 'files' || filesViewMode !== 'refs' || !workspaceRoot || !trimmed) {
-      setRefSearchLoading(false);
-      setRefSearchError(null);
-      if (!trimmed) setRefSearchResult(null);
-      return;
-    }
-    setRefSearchLoading(true);
-    setRefSearchError(null);
-    const timer = setTimeout(() => {
-      void transport
-        .searchRefFiles(trimmed, 30)
-        .then((res) => {
-          if (refSearchSeqRef.current !== seq) return;
-          setRefSearchResult(res);
-        })
-        .catch((err) => {
-          if (refSearchSeqRef.current !== seq) return;
-          setRefSearchError(err instanceof Error ? err.message : 'Search failed.');
-        })
-        .finally(() => {
-          if (refSearchSeqRef.current === seq) setRefSearchLoading(false);
-        });
-    }, 150);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [activeTab, filesViewMode, workspaceRoot, refSearchQuery, transport]);
-
-  useEffect(() => {
-    if (activeTab !== 'files' || filesViewMode !== 'refs' || !workspaceRoot || !effectiveRefFocus) {
-      setRefsLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setRefsLoading(true);
-    setRefsError(null);
-    void transport
-      .getFileRefs(effectiveRefFocus)
-      .then((res) => {
-        if (cancelled) return;
-        setFileRefs(res);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setRefsError(err instanceof Error ? err.message : 'Failed to load references.');
-      })
-      .finally(() => {
-        if (!cancelled) setRefsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    activeTab,
-    filesViewMode,
-    workspaceRoot,
-    effectiveRefFocus,
-    lastModifiedFile,
-    gitChangeCount,
-    transport,
-  ]);
-
-  const handleFocusRefFile = useCallback(
-    (relPath: string) => {
-      setSelectedPath(relPath);
-      setRefAutoFollow(false);
-      setRefManualFocus(null);
-      if (effectiveRefFocus && effectiveRefFocus !== relPath) {
-        setRefHistory((prev) => [...prev.slice(-29), effectiveRefFocus]);
-      }
-      setRefPinnedPath(relPath);
-    },
-    [effectiveRefFocus]
-  );
-
-  const handleSelectRefSearchResult = useCallback(
-    (relPath: string) => {
-      setSelectedPath(relPath);
-      if (effectiveRefFocus && effectiveRefFocus !== relPath) {
-        setRefHistory((prev) => [...prev.slice(-29), effectiveRefFocus]);
-      }
-      if (!refAutoFollow) {
-        setRefPinnedPath(relPath);
-      } else {
-        setRefManualFocus({ path: relPath, at: Date.now() });
-      }
-      setRefSearchQuery('');
-      setRefSearchResult(null);
-      setRefSearchError(null);
-    },
-    [effectiveRefFocus, refAutoFollow]
-  );
-
-  const handleRefBack = useCallback(() => {
-    if (refHistory.length === 0) return;
-    const nextFocus = refHistory[refHistory.length - 1];
-    setRefHistory((prev) => prev.slice(0, -1));
-    setRefAutoFollow(false);
-    setRefManualFocus(null);
-    setRefPinnedPath(nextFocus);
-    setSelectedPath(nextFocus);
-  }, [refHistory]);
-
-  const handleToggleRefAuto = useCallback(() => {
-    setRefAutoFollow((prev) => {
-      const next = !prev;
-      if (next) {
-        setRefPinnedPath(null);
-        setRefManualFocus(null);
-      } else if (effectiveRefFocus) {
-        setRefPinnedPath(effectiveRefFocus);
-      }
-      return next;
-    });
-  }, [effectiveRefFocus]);
-
   const handleRefreshTree = useCallback(async () => {
     setTreeLoading(true);
     setTreeError(null);
@@ -819,6 +657,95 @@ export function App() {
     setInspectedFile(relPath);
     setActiveTab('agents');
   };
+
+  useEffect(() => {
+    if (!wsPickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wsPickerRef.current && !wsPickerRef.current.contains(e.target as Node)) {
+        setWsPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWsPickerOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [wsPickerOpen]);
+
+  const handleToggleWsPicker = async () => {
+    const nextOpen = !wsPickerOpen;
+    setWsPickerOpen(nextOpen);
+    if (nextOpen) {
+      try {
+        const list = await transport.listWorkspaces();
+        setWsList(Array.isArray(list) ? list : []);
+      } catch {
+        setWsList([]);
+      }
+    }
+  };
+
+  const handleSelectWorkspace = async (id: string) => {
+    setWsPickerOpen(false);
+    try {
+      const snap = await transport.selectWorkspace(id);
+      applySnapshot(snap);
+      setTreeLoading(false);
+    } catch {
+      // ignore switch error
+    }
+  };
+
+  const handleResyncWorkspace = useCallback(async (): Promise<boolean> => {
+    if (resyncBusy) return false;
+    setResyncBusy(true);
+    try {
+      const snap = await transport.resyncWorkspace();
+      applySnapshot(snap);
+      setTreeLoading(false);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setResyncBusy(false);
+    }
+  }, [applySnapshot, resyncBusy, transport]);
+
+  const handleRestartCore = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await transport.restartCore();
+      if (res.snapshot) {
+        applySnapshot(res.snapshot);
+        setTreeLoading(false);
+      }
+      return Boolean(res.ok);
+    } catch {
+      return false;
+    }
+  }, [applySnapshot, transport]);
+
+  const handleClearLocalData = useCallback(
+    async (scope: 'project' | 'all'): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await transport.clearLocalData(scope);
+        if (res.ok && res.snapshot) {
+          applySnapshot(res.snapshot);
+          setTreeLoading(false);
+          void transport.getUsageSummary().then((s) => {
+            if (s) setUsageSummary(s);
+          });
+        }
+        return { ok: Boolean(res.ok), error: res.error };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [applySnapshot, transport]
+  );
 
   const handleUpdateSettings = async (partial: Partial<PluginSettings>) => {
     setSettings((prev) => ({
@@ -861,9 +788,47 @@ export function App() {
     <div className="ag-app">
       <PanelErrorBoundary resetKey="chrome">
       <div className="ag-topbar">
-        <div className="ag-workspace-badge">
-          <span className="ag-workspace-name">{workspaceName ?? 'Agent Live Explorer'}</span>
+        <div className="ag-workspace-badge" ref={wsPickerRef}>
+          <button
+            type="button"
+            className="ag-workspace-picker-btn"
+            onClick={() => void handleToggleWsPicker()}
+            title={workspaceRoot ? `${workspaceRoot} — Click to switch workspace` : 'Switch workspace'}
+            aria-expanded={wsPickerOpen}
+          >
+            <span className="ag-workspace-name">{workspaceName ?? 'Agent Live Explorer'}</span>
+            <span className="ag-workspace-caret" aria-hidden="true">▾</span>
+          </button>
           {branch && <span className="ag-branch-pill ag-branch-name">{branch}</span>}
+          {bgSyncing && (
+            <span
+              className="ag-syncing-dot"
+              title="Syncing workspace..."
+              aria-label="Syncing workspace"
+            />
+          )}
+          {wsPickerOpen && (
+            <div className="ag-workspace-popover" role="listbox" aria-label="Workspaces">
+              {wsList.length === 0 ? (
+                <div className="ag-workspace-empty">No workspaces found</div>
+              ) : (
+                wsList.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    role="option"
+                    aria-selected={Boolean(w.active)}
+                    className={`ag-workspace-option ${w.active ? 'active' : ''}`}
+                    onClick={() => void handleSelectWorkspace(w.id)}
+                    title={w.rootPath}
+                  >
+                    <span className="ag-workspace-opt-name">{w.name}</span>
+                    <span className="ag-workspace-opt-path">{w.rootPath}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
         </div>
         <div className="ag-topbar-actions">
           <div className="ag-tabs" role="tablist">
@@ -910,12 +875,27 @@ export function App() {
             onAuto={() => setFollow({ ...INITIAL_FOLLOW, lastSwitchAt: Date.now() })}
           />
 
+          <button
+            type="button"
+            className={`ag-icon-btn ${resyncBusy ? 'spinning' : ''}`}
+            disabled={resyncBusy}
+            onClick={() => void handleResyncWorkspace()}
+            title="Clear RAM cache & resync workspace"
+            aria-label="Clear RAM cache & resync workspace"
+          >
+            ↻
+          </button>
+
           <SettingsPopover
             settings={settings}
             currentDataDir={usageSummary?.dataDir}
             codexDiagnostics={codexDiagnostics}
+            providerBilling={providerBilling}
             onUpdateSettings={handleUpdateSettings}
             onSwitchDataDir={handleSwitchDataDir}
+            onResyncWorkspace={handleResyncWorkspace}
+            onRestartCore={handleRestartCore}
+            onClearLocalData={handleClearLocalData}
           />
 
           {updateInfo && dismissedUpdateVer !== updateInfo.latestVersion && (
@@ -966,6 +946,7 @@ export function App() {
         agents={agents}
         settings={settings}
         usageSummary={usageSummary}
+        providerBilling={providerBilling}
       />
       </PanelErrorBoundary>
 
@@ -988,33 +969,6 @@ export function App() {
         </div>
       ) : activeTab === 'files' ? (
         <div className="ag-files-tab ag-tab-panel">
-          <div className="ag-files-mode-bar">
-            <div className="ag-mode-switch" role="tablist" aria-label="Files view mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={filesViewMode === 'tree'}
-                className={`ag-mode-btn ${filesViewMode === 'tree' ? 'active' : ''}`}
-                onClick={() => setFilesViewMode('tree')}
-              >
-                Tree
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={filesViewMode === 'refs'}
-                className={`ag-mode-btn ${filesViewMode === 'refs' ? 'active' : ''}`}
-                onClick={() => setFilesViewMode('refs')}
-              >
-                Refs
-              </button>
-            </div>
-            {filesViewMode === 'refs' && effectiveRefFocus && (
-              <span className="ag-files-mode-hint" title={effectiveRefFocus}>
-                {effectiveRefFocus.split('/').pop()}
-              </span>
-            )}
-          </div>
           {editorNotice && (
             <div className="ag-tree-notice" role="alert">
               <span>{editorNotice}</span>
@@ -1028,71 +982,45 @@ export function App() {
               </button>
             </div>
           )}
-          {filesViewMode === 'tree' ? (
-            <LiveFileTree
-              key={workspaceRoot ?? 'none'}
-              tree={tree}
-              treeMeta={treeMeta}
-              treeLoading={treeLoading}
-              treeError={treeError}
-              statuses={statuses}
-              gitChanges={gitChanges}
-              selectedPath={selectedPath}
-              workspaceRoot={workspaceRoot}
-              autoExpandActiveFolders={settings.autoExpandActiveFolders}
-              onSelectFile={setSelectedPath}
-              onOpenFile={(p) => void handleOpenFile(p)}
-              onInspectInAgents={handleInspectInAgents}
-              guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
-              onToggleGuard={(pattern) => {
-                const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
-                const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
-                void handleUpdateSettings({ guardedPaths: next });
-              }}
-              onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
-              onRevertFile={async (p) => {
-                try {
-                  const res = await transport.revertFile(p);
-                  if (!res.reverted) {
-                    setEditorNotice(res.error ?? `Failed to revert ${p}.`);
-                  }
-                  return res;
-                } catch (err) {
-                  setEditorNotice(err instanceof Error ? err.message : `Failed to revert ${p}.`);
-                  return { reverted: false };
+          <LiveFileTree
+            key={workspaceRoot ?? 'none'}
+            tree={tree}
+            treeMeta={treeMeta}
+            treeLoading={treeLoading}
+            treeError={treeError}
+            statuses={statuses}
+            gitChanges={gitChanges}
+            selectedPath={selectedPath}
+            workspaceRoot={workspaceRoot}
+            autoExpandActiveFolders={settings.autoExpandActiveFolders}
+            onSelectFile={setSelectedPath}
+            onOpenFile={(p) => void handleOpenFile(p)}
+            onInspectInAgents={handleInspectInAgents}
+            guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
+            onToggleGuard={(pattern) => {
+              const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
+              const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
+              void handleUpdateSettings({ guardedPaths: next });
+            }}
+            onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
+            onRevertFile={async (p) => {
+              try {
+                const res = await transport.revertFile(p);
+                if (!res.reverted) {
+                  setEditorNotice(res.error ?? `Failed to revert ${p}.`);
                 }
-              }}
-              onRefreshTree={() => void handleRefreshTree()}
-              onExpandDir={handleExpandDir}
-              onExpandDirs={handleExpandDirs}
-              isSyncing={isSyncing}
-              onRetryTree={() => void handleRefreshTree()}
-            />
-          ) : (
-            <RefGraphView
-              focusPath={effectiveRefFocus}
-              refs={fileRefs}
-              loading={refsLoading}
-              error={refsError}
-              autoFollow={refAutoFollow}
-              canGoBack={refHistory.length > 0}
-              searchQuery={refSearchQuery}
-              searchResult={refSearchResult}
-              searchLoading={refSearchLoading}
-              searchError={refSearchError}
-              statuses={statuses}
-              gitChanges={gitChanges}
-              workspaceRoot={workspaceRoot}
-              onToggleAuto={handleToggleRefAuto}
-              onBack={handleRefBack}
-              onFocusFile={handleFocusRefFile}
-              onOpenFile={(p) => void handleOpenFile(p)}
-              onSearchChange={setRefSearchQuery}
-              onSelectSearchResult={handleSelectRefSearchResult}
-              onInspectInAgents={handleInspectInAgents}
-              onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
-            />
-          )}
+                return res;
+              } catch (err) {
+                setEditorNotice(err instanceof Error ? err.message : `Failed to revert ${p}.`);
+                return { reverted: false };
+              }
+            }}
+            onRefreshTree={() => void handleRefreshTree()}
+            onExpandDir={handleExpandDir}
+            onExpandDirs={handleExpandDirs}
+            isSyncing={isSyncing}
+            onRetryTree={() => void handleRefreshTree()}
+          />
           <ActiveFilesDock
             pinnedFiles={pinnedFiles}
             selectedPath={selectedPath}

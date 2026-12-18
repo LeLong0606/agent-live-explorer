@@ -4,7 +4,6 @@ mod git;
 mod pricing;
 mod protocol;
 mod redact;
-mod refs;
 mod state;
 mod tailers;
 mod tree;
@@ -18,8 +17,8 @@ use crossbeam_channel::{bounded, tick, unbounded, TrySendError};
 use serde_json::json;
 
 use db::{
-    query_cli_opts, switch_data_dir, AgentInput, CliQueryOpts, CommandInput, DbHandle, LogInput,
-    UsageInput,
+    query_cli_opts, reset_all_data, switch_data_dir, AgentInput, CliQueryOpts, CommandInput,
+    DbHandle, LogInput, UsageInput,
 };
 use protocol::{send_response, spawn_writer, Event, Outgoing, Request, Response};
 use state::file_state::NormalizedToolEvent;
@@ -84,23 +83,6 @@ fn handle_heavy(req: Request) -> Response {
                 Err(e) => Response::ok(req.id, json!({ "reverted": false, "error": e })),
             }
         }
-        "get_file_refs" => {
-            let root = req.args["root"].as_str().unwrap_or("");
-            let rel = req.args["rel"].as_str().unwrap_or("");
-            match refs::get_file_refs(&PathBuf::from(root), rel) {
-                Ok(res) => Response::ok(req.id, serde_json::to_value(res).unwrap_or_default()),
-                Err(e) => Response::err(req.id, e),
-            }
-        }
-        "search_ref_files" => {
-            let root = req.args["root"].as_str().unwrap_or("");
-            let query = req.args["query"].as_str().unwrap_or("");
-            let limit = req.args["limit"].as_u64().unwrap_or(30) as usize;
-            match refs::search_ref_files(&PathBuf::from(root), query, limit) {
-                Ok(res) => Response::ok(req.id, serde_json::to_value(res).unwrap_or_default()),
-                Err(e) => Response::err(req.id, e),
-            }
-        }
         other => Response::err(req.id, format!("Unknown heavy command: {other}")),
     }
 }
@@ -112,7 +94,7 @@ fn is_git_cmd(cmd: &str) -> bool {
 
 /// IO/diff pool: read-only disk work that never touches StateEngine.
 fn is_io_cmd(cmd: &str) -> bool {
-    matches!(cmd, "read_dir" | "read_dirs" | "file_diff" | "get_file_refs" | "search_ref_files")
+    matches!(cmd, "read_dir" | "read_dirs" | "file_diff")
 }
 
 fn run_lane_request(req: Request) -> Response {
@@ -180,7 +162,11 @@ fn handle_request(
             }
             match DbHandle::open(&target) {
                 Ok(h) => {
+                    let hub = h.live_hub();
                     *db_guard = Some(h);
+                    if let Ok(mut st) = state.lock() {
+                        st.set_live_hub(Some(hub));
+                    }
                     Response::ok(req.id, json!({ "dataDir": dir }))
                 }
                 Err(e) => Response::err(req.id, e),
@@ -196,7 +182,13 @@ fn handle_request(
                 return Response::err(req.id, "DB lock poisoned");
             };
             match switch_data_dir(&mut db_guard, &PathBuf::from(dir), migrate) {
-                Ok(()) => Response::ok(req.id, json!({ "dataDir": dir })),
+                Ok(()) => {
+                    let hub = db_guard.as_ref().map(|h| h.live_hub());
+                    if let Ok(mut st) = state.lock() {
+                        st.set_live_hub(hub);
+                    }
+                    Response::ok(req.id, json!({ "dataDir": dir }))
+                }
                 Err(e) => Response::err(req.id, e),
             }
         }
@@ -351,14 +343,20 @@ fn handle_request(
             drop(db_guard);
             let epoch = st.epoch;
             let seq = st.seq;
+            let cache_hit = st.last_workspace_cache_hit;
             drop(st);
-            tailer.hydrate_and_wait(Duration::from_millis(150));
+            if cache_hit {
+                tailer.hydrate();
+            } else {
+                tailer.hydrate_and_wait(Duration::from_millis(150));
+            }
             Response::ok(
                 req.id,
                 json!({
                     "epoch": epoch,
                     "seq": seq,
                     "sessionId": session_id,
+                    "cacheHit": cache_hit,
                 }),
             )
         }
@@ -420,6 +418,53 @@ fn handle_request(
                 st.dirty.commands = true;
             }
             Response::ok(req.id, json!({ "ok": true }))
+        }
+        "clear_workspace_cache" => {
+            let Ok(mut st) = state.lock() else {
+                return Response::err(req.id, "State lock poisoned");
+            };
+            st.clear_workspace_cache();
+            Response::ok(req.id, json!({ "ok": true, "epoch": st.epoch }))
+        }
+        "clear_project_data" => {
+            let project = req.args["project"].as_str().unwrap_or("").trim();
+            if project.is_empty() {
+                return Response::err(req.id, "Missing project");
+            }
+            let Ok(db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            let Some(ref db) = *db_guard else {
+                return Response::err(req.id, "DB not initialized");
+            };
+            if let Err(e) = db.clear_project_data(project) {
+                return Response::err(req.id, e);
+            }
+            drop(db_guard);
+            if let Ok(mut st) = state.lock() {
+                st.evict_project_state(project);
+            }
+            Response::ok(req.id, json!({ "ok": true }))
+        }
+        "reset_all_data" => {
+            let Ok(mut db_guard) = db_arc.lock() else {
+                return Response::err(req.id, "DB lock poisoned");
+            };
+            match reset_all_data(&mut db_guard) {
+                Ok(dir) => {
+                    let hub = db_guard.as_ref().map(|h| h.live_hub());
+                    drop(db_guard);
+                    if let Ok(mut st) = state.lock() {
+                        st.set_live_hub(hub);
+                        st.clear_workspace_cache();
+                    }
+                    Response::ok(
+                        req.id,
+                        json!({ "ok": true, "dataDir": dir.to_string_lossy() }),
+                    )
+                }
+                Err(e) => Response::err(req.id, e),
+            }
         }
         other if is_git_cmd(other) || is_io_cmd(other) => handle_heavy(req),
         other => Response::err(req.id, format!("Unknown command: {other}")),

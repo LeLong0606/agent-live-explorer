@@ -188,32 +188,6 @@ export type GitFileChange = {
   removed: number;
 };
 
-export type RefTreeNode = {
-  relPath: string;
-  depth: number;
-  cycle: boolean;
-  children: RefTreeNode[];
-};
-
-export type FileRefsPayload = {
-  focus: string;
-  imports: string[];
-  usedBy: string[];
-  importTree?: RefTreeNode[];
-  usedByTree?: RefTreeNode[];
-  maxDepthReached?: boolean;
-  indexedFiles: number;
-  truncated: boolean;
-};
-
-export type RefFileSearchResult = {
-  query: string;
-  matches: string[];
-  totalMatches: number;
-  indexedFiles: number;
-  truncated: boolean;
-};
-
 export type ContextWarnMode = 'auto' | 'manual';
 
 export type CustomModelRate = {
@@ -304,10 +278,23 @@ export type UpdateInfo = {
   command: string;
 };
 
+export type WorkspaceSummary = {
+  id: string;
+  name: string;
+  rootPath: string;
+  branch?: string | null;
+  active?: boolean;
+};
+
 export type CodexDiagnostics = {
   dirsScanned: number;
   activeFiles: number;
   matchedFiles: number;
+};
+
+export type ProviderBillingInfo = {
+  mode: 'subscription' | 'api-gateway' | 'api';
+  reason: string;
 };
 
 export type WorkspaceSnapshot = {
@@ -327,7 +314,9 @@ export type WorkspaceSnapshot = {
   timeline: TimelineEvent[];
   settings: PluginSettings;
   codexDiagnostics?: CodexDiagnostics;
+  providerBilling?: Record<string, ProviderBillingInfo>;
   updateInfo?: UpdateInfo | null;
+  syncing?: boolean;
   coreUnavailable?: { binPath: string; error: string };
 };
 
@@ -346,6 +335,7 @@ export type DeltaPanelEvent = {
   tree?: TreeNode[];
   treeMeta?: TreeScanMeta;
   updateInfo?: UpdateInfo | null;
+  needsSnapshot?: boolean;
 };
 
 declare module 'orca' {
@@ -373,14 +363,6 @@ declare module 'orca' {
     getFileDiff: {
       input: { relPath: string; mode: 'focused' | 'full' };
       output: DiffPayload;
-    };
-    getFileRefs: {
-      input: { relPath: string };
-      output: FileRefsPayload;
-    };
-    searchRefFiles: {
-      input: { query: string; limit?: number };
-      output: RefFileSearchResult;
     };
     revealMaskedFile: {
       input: { relPath: string };
@@ -424,6 +406,26 @@ declare module 'orca' {
     switchDataDir: {
       input: { dataDir: string; migrate: boolean };
       output: { ok: boolean; dataDir: string; warning?: string | null; error?: string };
+    };
+    listWorkspaces: {
+      input: undefined;
+      output: WorkspaceSummary[];
+    };
+    selectWorkspace: {
+      input: { workspaceId: string };
+      output: WorkspaceSnapshot;
+    };
+    resyncWorkspace: {
+      input: undefined;
+      output: WorkspaceSnapshot;
+    };
+    restartCore: {
+      input: undefined;
+      output: { ok: boolean; snapshot?: WorkspaceSnapshot };
+    };
+    clearLocalData: {
+      input: { scope: 'project' | 'all' };
+      output: { ok: boolean; snapshot?: WorkspaceSnapshot; error?: string };
     };
   }
 

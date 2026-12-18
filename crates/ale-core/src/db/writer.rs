@@ -36,6 +36,7 @@ pub enum WriteCmd {
     Agent(AgentInput),
     Command(CommandInput),
     ZeroSubscriptionCosts(std::collections::HashSet<String>),
+    ClearProject(String, Sender<Result<(), String>>),
     Flush(Sender<()>),
     Shutdown(Sender<()>),
 }
@@ -818,7 +819,7 @@ fn flush_batch(
                             }
                         }
                     }
-                    WriteCmd::Flush(_) | WriteCmd::Shutdown(_) => {}
+                    WriteCmd::ClearProject(_, _) | WriteCmd::Flush(_) | WriteCmd::Shutdown(_) => {}
                 }
             }
 
@@ -846,6 +847,216 @@ fn flush_batch(
         *cache_dirty_from_usage = false;
         *last_cache_reload = Instant::now();
     }
+}
+
+pub fn clear_project_on_db(
+    db: &Database,
+    project: &str,
+    search_writer: &mut IndexWriter,
+    search_reader: &IndexReader,
+    fields: &SearchFields,
+    cache_arc: &Arc<Mutex<RollupCache>>,
+) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let mut removed_sessions: HashSet<String> = HashSet::new();
+    let mut removed_agents: HashSet<String> = HashSet::new();
+    let mut removed_nodes: HashSet<String> = HashSet::new();
+
+    let wx = db.begin_write().map_err(|e| format!("redb begin_write failed: {e}"))?;
+    {
+        if let Ok(mut sessions) = wx.open_table(SESSIONS_TABLE) {
+            let mut keys = Vec::new();
+            if let Ok(iter) = sessions.iter() {
+                for item in iter.flatten() {
+                    if let Some(s) = decode_json::<SessionDoc>(item.1.value()) {
+                        if s.project == project {
+                            let sid = item.0.value().to_string();
+                            removed_nodes.insert(session_node_id(&sid));
+                            removed_sessions.insert(sid.clone());
+                            keys.push(sid);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = sessions.remove(k.as_str());
+            }
+        }
+
+        if let Ok(mut agents) = wx.open_table(AGENTS_TABLE) {
+            let mut keys = Vec::new();
+            if let Ok(iter) = agents.iter() {
+                for item in iter.flatten() {
+                    if let Some(a) = decode_json::<AgentRow>(item.1.value()) {
+                        if a.project == project {
+                            let aid = item.0.value().to_string();
+                            removed_nodes.insert(agent_node_id(&aid));
+                            removed_agents.insert(aid.clone());
+                            if !a.session_id.is_empty() {
+                                removed_nodes.insert(session_node_id(&a.session_id));
+                                removed_sessions.insert(a.session_id);
+                            }
+                            keys.push(aid);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = agents.remove(k.as_str());
+            }
+        }
+
+        if let Ok(mut turns) = wx.open_table(TURNS_TABLE) {
+            let mut keys = Vec::new();
+            if let Ok(iter) = turns.iter() {
+                for item in iter.flatten() {
+                    if let Some(t) = decode_json::<TurnDoc>(item.1.value()) {
+                        if t.project == project {
+                            let k = item.0.value().to_string();
+                            removed_nodes.insert(k.clone());
+                            keys.push(k);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = turns.remove(k.as_str());
+            }
+        }
+
+        if let Ok(mut cmds) = wx.open_table(COMMANDS_TABLE) {
+            let mut keys = Vec::new();
+            if let Ok(iter) = cmds.iter() {
+                for item in iter.flatten() {
+                    if let Some(c) = decode_json::<CommandRow>(item.1.value()) {
+                        if c.project == project {
+                            let k = item.0.value().to_string();
+                            removed_nodes.insert(cmd_node_id(&k));
+                            keys.push(k);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = cmds.remove(k.as_str());
+            }
+        }
+
+        if let Ok(mut files) = wx.open_table(FILES_TABLE) {
+            let mut keys = Vec::new();
+            if let Ok(iter) = files.iter() {
+                for item in iter.flatten() {
+                    if let Some(f) = decode_json::<FileNodeDoc>(item.1.value()) {
+                        if f.project == project {
+                            let k = item.0.value().to_string();
+                            removed_nodes.insert(f.node_id);
+                            keys.push(k);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = files.remove(k.as_str());
+            }
+        }
+
+        if let Ok(mut logs) = wx.open_table(LOGS_TABLE) {
+            let mut keys: Vec<(i64, i64)> = Vec::new();
+            if let Ok(iter) = logs.iter() {
+                for item in iter.flatten() {
+                    if let Some(row) = decode_json::<ActivityLogRow>(item.1.value()) {
+                        if row.project == project {
+                            keys.push(item.0.value());
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let _ = logs.remove(k);
+            }
+        }
+
+        if let Ok(mut latest_turn) = wx.open_table(AGENT_LATEST_TURN_TABLE) {
+            for aid in &removed_agents {
+                let _ = latest_turn.remove(aid.as_str());
+            }
+        }
+
+        if let Ok(mut usage_events) = wx.open_table(USAGE_EVENTS_TABLE) {
+            let mut keys: Vec<(String, String, String)> = Vec::new();
+            if let Ok(iter) = usage_events.iter() {
+                for item in iter.flatten() {
+                    let (ks, kr, km) = item.0.value();
+                    let matches_agent = ks == "__agent__" && removed_agents.contains(kr);
+                    let matches_sess = removed_sessions.contains(ks)
+                        || decode_json::<UsageEventDoc>(item.1.value())
+                            .is_some_and(|d| !d.session_id.is_empty() && removed_sessions.contains(&d.session_id));
+                    if matches_agent || matches_sess {
+                        keys.push((ks.to_string(), kr.to_string(), km.to_string()));
+                    }
+                }
+            }
+            for (ks, kr, km) in keys {
+                let _ = usage_events.remove((ks.as_str(), kr.as_str(), km.as_str()));
+            }
+        }
+
+        if let Ok(mut rollups) = wx.open_table(DAILY_ROLLUPS_TABLE) {
+            let mut keys: Vec<(String, String, String)> = Vec::new();
+            if let Ok(iter) = rollups.iter() {
+                for item in iter.flatten() {
+                    let (day, proj, model) = item.0.value();
+                    if proj == project {
+                        keys.push((day.to_string(), proj.to_string(), model.to_string()));
+                    }
+                }
+            }
+            for (day, proj, model) in keys {
+                let _ = rollups.remove((day.as_str(), proj.as_str(), model.as_str()));
+            }
+        }
+
+        if !removed_nodes.is_empty() {
+            let mut edges_to_del: Vec<(String, String, String)> = Vec::new();
+            if let Ok(edges_out) = wx.open_table(EDGES_OUT_TABLE) {
+                if let Ok(iter) = edges_out.iter() {
+                    for item in iter.flatten() {
+                        let (from, kind, to) = item.0.value();
+                        if removed_nodes.contains(from) || removed_nodes.contains(to) {
+                            edges_to_del.push((from.to_string(), kind.to_string(), to.to_string()));
+                        }
+                    }
+                }
+            }
+            if !edges_to_del.is_empty() {
+                if let Ok(mut edges_out) = wx.open_table(EDGES_OUT_TABLE) {
+                    for (from, kind, to) in &edges_to_del {
+                        let _ = edges_out.remove((from.as_str(), kind.as_str(), to.as_str()));
+                    }
+                }
+                if let Ok(mut edges_in) = wx.open_table(EDGES_IN_TABLE) {
+                    for (from, kind, to) in &edges_to_del {
+                        let _ = edges_in.remove((to.as_str(), kind.as_str(), from.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    wx.commit().map_err(|e| format!("redb commit failed: {e}"))?;
+
+    search_writer.delete_term(Term::from_field_text(fields.project, project));
+    if let Err(e) = search_writer.commit() {
+        eprintln!("[ale-core] tantivy clear project commit failed: {e}");
+    } else {
+        let _ = search_reader.reload();
+    }
+
+    let fresh = load_cache_from_db_for_day(db, None);
+    if let Ok(mut c) = cache_arc.lock() {
+        *c = fresh;
+    }
+    Ok(())
 }
 
 pub fn spawn_writer(
@@ -879,6 +1090,28 @@ pub fn spawn_writer(
                             &cache_arc,
                         );
                         let _ = ack.send(());
+                    }
+                    Ok(WriteCmd::ClearProject(project, ack)) => {
+                        flush_batch(
+                            &db,
+                            &mut batch,
+                            &mut sw,
+                            &search_reader,
+                            &fields,
+                            &mut cache_dirty_from_usage,
+                            true,
+                            &mut last_cache_reload,
+                            &cache_arc,
+                        );
+                        let res = clear_project_on_db(
+                            &db,
+                            &project,
+                            &mut sw,
+                            &search_reader,
+                            &fields,
+                            &cache_arc,
+                        );
+                        let _ = ack.send(res);
                     }
                     Ok(WriteCmd::Shutdown(ack)) => {
                         flush_batch(

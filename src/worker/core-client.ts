@@ -109,15 +109,20 @@ export class CoreClient {
         if (wasReady && this.readySince > 0 && Date.now() - this.readySince > 60_000) {
           this.crashCount = 0;
         }
-        if (!this.stopping && wasReady && this.crashCount < 3) {
+        if (!this.stopping && wasReady && this.crashCount < 3 && !this.startPromise) {
           this.crashCount += 1;
-          void this.spawnAndHandshake(binPath).then((restarted) => {
-            this.ready = restarted;
-            if (restarted) {
-              this.readySince = Date.now();
-              void this.onRestart?.();
-            }
-          });
+          this.startPromise = this.spawnAndHandshake(binPath)
+            .then((restarted) => {
+              this.ready = restarted;
+              if (restarted) {
+                this.readySince = Date.now();
+                void this.onRestart?.();
+              }
+              return restarted;
+            })
+            .finally(() => {
+              this.startPromise = null;
+            });
         }
       });
 

@@ -2,13 +2,12 @@ import type {
   ActivityLogsPage,
   DeltaPanelEvent,
   DiffPayload,
-  FileRefsPayload,
   PluginSettings,
-  RefFileSearchResult,
   TreeNode,
   TreeScanMeta,
   UsageSummaryPayload,
   WorkspaceSnapshot,
+  WorkspaceSummary,
 } from '../shared/types.ts';
 
 export type TransportClient = {
@@ -17,8 +16,6 @@ export type TransportClient = {
   expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }>;
   expandDirs(dirs: string[]): Promise<{ dirs: Record<string, TreeNode[]>; error?: string }>;
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload>;
-  getFileRefs(relPath: string): Promise<FileRefsPayload>;
-  searchRefFiles(query: string, limit?: number): Promise<RefFileSearchResult>;
   revealMaskedFile(relPath: string): Promise<void>;
   clearCompletedCommands(): Promise<void>;
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
@@ -38,6 +35,15 @@ export type TransportClient = {
     ok: boolean;
     dataDir: string;
     warning?: string | null;
+    error?: string;
+  }>;
+  listWorkspaces(): Promise<WorkspaceSummary[]>;
+  selectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot>;
+  resyncWorkspace(): Promise<WorkspaceSnapshot>;
+  restartCore(): Promise<{ ok: boolean; snapshot?: WorkspaceSnapshot }>;
+  clearLocalData(scope: 'project' | 'all'): Promise<{
+    ok: boolean;
+    snapshot?: WorkspaceSnapshot;
     error?: string;
   }>;
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void;
@@ -64,14 +70,6 @@ class OrcaTransport implements TransportClient {
 
   getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload> {
     return window.orca.plugin.request('getFileDiff', { relPath, mode });
-  }
-
-  getFileRefs(relPath: string): Promise<FileRefsPayload> {
-    return window.orca.plugin.request('getFileRefs', { relPath });
-  }
-
-  searchRefFiles(query: string, limit?: number): Promise<RefFileSearchResult> {
-    return window.orca.plugin.request('searchRefFiles', { query, limit });
   }
 
   async revealMaskedFile(relPath: string): Promise<void> {
@@ -120,6 +118,30 @@ class OrcaTransport implements TransportClient {
     error?: string;
   }> {
     return window.orca.plugin.request('switchDataDir', { dataDir, migrate });
+  }
+
+  listWorkspaces(): Promise<WorkspaceSummary[]> {
+    return window.orca.plugin.request('listWorkspaces');
+  }
+
+  selectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot> {
+    return window.orca.plugin.request('selectWorkspace', { workspaceId });
+  }
+
+  resyncWorkspace(): Promise<WorkspaceSnapshot> {
+    return window.orca.plugin.request('resyncWorkspace');
+  }
+
+  restartCore(): Promise<{ ok: boolean; snapshot?: WorkspaceSnapshot }> {
+    return window.orca.plugin.request('restartCore');
+  }
+
+  clearLocalData(scope: 'project' | 'all'): Promise<{
+    ok: boolean;
+    snapshot?: WorkspaceSnapshot;
+    error?: string;
+  }> {
+    return window.orca.plugin.request('clearLocalData', { scope });
   }
 
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void {

@@ -178,7 +178,10 @@ export function evaluateContextUsage(
     warnTokens = Math.min(Math.round(compactTokens * 0.85), spec.autoWarnTokens);
   }
 
-  const usedPct = clampPct((safeTokens / maxTokens) * 100);
+  const usedPct =
+    maxTokens > 0 && Number.isFinite(safeTokens)
+      ? Math.max(0, Math.round((safeTokens / maxTokens) * 100))
+      : 0;
   const warnPct = clampPct((warnTokens / maxTokens) * 100);
   const compactPct = clampPct((compactTokens / maxTokens) * 100);
 

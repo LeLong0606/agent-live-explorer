@@ -3,11 +3,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use redb::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,8 +19,37 @@ use super::writer::WriteCmd;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_CONCURRENT_CONNS: usize = 16;
 const QUERY_META_FILE: &str = "ale-query.json";
+
+#[derive(Clone, Default, Debug)]
+pub struct LiveEventHub {
+    subs: Arc<Mutex<Vec<Sender<String>>>>,
+}
+
+impl LiveEventHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe(&self) -> Receiver<String> {
+        let (tx, rx) = bounded(256);
+        if let Ok(mut guard) = self.subs.lock() {
+            guard.push(tx);
+        }
+        rx
+    }
+
+    pub fn publish(&self, json_line: String) {
+        let Ok(mut guard) = self.subs.lock() else {
+            return;
+        };
+        guard.retain(|tx| match tx.try_send(json_line.clone()) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +160,45 @@ fn write_http_json(stream: &mut TcpStream, status: u16, status_text: &str, body:
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
+fn write_sse_stream(
+    mut stream: TcpStream,
+    live_hub: &LiveEventHub,
+    stop: &AtomicBool,
+) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+    if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let rx = live_hub.subscribe();
+    let mut last_keepalive = Instant::now();
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(payload) => {
+                let frame = format!("data: {payload}\n\n");
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+                last_keepalive = Instant::now();
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if last_keepalive.elapsed() >= Duration::from_secs(15) {
+                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
@@ -140,6 +208,8 @@ fn handle_connection(
     search_reader: &IndexReader,
     search_fields: &SearchFields,
     write_tx: &Sender<WriteCmd>,
+    live_hub: &LiveEventHub,
+    stop: &AtomicBool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -191,7 +261,27 @@ fn handle_connection(
         }
     }
 
-    if path != "/query" {
+    let route_path = path.split('?').next().unwrap_or(path);
+    let provided_tok = auth_header
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+
+    if route_path == "/v1/live-events" {
+        if method != "GET" {
+            write_http_json(&mut stream, 405, "Method Not Allowed", &json!({ "ok": false, "error": "method not allowed" }));
+            return;
+        }
+        if !constant_time_eq(provided_tok.as_bytes(), expected_token.as_bytes()) {
+            write_http_json(&mut stream, 401, "Unauthorized", &json!({ "ok": false, "error": "unauthorized" }));
+            return;
+        }
+        write_sse_stream(stream, live_hub, stop);
+        return;
+    }
+
+    if route_path != "/query" {
         write_http_json(&mut stream, 404, "Not Found", &json!({ "ok": false, "error": "not found" }));
         return;
     }
@@ -200,11 +290,6 @@ fn handle_connection(
         return;
     }
 
-    let provided_tok = auth_header
-        .as_deref()
-        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-        .map(str::trim)
-        .unwrap_or("");
     if !constant_time_eq(provided_tok.as_bytes(), expected_token.as_bytes()) {
         write_http_json(&mut stream, 401, "Unauthorized", &json!({ "ok": false, "error": "unauthorized" }));
         return;
@@ -260,6 +345,7 @@ impl EndpointHandle {
         search_reader: Arc<IndexReader>,
         search_fields: SearchFields,
         write_tx: Sender<WriteCmd>,
+        live_hub: LiveEventHub,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind loopback query endpoint: {e}"))?;
@@ -310,6 +396,8 @@ impl EndpointHandle {
                         let rdr_c = Arc::clone(&search_reader);
                         let fields_c = search_fields;
                         let tx_c = write_tx.clone();
+                        let hub_c = live_hub.clone();
+                        let stop_c = Arc::clone(&stop_flag);
                         std::thread::spawn(move || {
                             struct ConnGuard(Arc<AtomicUsize>);
                             impl Drop for ConnGuard {
@@ -318,7 +406,17 @@ impl EndpointHandle {
                                 }
                             }
                             let _guard = ConnGuard(active_guard);
-                            handle_connection(stream, &tok, &db_c, &idx_c, &rdr_c, &fields_c, &tx_c);
+                            handle_connection(
+                                stream,
+                                &tok,
+                                &db_c,
+                                &idx_c,
+                                &rdr_c,
+                                &fields_c,
+                                &tx_c,
+                                &hub_c,
+                                &stop_c,
+                            );
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -421,5 +519,87 @@ pub fn try_query_loopback(
             .unwrap_or("loopback query error")
             .to_string();
         Some(Err(err_msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbHandle;
+
+    #[test]
+    fn sse_live_events_requires_bearer_and_streams_payloads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ale_sse_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut db = DbHandle::open(&tmp).expect("open DbHandle");
+        let meta_bytes = fs::read(tmp.join(QUERY_META_FILE)).expect("read ale-query.json");
+        let meta: EndpointMeta = serde_json::from_slice(&meta_bytes).expect("parse meta");
+        let addr: SocketAddr = ([127, 0, 0, 1], meta.port).into();
+
+        // 1. Missing bearer token -> 401
+        {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            s.write_all(b"GET /v1/live-events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .expect("write");
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).expect("read 401");
+            assert!(raw.starts_with("HTTP/1.1 401 Unauthorized"), "got: {raw}");
+        }
+
+        // 2. Valid bearer token -> 200 SSE + receives published payload
+        {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+            let req = format!(
+                "GET /v1/live-events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                meta.token
+            );
+            s.write_all(req.as_bytes()).expect("write");
+            s.flush().ok();
+
+            let mut reader = BufReader::new(s);
+            let mut status = String::new();
+            reader.read_line(&mut status).expect("status line");
+            assert!(status.starts_with("HTTP/1.1 200 OK"), "got: {status}");
+
+            let mut saw_ct = false;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("hdr line");
+                if line.trim().is_empty() {
+                    break;
+                }
+                if line.to_ascii_lowercase().contains("text/event-stream") {
+                    saw_ct = true;
+                }
+            }
+            assert!(saw_ct, "missing text/event-stream header");
+
+            // Give the server thread a moment to subscribe, then publish an event.
+            std::thread::sleep(Duration::from_millis(50));
+            let payload = json!({
+                "relPath": "src/main.rs",
+                "action": "edit",
+                "agentId": "a1",
+                "provider": "claude-code",
+                "ts": 1734500000000i64
+            })
+            .to_string();
+            db.live_hub().publish(payload.clone());
+
+            let mut data_line = String::new();
+            reader.read_line(&mut data_line).expect("sse data line");
+            assert_eq!(data_line.trim(), format!("data: {payload}"));
+        }
+
+        db.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

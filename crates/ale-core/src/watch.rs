@@ -50,10 +50,17 @@ pub fn start_watch(
             {
                 pending_rescan = false;
             }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let mut batch_tool_events: Vec<NormalizedToolEvent> = Vec::new();
+            let mut batch_fs_msgs: Vec<Event> = Vec::new();
+            let mut saw_dir_change = false;
+
             for ev in events {
                 if ev.path.is_dir() {
-                    // New/changed directory: ask the worker to rescan the tree.
-                    let _ = ev_tx.try_send(Event { event: "rescan".to_string(), data: json!({}) });
+                    saw_dir_change = true;
                     continue;
                 }
                 let Ok(rel) = ev.path.strip_prefix(&root_for_cb) else {
@@ -65,31 +72,38 @@ pub fn start_watch(
                 }
                 let kind = if ev.path.exists() { "change" } else { "unlink" };
                 let action = if kind == "unlink" { "deleting" } else { "writing" };
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                if let Ok(mut st) = state.lock() {
-                    st.ingest_event(&NormalizedToolEvent {
-                        kind: "fs_change".to_string(),
-                        tool_name: "ale_core_watch".to_string(),
-                        file_path: ev.path.to_string_lossy().into_owned(),
-                        rel_path: rel_str.clone(),
-                        action: action.to_string(),
-                        timestamp: ts,
-                        source: "fs-watch".to_string(),
-                        agent_id: None,
-                        agent_role: None,
-                        agent_model: None,
-                        agent_color: None,
-                        provider: None,
-                        root_conv_id: None,
-                    });
-                }
-                let msg = Event {
+                batch_tool_events.push(NormalizedToolEvent {
+                    kind: "fs_change".to_string(),
+                    tool_name: "ale_core_watch".to_string(),
+                    file_path: ev.path.to_string_lossy().into_owned(),
+                    rel_path: rel_str.clone(),
+                    action: action.to_string(),
+                    timestamp: ts,
+                    source: "fs-watch".to_string(),
+                    agent_id: None,
+                    agent_role: None,
+                    agent_model: None,
+                    agent_color: None,
+                    provider: None,
+                    root_conv_id: None,
+                });
+                batch_fs_msgs.push(Event {
                     event: "fs".to_string(),
                     data: json!({ "kind": kind, "relPath": rel_str }),
-                };
+                });
+            }
+
+            if !batch_tool_events.is_empty() {
+                if let Ok(mut st) = state.lock() {
+                    for tev in &batch_tool_events {
+                        st.ingest_event(tev);
+                    }
+                }
+            }
+            if saw_dir_change {
+                let _ = ev_tx.try_send(Event { event: "rescan".to_string(), data: json!({}) });
+            }
+            for msg in batch_fs_msgs {
                 if let Err(TrySendError::Full(_)) = ev_tx.try_send(msg) {
                     pending_rescan = true;
                     break;

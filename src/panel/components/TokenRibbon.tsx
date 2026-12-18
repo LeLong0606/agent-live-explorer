@@ -6,7 +6,9 @@ import {
 import {
   formatProviderLabel,
   type AgentInfo,
+  type AgentProvider,
   type PluginSettings,
+  type ProviderBillingInfo,
   type TokenMetrics,
   type UsageSummaryPayload,
 } from '../../shared/types.ts';
@@ -16,9 +18,10 @@ type Props = {
   agents: AgentInfo[];
   settings: PluginSettings;
   usageSummary?: UsageSummaryPayload | null;
+  providerBilling?: Record<string, ProviderBillingInfo>;
 };
 
-export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) {
+export function TokenRibbon({ metrics, agents, settings, usageSummary, providerBilling }: Props) {
   const working = agents.filter((a) => a.status === 'working');
   const leadAgent = working[0] ?? agents[0];
   const activeModel =
@@ -44,11 +47,25 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
     .filter(Boolean)
     .join('\n');
 
-  const cacheHitLabel = metrics.contextTokens > 0 ? `${metrics.cacheHitPct}%` : '0%';
+  const cacheReadLabel = formatContextTokens(metrics.cacheReadTokens);
   const cacheTooltip =
-    metrics.contextTokens > 0
-      ? `Latest Cache Hit: ${metrics.latestCacheReadTokens.toLocaleString()} / ${metrics.contextTokens.toLocaleString()} (${metrics.cacheHitPct}%) · Session Cache Read: ${metrics.cacheReadTokens.toLocaleString()}`
+    metrics.latestCacheReadTokens > 0
+      ? `Latest Cache Read: ${metrics.latestCacheReadTokens.toLocaleString()} tokens · Session Cache Read: ${metrics.cacheReadTokens.toLocaleString()} tokens`
       : `Session Cache Read: ${metrics.cacheReadTokens.toLocaleString()} tokens`;
+
+  const barWidthPct = Math.min(100, ctxEval.usedPct);
+  const billingLines = providerBilling
+    ? Object.entries(providerBilling).map(([k, info]) => {
+        const label = formatProviderLabel(k as AgentProvider) || k;
+        const modeTag =
+          info.mode === 'subscription'
+            ? 'Subscription'
+            : info.mode === 'api-gateway'
+              ? 'API Gateway (~est)'
+              : 'API (~est)';
+        return `Detected · ${label}: ${modeTag} (${info.reason})`;
+      })
+    : [];
 
   return (
     <div className="ag-token-ribbon" role="status" aria-label="Agent Telemetry">
@@ -61,7 +78,7 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
         <span className="ag-ctx-bar" aria-hidden="true">
           <span
             className={`ag-ctx-fill level-${ctxEval.level}`}
-            style={{ width: `${ctxEval.usedPct}%` }}
+            style={{ width: `${barWidthPct}%` }}
           />
           <span
             className="ag-ctx-tick warn"
@@ -72,16 +89,16 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
             style={{ left: `${ctxEval.compactPct}%` }}
           />
         </span>
-        {ctxEval.level === 'high' && (
-          <span className="ag-compact-cue" title="Context near limit — run /compact">
-            /compact
+        {(ctxEval.level === 'high' || ctxEval.usedPct > 100) && (
+          <span className="ag-compact-cue" title="Context near/over limit — run /compact">
+            {ctxEval.usedPct > 100 ? `${ctxEval.usedPct}% /compact` : '/compact'}
           </span>
         )}
       </div>
 
       <div className="ag-metric-chip" title={cacheTooltip}>
         <span className="ag-metric-label">Cache</span>
-        <span className="ag-metric-val">{cacheHitLabel}</span>
+        <span className="ag-metric-val">{cacheReadLabel}</span>
       </div>
 
       <div
@@ -109,7 +126,8 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary }: Props) 
             `Today: $${(usageSummary.today.costUsd ?? 0).toFixed(4)} · Month: $${(usageSummary.month.costUsd ?? 0).toFixed(4)}`,
             (settings.subscriptionProviders?.length ?? 0) > 0
               ? `Subscription ($0): ${settings.subscriptionProviders!.join(', ')}`
-              : 'All providers billed at API rates',
+              : 'All providers billed at API rates (~est)',
+            ...billingLines,
             `DB: ${usageSummary.dataDir ?? ''}`,
           ].join('\n')}
         >

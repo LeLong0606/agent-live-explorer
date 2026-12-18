@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const PRICING_VERSION: &str = "2026-12-14";
@@ -194,5 +196,183 @@ mod pricing_table_tests {
     fn claude_cache_writes_are_billed() {
         let r = calculate_cost("claude-sonnet-4", 0, 0, 50_000, 50_000, 0, None).cost_usd;
         assert!((r - (3.75 + 6.0) * 0.05).abs() < 1e-9);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBillingInfo {
+    pub mode: String,
+    pub reason: String,
+}
+
+fn non_empty_opt(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn is_custom_anthropic_gateway(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    !lower.is_empty() && !lower.contains("api.anthropic.com")
+}
+
+pub fn detect_provider_billing_in<F>(
+    home: &Path,
+    env_fn: F,
+) -> HashMap<String, ProviderBillingInfo>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = HashMap::new();
+
+    // 1. Antigravity: Google AI Pro/Ultra subscription
+    out.insert(
+        "antigravity".to_string(),
+        ProviderBillingInfo {
+            mode: "subscription".to_string(),
+            reason: "Google AI / Antigravity plan".to_string(),
+        },
+    );
+
+    // 2. Claude Code: ~/.claude/settings.json env + process env (existence only, never read secrets)
+    let claude_settings_env = fs::read_to_string(home.join(".claude").join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("env").cloned());
+
+    let claude_env_val = |key: &str| -> Option<String> {
+        non_empty_opt(env_fn(key)).or_else(|| {
+            non_empty_opt(
+                claude_settings_env
+                    .as_ref()
+                    .and_then(|e| e.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            )
+        })
+    };
+
+    let claude_info = if let Some(base) = claude_env_val("ANTHROPIC_BASE_URL")
+        .filter(|u| is_custom_anthropic_gateway(u))
+    {
+        let host = base
+            .split("//")
+            .nth(1)
+            .unwrap_or(&base)
+            .split('/')
+            .next()
+            .unwrap_or("gateway");
+        ProviderBillingInfo {
+            mode: "api-gateway".to_string(),
+            reason: format!("ANTHROPIC_BASE_URL ({host})"),
+        }
+    } else if claude_env_val("ANTHROPIC_API_KEY").is_some()
+        || claude_env_val("ANTHROPIC_AUTH_TOKEN").is_some()
+    {
+        ProviderBillingInfo {
+            mode: "api".to_string(),
+            reason: "ANTHROPIC_API_KEY / AUTH_TOKEN".to_string(),
+        }
+    } else {
+        ProviderBillingInfo {
+            mode: "subscription".to_string(),
+            reason: "OAuth / Claude plan".to_string(),
+        }
+    };
+    out.insert("claude-code".to_string(), claude_info);
+
+    // 3. Codex CLI: ~/.codex/config.toml + ~/.codex/auth.json + OPENAI_API_KEY
+    let codex_dir = home.join(".codex");
+    let config_toml = fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+    let has_codex_gateway = config_toml.lines().any(|line| {
+        let t = line.trim();
+        !t.starts_with('#')
+            && ((t.starts_with("base_url") && t.contains('='))
+                || (t.starts_with("model_provider")
+                    && t.contains('=')
+                    && !t.to_ascii_lowercase().contains("\"openai\"")))
+    });
+    let codex_auth_mode = fs::read_to_string(codex_dir.join("auth.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("auth_mode")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_ascii_lowercase())
+        });
+
+    let codex_info = if has_codex_gateway {
+        ProviderBillingInfo {
+            mode: "api-gateway".to_string(),
+            reason: "Custom Codex base_url / model_provider".to_string(),
+        }
+    } else if codex_auth_mode.as_deref() == Some("chatgpt") {
+        ProviderBillingInfo {
+            mode: "subscription".to_string(),
+            reason: "ChatGPT OAuth plan".to_string(),
+        }
+    } else if non_empty_opt(env_fn("OPENAI_API_KEY")).is_some() {
+        ProviderBillingInfo {
+            mode: "api".to_string(),
+            reason: "OPENAI_API_KEY".to_string(),
+        }
+    } else {
+        ProviderBillingInfo {
+            mode: "subscription".to_string(),
+            reason: "Codex / ChatGPT plan".to_string(),
+        }
+    };
+    out.insert("codex".to_string(), codex_info);
+
+    out
+}
+
+pub fn detect_provider_billing() -> HashMap<String, ProviderBillingInfo> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    detect_provider_billing_in(&home, |k| std::env::var(k).ok())
+}
+
+#[cfg(test)]
+mod billing_detect_tests {
+    use super::*;
+
+    #[test]
+    fn detects_claude_api_gateway_from_settings_and_subscription_by_default() {
+        let dir = std::env::temp_dir().join(format!("ale-billing-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        fs::create_dir_all(dir.join(".codex")).unwrap();
+
+        fs::write(
+            dir.join(".claude").join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://llm.corp.internal/anthropic","ANTHROPIC_AUTH_TOKEN":"redacted"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".codex").join("auth.json"),
+            r#"{"auth_mode":"chatgpt"}"#,
+        )
+        .unwrap();
+
+        let res = detect_provider_billing_in(&dir, |_| None);
+        assert_eq!(res["claude-code"].mode, "api-gateway");
+        assert!(res["claude-code"].reason.contains("llm.corp.internal"));
+        assert_eq!(res["codex"].mode, "subscription");
+        assert_eq!(res["antigravity"].mode, "subscription");
+
+        // Removing settings.json falls back to Claude subscription
+        fs::remove_file(dir.join(".claude").join("settings.json")).unwrap();
+        fs::write(
+            dir.join(".codex").join("config.toml"),
+            "model_provider = \"corp\"\nbase_url = \"https://gw.corp/v1\"\n",
+        )
+        .unwrap();
+        let res2 = detect_provider_billing_in(&dir, |_| None);
+        assert_eq!(res2["claude-code"].mode, "subscription");
+        assert_eq!(res2["codex"].mode, "api-gateway");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

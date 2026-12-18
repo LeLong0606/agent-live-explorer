@@ -12,15 +12,14 @@ import {
   type AgentInfo,
   type DeltaPanelEvent,
   type DiffPayload,
-  type FileRefsPayload,
   type GitFileChange,
   type PluginSettings,
-  type RefFileSearchResult,
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
   type UpdateInfo,
   type WorkspaceSnapshot,
+  type WorkspaceSummary,
 } from '../shared/types.ts';
 import { fetchLatestVersion, isNewerSemver, UPDATE_INSTALL_CMD } from '../shared/update-check.ts';
 import { CoreClient, resolveCoreBinaryPath } from './core-client.ts';
@@ -67,6 +66,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let lastFile: string | null = null;
   let gitTimer: ReturnType<typeof setTimeout> | null = null;
   let gitBurstStart = 0;
+  let manualWorkspaceId: string | null = null;
+  const startupTimers: ReturnType<typeof setTimeout>[] = [];
+
+  const UI_CACHE_CAP = 5;
+  type UiCacheEntry = {
+    tree: TreeNode[];
+    treeMeta: TreeScanMeta;
+    gitChanges: Record<string, GitFileChange>;
+  };
+  const workspaceUiCache = new Map<string, UiCacheEntry>();
+  const saveUiCache = (root: string | null) => {
+    if (!root) return;
+    workspaceUiCache.delete(root);
+    workspaceUiCache.set(root, { tree, treeMeta, gitChanges });
+    while (workspaceUiCache.size > UI_CACHE_CAP) {
+      const oldest = workspaceUiCache.keys().next().value;
+      if (oldest === undefined) break;
+      workspaceUiCache.delete(oldest);
+    }
+  };
+  const takeUiCache = (root: string | null): UiCacheEntry | undefined => {
+    if (!root) return undefined;
+    const hit = workspaceUiCache.get(root);
+    if (hit) workspaceUiCache.delete(root);
+    return hit;
+  };
 
   try {
     const saved = await orca.storage.get(SETTINGS_KEY);
@@ -97,7 +122,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (settings.checkForUpdates === false) {
       if (latestUpdateInfo !== null) {
         latestUpdateInfo = null;
-        orca.panels.post('state:delta', { updateInfo: null } as unknown as DeltaPanelEvent);
+        safePostPanel('state:delta', { updateInfo: null } as unknown as DeltaPanelEvent);
       }
       return;
     }
@@ -108,7 +133,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       : null;
     if (nextInfo?.latestVersion !== latestUpdateInfo?.latestVersion) {
       latestUpdateInfo = nextInfo;
-      orca.panels.post('state:delta', { updateInfo: nextInfo } as unknown as DeltaPanelEvent);
+      safePostPanel('state:delta', { updateInfo: nextInfo } as unknown as DeltaPanelEvent);
     }
   };
 
@@ -222,11 +247,77 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  const PANEL_POST_LIMIT_BYTES = 220_000;
+  function safePostPanel(event: 'workspace:switched', payload: WorkspaceSnapshot): void;
+  function safePostPanel(event: 'state:delta', payload: DeltaPanelEvent): void;
+  function safePostPanel(
+    event: 'state:delta' | 'workspace:switched',
+    payload: WorkspaceSnapshot | DeltaPanelEvent
+  ): void {
+    try {
+      const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+      if (event === 'workspace:switched') {
+        const snap = payload as WorkspaceSnapshot;
+        if (bytes <= PANEL_POST_LIMIT_BYTES) {
+          orca.panels.post('workspace:switched', snap);
+          return;
+        }
+        const compact: WorkspaceSnapshot = {
+          ...snap,
+          tree: [],
+          gitChanges: {},
+          timeline: (snap.timeline ?? []).slice(0, 30),
+        };
+        if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= PANEL_POST_LIMIT_BYTES) {
+          orca.panels.post('workspace:switched', compact);
+        } else {
+          orca.panels.post('workspace:switched', {
+            ...compact,
+            statuses: {},
+            fileStatuses: undefined,
+            pinnedFiles: [],
+            commands: [],
+            timeline: [],
+          });
+        }
+        return;
+      }
+      const delta = payload as DeltaPanelEvent;
+      if (bytes <= PANEL_POST_LIMIT_BYTES) {
+        orca.panels.post('state:delta', delta);
+      } else if (delta.treeChanged) {
+        orca.panels.post('state:delta', { treeChanged: true } as unknown as DeltaPanelEvent);
+      } else {
+        orca.panels.post('state:delta', { needsSnapshot: true } as unknown as DeltaPanelEvent);
+      }
+    } catch {
+      // Ignore serialization failures
+    }
+  }
+
+  type OrcaWorkspaceList = {
+    workspaces?: Array<{ id?: string; rootPath?: string; path?: string; name?: string; branch?: string }>;
+    activeWorkspaceId?: string;
+  } | null;
+
+  const readActiveWorkspaceId = async (): Promise<string | undefined> => {
+    try {
+      const ctx = (await orca.host.call('workspace.readContext')) as {
+        workspaceId?: string;
+      } | null;
+      return ctx?.workspaceId || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   let resolveBusy = false;
   let resolvePending = false;
   let pendingTargetId: string | undefined;
-  const resolveWorkspace = async (targetId?: string) => {
+  let pendingForce = false;
+  const resolveWorkspace = async (targetId?: string, opts?: { force?: boolean }) => {
     pendingTargetId = targetId;
+    if (opts?.force) pendingForce = true;
     if (resolveBusy) {
       resolvePending = true;
       return;
@@ -236,27 +327,51 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       do {
         resolvePending = false;
         const currentTargetId = pendingTargetId;
+        const forceRefresh = pendingForce;
         pendingTargetId = undefined;
+        pendingForce = false;
         try {
-          const list = (await orca.host.call('workspace.list')) as {
-            workspaces?: Array<{ id?: string; rootPath?: string; path?: string; name?: string; branch?: string }>;
-            activeWorkspaceId?: string;
-          } | null;
+          const [list, contextWorkspaceId] = await Promise.all([
+            orca.host.call('workspace.list') as Promise<OrcaWorkspaceList>,
+            currentTargetId || manualWorkspaceId ? Promise.resolve(undefined) : readActiveWorkspaceId(),
+          ]);
+          const desiredId =
+            currentTargetId ?? manualWorkspaceId ?? contextWorkspaceId ?? list?.activeWorkspaceId;
           const pick =
-            list?.workspaces?.find((w) => w.id === (currentTargetId ?? list.activeWorkspaceId)) ??
+            (desiredId ? list?.workspaces?.find((w) => w.id === desiredId) : undefined) ??
             list?.workspaces?.[0];
           const nextRoot = pick?.rootPath ?? pick?.path ?? null;
           workspaceId = pick?.id ?? null;
           workspaceName = pick?.name ?? (nextRoot ? path.basename(nextRoot) : null);
           branch = pick?.branch ?? null;
           const rootChanged = nextRoot !== workspaceRoot;
-          if (rootChanged || !coreSynced) {
+          if (rootChanged || !coreSynced || forceRefresh) {
+            const uiHit = rootChanged && !forceRefresh ? takeUiCache(nextRoot) : undefined;
+            if (rootChanged && !forceRefresh) {
+              saveUiCache(workspaceRoot);
+            }
             workspaceRoot = nextRoot;
-            await syncCoreContext();
-            if (rootChanged) {
-              await Promise.all([refreshTree(), refreshGit()]);
-              const snap = await buildSnapshot();
-              orca.panels.post('workspace:switched', snap);
+            if (uiHit) {
+              tree = uiHit.tree;
+              treeMeta = uiHit.treeMeta;
+              gitChanges = uiHit.gitChanges;
+              await syncCoreContext();
+              const fastSnap = await buildSnapshot({ syncing: true });
+              safePostPanel('workspace:switched', fastSnap);
+              void Promise.all([refreshTree(), refreshGit()]).then(async () => {
+                if (workspaceRoot !== nextRoot) return;
+                saveUiCache(nextRoot);
+                const freshSnap = await buildSnapshot({ syncing: false });
+                safePostPanel('workspace:switched', freshSnap);
+              });
+            } else {
+              await syncCoreContext();
+              if (rootChanged || forceRefresh) {
+                await Promise.all([refreshTree(), refreshGit()]);
+                saveUiCache(nextRoot);
+                const snap = await buildSnapshot({ syncing: false });
+                safePostPanel('workspace:switched', snap);
+              }
             }
           }
         } catch (err) {
@@ -268,7 +383,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  const buildSnapshot = async (): Promise<WorkspaceSnapshot> => {
+  const buildSnapshot = async (overrides?: { syncing?: boolean }): Promise<WorkspaceSnapshot> => {
     if (!coreClient.isReady()) {
       const restarted = await coreClient.start();
       if (restarted) {
@@ -292,6 +407,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         tokenMetrics: EMPTY_METRICS,
         timeline: [],
         settings,
+        syncing: overrides?.syncing ?? false,
         coreUnavailable: {
           binPath: resolveCoreBinaryPath(pluginRoot),
           error: 'ale-core process is not running',
@@ -330,18 +446,102 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       tokenMetrics: lastMetrics,
       timeline: core.timeline ?? [],
       settings,
+      syncing: overrides?.syncing ?? false,
       codexDiagnostics: core.codexDiagnostics,
+      providerBilling: core.providerBilling,
       updateInfo: latestUpdateInfo,
     };
   };
 
   if (coreReady) {
     await resolveWorkspace();
+    for (const delayMs of [1500, 4000]) {
+      startupTimers.push(
+        setTimeout(() => {
+          if (!manualWorkspaceId) {
+            void resolveWorkspace();
+          }
+        }, delayMs)
+      );
+    }
   }
 
   const disposables = [
     orca.panels.handle('ping', () => ({ ok: coreClient.isReady(), workspaceRoot })),
-    orca.panels.handle('getSnapshot', () => buildSnapshot()),
+    orca.panels.handle('getSnapshot', async () => {
+      if (!manualWorkspaceId) {
+        const activeId = await readActiveWorkspaceId();
+        if (activeId && activeId !== workspaceId) {
+          await resolveWorkspace(activeId);
+        }
+      }
+      return buildSnapshot();
+    }),
+    orca.panels.handle('listWorkspaces', async (): Promise<WorkspaceSummary[]> => {
+      try {
+        const list = (await orca.host.call('workspace.list')) as OrcaWorkspaceList;
+        return (list?.workspaces ?? [])
+          .filter((w) => Boolean(w.id && (w.rootPath ?? w.path)))
+          .map((w) => {
+            const rp = w.rootPath ?? w.path ?? '';
+            return {
+              id: w.id!,
+              name: w.name ?? (rp ? path.basename(rp) : w.id!),
+              rootPath: rp,
+              branch: w.branch ?? null,
+              active: w.id === workspaceId,
+            };
+          });
+      } catch {
+        return [];
+      }
+    }),
+    orca.panels.handle('selectWorkspace', async (input) => {
+      const targetId = input?.workspaceId;
+      if (!targetId) return buildSnapshot();
+      manualWorkspaceId = targetId;
+      await resolveWorkspace(targetId, { force: true });
+      return buildSnapshot({ syncing: false });
+    }),
+    orca.panels.handle('resyncWorkspace', async () => {
+      workspaceUiCache.clear();
+      if (coreClient.isReady()) {
+        await coreClient.request('clear_workspace_cache', {}).catch(() => {});
+      }
+      await resolveWorkspace(manualWorkspaceId ?? undefined, { force: true });
+      return buildSnapshot({ syncing: false });
+    }),
+    orca.panels.handle('restartCore', async () => {
+      workspaceUiCache.clear();
+      coreClient.stop();
+      initializedDataDir = null;
+      coreSynced = false;
+      const started = await coreClient.start();
+      if (started) {
+        await resolveWorkspace(manualWorkspaceId ?? undefined, { force: true });
+      }
+      return { ok: coreClient.isReady(), snapshot: await buildSnapshot({ syncing: false }) };
+    }),
+    orca.panels.handle('clearLocalData', async (input) => {
+      if (!coreClient.isReady()) {
+        return { ok: false, error: 'Core unavailable' };
+      }
+      const scope = input?.scope === 'all' ? 'all' : 'project';
+      try {
+        if (scope === 'all') {
+          await coreClient.request('reset_all_data', {});
+          workspaceUiCache.clear();
+        } else {
+          const projectKey = workspaceRoot ? normWin(workspaceRoot) : workspaceName || 'default';
+          await coreClient.request('clear_project_data', { project: projectKey });
+          if (workspaceRoot) workspaceUiCache.delete(workspaceRoot);
+        }
+        await resolveWorkspace(manualWorkspaceId ?? undefined, { force: true });
+        return { ok: true, snapshot: await buildSnapshot({ syncing: false }) };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }),
     orca.panels.handle('refreshTree', async () => {
       await Promise.all([refreshTree(), refreshGit()]);
       return { tree, treeMeta };
@@ -457,41 +657,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }),
     orca.panels.handle('revealMaskedFile', () => ({ ok: true })),
-    orca.panels.handle('getFileRefs', async (input) => {
-      if (!workspaceRoot || !coreClient.isReady()) {
-        return {
-          focus: input.relPath,
-          imports: [],
-          usedBy: [],
-          importTree: [],
-          usedByTree: [],
-          maxDepthReached: false,
-          indexedFiles: 0,
-          truncated: false,
-        };
-      }
-      return await coreClient.request<FileRefsPayload>('get_file_refs', {
-        root: workspaceRoot,
-        rel: input.relPath,
-      });
-    }),
-    orca.panels.handle('searchRefFiles', async (input) => {
-      const trimmed = (input.query || '').trim();
-      if (!workspaceRoot || !coreClient.isReady() || !trimmed) {
-        return {
-          query: trimmed,
-          matches: [],
-          totalMatches: 0,
-          indexedFiles: 0,
-          truncated: false,
-        };
-      }
-      return await coreClient.request<RefFileSearchResult>('search_ref_files', {
-        root: workspaceRoot,
-        query: trimmed,
-        limit: input.limit ?? 30,
-      });
-    }),
     orca.panels.handle('updateSettings', async (partial) => {
       settings = {
         ...settings,
@@ -560,7 +725,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         });
         if (res.reverted) {
           await refreshGit();
-          orca.panels.post('state:delta', { gitChanges } as unknown as DeltaPanelEvent);
+          safePostPanel('state:delta', { gitChanges } as unknown as DeltaPanelEvent);
         }
         return res;
       } catch (err) {
@@ -635,7 +800,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await orca.storage.set(SETTINGS_KEY, settings as unknown as JsonValue).catch(() => {});
       return { ok: true, dataDir: input.dataDir };
     }),
-    orca.events.on('workspace.changed', (p) => void resolveWorkspace(p.context?.workspaceId)),
+    orca.events.on('workspace.changed', (p) => {
+      manualWorkspaceId = null;
+      void resolveWorkspace(p.context?.workspaceId);
+    }),
     orca.events.on('agent.status.changed', (p) => void notifier.onAgentStatusChanged(p.state, p.title)),
   ];
 
@@ -651,7 +819,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (d.tokenMetrics) lastMetrics = d.tokenMetrics;
       if (d.lastModifiedFile !== undefined) lastFile = d.lastModifiedFile;
       statusBar.schedule(lastAgents, lastMetrics, lastFile);
-      orca.panels.post('state:delta', { ...d, gitChanges });
+      safePostPanel('state:delta', d);
       return;
     }
     if ((event === 'fs' || event === 'rescan') && workspaceRoot) {
@@ -659,14 +827,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         gitTimer = null;
         gitBurstStart = 0;
         void refreshTree().then(() => {
-          orca.panels.post('state:delta', {
+          safePostPanel('state:delta', {
             treeChanged: true,
             tree,
             treeMeta,
           } as unknown as DeltaPanelEvent);
         });
         void refreshGit().then(() => {
-          orca.panels.post('state:delta', {
+          safePostPanel('state:delta', {
             gitChanges,
           } as unknown as DeltaPanelEvent);
         });
@@ -686,6 +854,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (gitTimer) clearTimeout(gitTimer);
     if (updateBootTimer) clearTimeout(updateBootTimer);
     if (updateIntervalTimer) clearInterval(updateIntervalTimer);
+    for (const t of startupTimers) clearTimeout(t);
     for (const d of disposables) d.dispose();
   };
 }
