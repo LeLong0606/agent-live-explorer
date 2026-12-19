@@ -1,10 +1,10 @@
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 
 // src/worker/index.ts
-import fs2 from "node:fs/promises";
-import os from "node:os";
-import { spawn as spawn2 } from "node:child_process";
-import path2 from "node:path";
+import fs3 from "node:fs/promises";
+import os2 from "node:os";
+import { spawn as spawn3 } from "node:child_process";
+import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/languages.ts
@@ -379,6 +379,319 @@ var CoreClient = class {
   }
 };
 
+// src/worker/self-updater.ts
+import { execFileSync, spawn as spawn2 } from "node:child_process";
+import crypto from "node:crypto";
+import fs2 from "node:fs/promises";
+import os from "node:os";
+import path2 from "node:path";
+var DEFAULT_GATE_URL = "https://ale-release-gate.lelong-06062002.workers.dev";
+var PLATFORM_MAP = {
+  "win32:x64": "windows-x64",
+  "darwin:arm64": "macos-arm64",
+  "darwin:x64": "macos-x64",
+  "linux:x64": "linux-x64"
+};
+function getAccessKeyFilePath(homeDir = os.homedir()) {
+  return path2.join(homeDir, ".orca", "plugin-data", "agent-live-explorer", "access-key.json");
+}
+function getUpdateLogPath(homeDir = os.homedir()) {
+  return path2.join(homeDir, ".orca", "plugin-data", "agent-live-explorer", "last-update.log");
+}
+function maskAccessKey(key) {
+  const clean = key.trim();
+  if (!clean) return "";
+  if (clean.length <= 4) return "****";
+  const tail = clean.slice(-4);
+  const dash = clean.indexOf("-");
+  if (dash > 0 && dash < clean.length - 4) {
+    return `${clean.slice(0, dash)}-****-${tail}`;
+  }
+  return `****${tail}`;
+}
+async function loadSavedAccessKey(filePath = getAccessKeyFilePath()) {
+  try {
+    const raw = await fs2.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    const key = typeof parsed?.key === "string" ? parsed.key.trim() : "";
+    return key || null;
+  } catch {
+    return null;
+  }
+}
+async function getAccessKeyStatus(filePath = getAccessKeyFilePath()) {
+  const key = await loadSavedAccessKey(filePath);
+  return {
+    hasKey: Boolean(key),
+    maskedKey: key ? maskAccessKey(key) : null
+  };
+}
+async function saveAccessKey(key, filePath = getAccessKeyFilePath()) {
+  const clean = key.trim();
+  if (!clean) {
+    throw new Error("Access key cannot be empty.");
+  }
+  await fs2.mkdir(path2.dirname(filePath), { recursive: true });
+  const payload = `${JSON.stringify({ key: clean, savedAt: Date.now() }, null, 2)}
+`;
+  await fs2.writeFile(filePath, payload, { encoding: "utf8", mode: 384 });
+  if (process.platform !== "win32") {
+    await fs2.chmod(filePath, 384).catch(() => {
+    });
+  }
+}
+async function clearSavedAccessKey(filePath = getAccessKeyFilePath()) {
+  try {
+    await fs2.rm(filePath, { force: true });
+  } catch {
+  }
+}
+function resolvePlatformAsset(platform, arch, version) {
+  const platKey = `${platform}:${arch}`;
+  const suffix = PLATFORM_MAP[platKey];
+  if (!suffix) {
+    throw new Error(
+      `Unsupported platform/architecture "${platKey}". Supported: ${Object.keys(PLATFORM_MAP).join(", ")}.`
+    );
+  }
+  const cleanVer = String(version).replace(/^v/i, "").trim();
+  if (!cleanVer || !/^[0-9A-Za-z._-]+$/.test(cleanVer)) {
+    throw new Error("Invalid target version string.");
+  }
+  const bundleName = `agent-live-explorer-v${cleanVer}-${suffix}`;
+  return {
+    suffix,
+    version: cleanVer,
+    bundleName,
+    assetName: `${bundleName}.zip`
+  };
+}
+function parseSha256Sums(text, fileName) {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const [, hash, name] = match;
+    if (name.trim() === fileName || path2.basename(name.trim()) === fileName) {
+      return hash.toLowerCase();
+    }
+  }
+  return null;
+}
+function verifySha256(buffer, expectedHex) {
+  const actual = crypto.createHash("sha256").update(buffer).digest("hex").toLowerCase();
+  const expected = expectedHex.toLowerCase();
+  if (actual !== expected) {
+    throw new Error(`SHA-256 mismatch: expected ${expected}, got ${actual}`);
+  }
+  return actual;
+}
+var AccessDeniedError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AccessDeniedError";
+  }
+};
+async function downloadBuffer(url, accessKey) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": "agent-live-explorer-updater",
+      Authorization: `Bearer ${accessKey}`
+    },
+    redirect: "follow"
+  });
+  if (res.status === 401 || res.status === 403) {
+    throw new AccessDeniedError("Access key is invalid, expired, or revoked.");
+  }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} downloading ${url}`);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+function cleanWindowsPsEnv() {
+  const env = { ...process.env };
+  delete env.PSModulePath;
+  return env;
+}
+function extractZipArchive(zipPath, extractDir) {
+  if (process.platform === "win32") {
+    try {
+      execFileSync("tar.exe", ["-xf", zipPath, "-C", extractDir], { stdio: "ignore" });
+      return;
+    } catch {
+    }
+    const zipEsc = zipPath.replace(/'/g, "''");
+    const dirEsc = extractDir.replace(/'/g, "''");
+    execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipEsc}', '${dirEsc}')`
+      ],
+      { stdio: "ignore", env: cleanWindowsPsEnv() }
+    );
+    return;
+  }
+  execFileSync("unzip", ["-q", zipPath, "-d", extractDir], { stdio: "ignore" });
+}
+async function resolveExtractedRoot(extractDir, bundleName) {
+  const nested = path2.join(extractDir, bundleName);
+  try {
+    await fs2.access(path2.join(nested, "orca-plugin.json"));
+    return nested;
+  } catch {
+    return extractDir;
+  }
+}
+function psSingleQuote(value) {
+  return value.replace(/'/g, "''");
+}
+function shSingleQuote(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+async function spawnDetachedInstaller(bundleRoot, tmpDir, logFilePath) {
+  await fs2.mkdir(path2.dirname(logFilePath), { recursive: true });
+  if (process.platform === "win32") {
+    const runnerPath2 = path2.join(tmpDir, "run-update.ps1");
+    const installScript2 = path2.join(bundleRoot, "scripts", "install.ps1");
+    const scriptBody2 = [
+      "Start-Sleep -Milliseconds 600",
+      "try {",
+      `  "Y" | & '${psSingleQuote(installScript2)}' --no-pause *> '${psSingleQuote(logFilePath)}'`,
+      "} finally {",
+      `  Remove-Item -LiteralPath '${psSingleQuote(tmpDir)}' -Recurse -Force -ErrorAction SilentlyContinue`,
+      "}",
+      ""
+    ].join("\r\n");
+    await fs2.writeFile(runnerPath2, scriptBody2, "utf8");
+    const child2 = spawn2(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", runnerPath2],
+      {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: cleanWindowsPsEnv()
+      }
+    );
+    child2.unref();
+    return;
+  }
+  const runnerPath = path2.join(tmpDir, "run-update.sh");
+  const installScript = path2.join(bundleRoot, "install.sh");
+  await fs2.chmod(installScript, 493);
+  const scriptBody = [
+    "#!/bin/sh",
+    "sleep 1",
+    `cleanup() { rm -rf ${shSingleQuote(tmpDir)}; }`,
+    "trap cleanup EXIT",
+    `sh ${shSingleQuote(installScript)} > ${shSingleQuote(logFilePath)} 2>&1`,
+    ""
+  ].join("\n");
+  await fs2.writeFile(runnerPath, scriptBody, { encoding: "utf8", mode: 493 });
+  const child = spawn2("sh", [runnerPath], {
+    detached: true,
+    stdio: "ignore"
+  });
+  child.unref();
+}
+async function runSelfUpdate(opts) {
+  const keyFilePath = opts.keyFilePath ?? getAccessKeyFilePath();
+  const logFilePath = opts.logFilePath ?? getUpdateLogPath();
+  const gateBase = (opts.gateUrl ?? DEFAULT_GATE_URL).trim().replace(/\/+$/, "");
+  const resolvedKey = (opts.key?.trim() || await loadSavedAccessKey(keyFilePath) || "").trim();
+  if (!resolvedKey) {
+    return {
+      ok: false,
+      needKey: true,
+      error: "Enter your release access key to install updates."
+    };
+  }
+  let assetInfo;
+  try {
+    assetInfo = resolvePlatformAsset(
+      opts.platform ?? process.platform,
+      opts.arch ?? process.arch,
+      opts.version
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  const baseUrl = `${gateBase}/v/${assetInfo.version}`;
+  const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
+  const zipUrl = `${baseUrl}/${assetInfo.assetName}`;
+  let sumsBuf;
+  let zipBuf;
+  try {
+    [sumsBuf, zipBuf] = await Promise.all([
+      downloadBuffer(sumsUrl, resolvedKey),
+      downloadBuffer(zipUrl, resolvedKey)
+    ]);
+  } catch (err) {
+    if (err instanceof AccessDeniedError) {
+      await clearSavedAccessKey(keyFilePath);
+      return {
+        ok: false,
+        needKey: true,
+        error: err.message
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  const expectedHash = parseSha256Sums(sumsBuf.toString("utf8"), assetInfo.assetName);
+  if (!expectedHash) {
+    return {
+      ok: false,
+      error: `Checksum for ${assetInfo.assetName} missing in SHA256SUMS.txt`
+    };
+  }
+  try {
+    verifySha256(zipBuf, expectedHash);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  await saveAccessKey(resolvedKey, keyFilePath).catch(() => {
+  });
+  const tmpDir = await fs2.mkdtemp(path2.join(os.tmpdir(), "ale-self-update-"));
+  try {
+    const zipPath = path2.join(tmpDir, assetInfo.assetName);
+    const extractDir = path2.join(tmpDir, "extracted");
+    await fs2.mkdir(extractDir, { recursive: true });
+    await fs2.writeFile(zipPath, zipBuf);
+    const doExtract = opts.extractArchive ?? extractZipArchive;
+    doExtract(zipPath, extractDir);
+    const bundleRoot = await resolveExtractedRoot(extractDir, assetInfo.bundleName);
+    const doSpawn = opts.spawnInstaller ?? spawnDetachedInstaller;
+    await doSpawn(bundleRoot, tmpDir, logFilePath);
+    return {
+      ok: true,
+      installing: true,
+      version: assetInfo.version,
+      maskedKey: maskAccessKey(resolvedKey)
+    };
+  } catch (err) {
+    await fs2.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+    });
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
 // src/shared/model-context.ts
 var MIN_CUSTOM_CONTEXT_MAX = 16e3;
 var MAX_CUSTOM_CONTEXT_MAX = 2e7;
@@ -724,7 +1037,7 @@ function normWin(p) {
   return p.replace(/\\/g, "/").replace(/\/+$/, "");
 }
 function defaultDataDir() {
-  return path2.join(os.homedir(), ".orca", "plugin-data", "agent-live-explorer");
+  return path3.join(os2.homedir(), ".orca", "plugin-data", "agent-live-explorer");
 }
 function formatLocalDay(ts) {
   const d = new Date(ts);
@@ -773,11 +1086,11 @@ async function activate(orca) {
     }
   } catch {
   }
-  const pluginRoot = path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..");
+  const pluginRoot = path3.resolve(path3.dirname(fileURLToPath(import.meta.url)), "..");
   let currentVersion = "0.0.0";
   try {
     const manifest = JSON.parse(
-      await fs2.readFile(path2.join(pluginRoot, "orca-plugin.json"), "utf8")
+      await fs3.readFile(path3.join(pluginRoot, "orca-plugin.json"), "utf8")
     );
     if (typeof manifest.version === "string" && manifest.version.trim()) {
       currentVersion = manifest.version.trim();
@@ -982,7 +1295,7 @@ async function activate(orca) {
           const pick = (desiredId ? list?.workspaces?.find((w) => w.id === desiredId) : void 0) ?? list?.workspaces?.[0];
           const nextRoot = pick?.rootPath ?? pick?.path ?? null;
           workspaceId = pick?.id ?? null;
-          workspaceName = pick?.name ?? (nextRoot ? path2.basename(nextRoot) : null);
+          workspaceName = pick?.name ?? (nextRoot ? path3.basename(nextRoot) : null);
           branch = pick?.branch ?? null;
           const rootChanged = nextRoot !== workspaceRoot;
           if (rootChanged || !coreSynced || forceRefresh) {
@@ -1114,6 +1427,26 @@ async function activate(orca) {
       }
       return buildSnapshot();
     }),
+    orca.panels.handle("getAccessKeyStatus", () => getAccessKeyStatus()),
+    orca.panels.handle("setAccessKey", async (input) => {
+      const clean = (input?.key ?? "").trim();
+      if (!clean) {
+        await clearSavedAccessKey();
+      } else {
+        await saveAccessKey(clean);
+      }
+      return getAccessKeyStatus();
+    }),
+    orca.panels.handle("installUpdate", async (input) => {
+      const targetVersion = (input?.version || latestUpdateInfo?.latestVersion || "").trim();
+      if (!targetVersion) {
+        return { ok: false, error: "No newer version detected yet." };
+      }
+      return runSelfUpdate({
+        version: targetVersion,
+        key: input?.key
+      });
+    }),
     orca.panels.handle("listWorkspaces", async () => {
       try {
         const list = await orca.host.call("workspace.list");
@@ -1121,7 +1454,7 @@ async function activate(orca) {
           const rp = w.rootPath ?? w.path ?? "";
           return {
             id: w.id,
-            name: w.name ?? (rp ? path2.basename(rp) : w.id),
+            name: w.name ?? (rp ? path3.basename(rp) : w.id),
             rootPath: rp,
             branch: w.branch ?? null,
             active: w.id === workspaceId
@@ -1311,9 +1644,9 @@ async function activate(orca) {
       if (!workspaceRoot) return { opened: false, error: "No workspace" };
       const rawPath = (input.path || "").trim();
       if (!rawPath) return { opened: false, error: "Missing path" };
-      const abs = path2.resolve(workspaceRoot, rawPath);
-      const rel = path2.relative(workspaceRoot, abs);
-      if (rel === ".." || rel.startsWith(`..${path2.sep}`) || path2.isAbsolute(rel)) {
+      const abs = path3.resolve(workspaceRoot, rawPath);
+      const rel = path3.relative(workspaceRoot, abs);
+      if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
         return { opened: false, error: "Outside workspace" };
       }
       try {
@@ -1355,19 +1688,19 @@ async function activate(orca) {
       if (!workspaceRoot) return { ok: false, error: "No workspace" };
       const rawPath = (input.path || "").trim();
       if (!rawPath) return { ok: false, error: "Missing path" };
-      const abs = path2.resolve(workspaceRoot, rawPath);
-      const rel = path2.relative(workspaceRoot, abs);
-      if (rel === ".." || rel.startsWith(`..${path2.sep}`) || path2.isAbsolute(rel)) {
+      const abs = path3.resolve(workspaceRoot, rawPath);
+      const rel = path3.relative(workspaceRoot, abs);
+      if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
         return { ok: false, error: "Outside workspace" };
       }
       try {
         let child;
         if (process.platform === "win32") {
-          child = spawn2("explorer.exe", [`/select,${abs}`], { detached: true, stdio: "ignore" });
+          child = spawn3("explorer.exe", [`/select,${abs}`], { detached: true, stdio: "ignore" });
         } else if (process.platform === "darwin") {
-          child = spawn2("open", ["-R", abs], { detached: true, stdio: "ignore" });
+          child = spawn3("open", ["-R", abs], { detached: true, stdio: "ignore" });
         } else {
-          child = spawn2("xdg-open", [path2.dirname(abs)], { detached: true, stdio: "ignore" });
+          child = spawn3("xdg-open", [path3.dirname(abs)], { detached: true, stdio: "ignore" });
         }
         child.on("error", () => {
         });

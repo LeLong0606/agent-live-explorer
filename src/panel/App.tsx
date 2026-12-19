@@ -2,6 +2,7 @@ import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, use
 import { evaluateContextUsage } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
+  type AccessKeyStatus,
   type AgentInfo,
   type CommandWindowEntry,
   type DeltaPanelEvent,
@@ -180,6 +181,15 @@ export function App() {
   const contextChimedRef = useRef<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateCopied, setUpdateCopied] = useState(false);
+  const [accessKeyStatus, setAccessKeyStatus] = useState<AccessKeyStatus>({
+    hasKey: false,
+    maskedKey: null,
+  });
+  const [updatePhase, setUpdatePhase] = useState<'updating' | 'installing' | null>(null);
+  const [updatePromptOpen, setUpdatePromptOpen] = useState(false);
+  const [updateKeyInput, setUpdateKeyInput] = useState('');
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateWrapRef = useRef<HTMLDivElement | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try {
       return localStorage.getItem(DISMISSED_UPDATE_KEY) ?? '';
@@ -779,6 +789,80 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    void transport
+      .getAccessKeyStatus()
+      .then((s) => {
+        if (s) setAccessKeyStatus(s);
+      })
+      .catch(() => {});
+  }, [transport]);
+
+  useEffect(() => {
+    if (!updatePromptOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (updateWrapRef.current && !updateWrapRef.current.contains(e.target as Node)) {
+        setUpdatePromptOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUpdatePromptOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [updatePromptOpen]);
+
+  const handleSetAccessKey = useCallback(
+    async (key: string | null): Promise<AccessKeyStatus | null> => {
+      try {
+        const res = await transport.setAccessKey(key);
+        setAccessKeyStatus(res);
+        return res;
+      } catch {
+        return null;
+      }
+    },
+    [transport]
+  );
+
+  const handleInstallUpdate = useCallback(
+    async (overrideKey?: string) => {
+      if (!updateInfo || updatePhase !== null) return;
+      setUpdatePhase('updating');
+      setUpdateError(null);
+      try {
+        const res = await transport.installUpdate({
+          version: updateInfo.latestVersion,
+          ...(overrideKey?.trim() ? { key: overrideKey.trim() } : {}),
+        });
+        if (res.ok && res.installing) {
+          setUpdatePhase('installing');
+          setUpdatePromptOpen(false);
+          setUpdateKeyInput('');
+          if (res.maskedKey) {
+            setAccessKeyStatus({ hasKey: true, maskedKey: res.maskedKey });
+          }
+          return;
+        }
+        setUpdatePhase(null);
+        setUpdateError(res.error ?? 'Failed to install update.');
+        if (res.needKey) {
+          setAccessKeyStatus({ hasKey: false, maskedKey: null });
+        }
+        setUpdatePromptOpen(true);
+      } catch (err) {
+        setUpdatePhase(null);
+        setUpdateError(err instanceof Error ? err.message : 'Update failed.');
+        setUpdatePromptOpen(true);
+      }
+    },
+    [transport, updateInfo, updatePhase]
+  );
+
   const activeCount = Object.values(statuses ?? {}).filter(
     (s) => s.state !== 'idle' && s.state !== 'recently_modified'
   ).length;
@@ -896,40 +980,100 @@ export function App() {
             onResyncWorkspace={handleResyncWorkspace}
             onRestartCore={handleRestartCore}
             onClearLocalData={handleClearLocalData}
+            accessKeyStatus={accessKeyStatus}
+            onSetAccessKey={handleSetAccessKey}
           />
 
           {updateInfo && dismissedUpdateVer !== updateInfo.latestVersion && (
-            <span className="ag-update-pill" title={`Update available: v${updateInfo.latestVersion} (current v${updateInfo.currentVersion}). Click to copy: ${updateInfo.command}`}>
-              <button
-                type="button"
-                className="ag-update-copy"
-                onClick={() => {
-                  void copyToClipboard(updateInfo.command).then((ok) => {
-                    if (ok) {
-                      setUpdateCopied(true);
-                      setTimeout(() => setUpdateCopied(false), 2000);
+            <div className="ag-update-wrap" ref={updateWrapRef}>
+              <span
+                className="ag-update-pill"
+                title={
+                  updatePhase === 'installing'
+                    ? `Installing v${updateInfo.latestVersion}... Orca will reload the plugin.`
+                    : `Update available: v${updateInfo.latestVersion} (current v${updateInfo.currentVersion}). Click for 1-click update.`
+                }
+              >
+                <button
+                  type="button"
+                  className="ag-update-copy"
+                  disabled={updatePhase !== null}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  {updatePhase === 'updating'
+                    ? 'Updating...'
+                    : updatePhase === 'installing'
+                      ? 'Installing...'
+                      : `↑ v${updateInfo.latestVersion}`}
+                </button>
+                <button
+                  type="button"
+                  className="ag-update-dismiss"
+                  aria-label="Dismiss update notice"
+                  onClick={() => {
+                    setDismissedUpdateVer(updateInfo.latestVersion);
+                    setUpdatePromptOpen(false);
+                    try {
+                      localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latestVersion);
+                    } catch {
+                      // ignore storage errors
                     }
-                  });
-                }}
-              >
-                {updateCopied ? 'Copied!' : `↑ v${updateInfo.latestVersion}`}
-              </button>
-              <button
-                type="button"
-                className="ag-update-dismiss"
-                aria-label="Dismiss update notice"
-                onClick={() => {
-                  setDismissedUpdateVer(updateInfo.latestVersion);
-                  try {
-                    localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latestVersion);
-                  } catch {
-                    // ignore storage errors
-                  }
-                }}
-              >
-                ×
-              </button>
-            </span>
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+
+              {updatePromptOpen && (
+                <div className="ag-update-popover" role="dialog" aria-label="Install update">
+                  <div className="ag-settings-label">
+                    Update to v{updateInfo.latestVersion}
+                  </div>
+                  {updateError && <div className="ag-update-err">{updateError}</div>}
+                  <div className="ag-guarded-add">
+                    <input
+                      type="password"
+                      className="ag-tree-filter"
+                      placeholder="ALE-XXXX-XXXX-XXXX"
+                      aria-label="Release access key"
+                      value={updateKeyInput}
+                      onChange={(e) => setUpdateKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && updateKeyInput.trim()) {
+                          e.preventDefault();
+                          void handleInstallUpdate(updateKeyInput);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="ag-btn"
+                      disabled={updatePhase !== null || !updateKeyInput.trim()}
+                      onClick={() => void handleInstallUpdate(updateKeyInput)}
+                    >
+                      Save &amp; Update
+                    </button>
+                  </div>
+                  <div className="ag-update-popover-foot">
+                    <span className="ag-settings-hint">Key is saved locally after verification.</span>
+                    <button
+                      type="button"
+                      className="ag-btn"
+                      onClick={() => {
+                        void copyToClipboard(updateInfo.command).then((ok) => {
+                          if (ok) {
+                            setUpdateCopied(true);
+                            setTimeout(() => setUpdateCopied(false), 2000);
+                          }
+                        });
+                      }}
+                    >
+                      {updateCopied ? 'Copied!' : 'Copy CLI'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           <span

@@ -3306,3 +3306,43 @@ html.light {
   filter: brightness(1.1);
 }
 
+.ag-update-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ag-update-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 65;
+  width: 280px;
+  padding: 10px;
+  border: 1px solid var(--ag-border);
+  border-radius: 8px;
+  background: var(--ag-surface);
+  box-shadow: var(--ag-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ag-update-err {
+  font-size: 11px;
+  color: var(--ag-red-text);
+  line-height: 1.35;
+}
+
+.ag-update-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ag-key-status {
+  font-size: 11px;
+  color: var(--ag-muted);
+}
+

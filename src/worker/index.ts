@@ -23,6 +23,12 @@ import {
 } from '../shared/types.ts';
 import { fetchLatestVersion, isNewerSemver, UPDATE_INSTALL_CMD } from '../shared/update-check.ts';
 import { CoreClient, resolveCoreBinaryPath } from './core-client.ts';
+import {
+  clearSavedAccessKey,
+  getAccessKeyStatus,
+  runSelfUpdate,
+  saveAccessKey,
+} from './self-updater.ts';
 import { SmartNotifier, StatusBarUpdater } from './status-notifier.ts';
 
 const SETTINGS_KEY = 'agent-live-explorer.settings';
@@ -476,6 +482,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
       return buildSnapshot();
+    }),
+    orca.panels.handle('getAccessKeyStatus', () => getAccessKeyStatus()),
+    orca.panels.handle('setAccessKey', async (input) => {
+      const clean = (input?.key ?? '').trim();
+      if (!clean) {
+        await clearSavedAccessKey();
+      } else {
+        await saveAccessKey(clean);
+      }
+      return getAccessKeyStatus();
+    }),
+    orca.panels.handle('installUpdate', async (input) => {
+      const targetVersion = (input?.version || latestUpdateInfo?.latestVersion || '').trim();
+      if (!targetVersion) {
+        return { ok: false, error: 'No newer version detected yet.' };
+      }
+      return runSelfUpdate({
+        version: targetVersion,
+        key: input?.key,
+      });
     }),
     orca.panels.handle('listWorkspaces', async (): Promise<WorkspaceSummary[]> => {
       try {

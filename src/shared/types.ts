@@ -278,6 +278,20 @@ export type UpdateInfo = {
   command: string;
 };
 
+export type AccessKeyStatus = {
+  hasKey: boolean;
+  maskedKey: string | null;
+};
+
+export type InstallUpdateResult = {
+  ok: boolean;
+  installing?: boolean;
+  needKey?: boolean;
+  version?: string;
+  maskedKey?: string | null;
+  error?: string;
+};
+
 export type WorkspaceSummary = {
   id: string;
   name: string;
@@ -426,6 +440,18 @@ declare module 'orca' {
     clearLocalData: {
       input: { scope: 'project' | 'all' };
       output: { ok: boolean; snapshot?: WorkspaceSnapshot; error?: string };
+    };
+    getAccessKeyStatus: {
+      input: undefined;
+      output: AccessKeyStatus;
+    };
+    setAccessKey: {
+      input: { key: string | null };
+      output: AccessKeyStatus;
+    };
+    installUpdate: {
+      input: { version?: string; key?: string };
+      output: InstallUpdateResult;
     };
   }
 

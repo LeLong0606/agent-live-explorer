@@ -1,7 +1,9 @@
 import type {
+  AccessKeyStatus,
   ActivityLogsPage,
   DeltaPanelEvent,
   DiffPayload,
+  InstallUpdateResult,
   PluginSettings,
   TreeNode,
   TreeScanMeta,
@@ -46,6 +48,9 @@ export type TransportClient = {
     snapshot?: WorkspaceSnapshot;
     error?: string;
   }>;
+  getAccessKeyStatus(): Promise<AccessKeyStatus>;
+  setAccessKey(key: string | null): Promise<AccessKeyStatus>;
+  installUpdate(input?: { version?: string; key?: string }): Promise<InstallUpdateResult>;
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void;
   onWorkspaceSwitched(handler: (snap: WorkspaceSnapshot) => void): () => void;
   onTheme(handler: (colorScheme: 'dark' | 'light') => void): () => void;
@@ -142,6 +147,18 @@ class OrcaTransport implements TransportClient {
     error?: string;
   }> {
     return window.orca.plugin.request('clearLocalData', { scope });
+  }
+
+  getAccessKeyStatus(): Promise<AccessKeyStatus> {
+    return window.orca.plugin.request('getAccessKeyStatus');
+  }
+
+  setAccessKey(key: string | null): Promise<AccessKeyStatus> {
+    return window.orca.plugin.request('setAccessKey', { key });
+  }
+
+  installUpdate(input: { version?: string; key?: string } = {}): Promise<InstallUpdateResult> {
+    return window.orca.plugin.request('installUpdate', input);
   }
 
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void {

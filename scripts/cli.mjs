@@ -44,6 +44,40 @@ export function resolvePlatformAsset(platform, arch, version) {
   };
 }
 
+export function getAccessKeyFilePath(homeDir = os.homedir()) {
+  return path.join(homeDir, '.orca', 'plugin-data', 'agent-live-explorer', 'access-key.json');
+}
+
+export async function loadSavedAccessKey(filePath = getAccessKeyFilePath()) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const key = typeof parsed?.key === 'string' ? parsed.key.trim() : '';
+    return key || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAccessKey(key, filePath = getAccessKeyFilePath()) {
+  const clean = String(key || '').trim();
+  if (!clean) return;
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const payload = JSON.stringify({ key: clean, savedAt: Date.now() }, null, 2) + '\n';
+  await fs.writeFile(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    await fs.chmod(filePath, 0o600).catch(() => {});
+  }
+}
+
+export async function clearSavedAccessKey(filePath = getAccessKeyFilePath()) {
+  try {
+    await fs.rm(filePath, { force: true });
+  } catch {
+    // ignore missing file
+  }
+}
+
 /**
  * Parse CLI flags for `npx agent-live-explorer`.
  * @param {string[]} argv
@@ -53,6 +87,7 @@ export function parseCliArgs(argv, defaultVersion) {
   let help = false;
   let checkOnly = false;
   let uninstall = false;
+  let resetKey = false;
   let version = String(defaultVersion).replace(/^v/i, '').trim();
   let orcaPath = null;
   let key = null;
@@ -66,6 +101,8 @@ export function parseCliArgs(argv, defaultVersion) {
       checkOnly = true;
     } else if (arg === '--uninstall') {
       uninstall = true;
+    } else if (arg === '--reset-key') {
+      resetKey = true;
     } else if (arg === '--version' || arg === '-v') {
       const next = argv[i + 1];
       if (!next || next.startsWith('-')) {
@@ -107,7 +144,7 @@ export function parseCliArgs(argv, defaultVersion) {
     }
   }
 
-  return { help, checkOnly, uninstall, version, orcaPath, key, gateUrl };
+  return { help, checkOnly, uninstall, resetKey, version, orcaPath, key, gateUrl };
 }
 
 /**
@@ -156,6 +193,7 @@ export function formatUsage(version) {
     '',
     'Options:',
     '  --key <code>         Access code for private release gate (or set ALE_ACCESS_KEY)',
+    '  --reset-key          Clear the saved local access key before prompting',
     '  --gate-url <url>     Custom release gate Worker URL (or set ALE_GATE_URL)',
     '  --check-only         Check Orca IDE environment without installing',
     '  --orca-path <path>   Explicit Orca IDE directory or CLI binary path',
@@ -189,15 +227,21 @@ export function resolveDownloadBaseUrl(version, gateUrl = '') {
   return `https://github.com/${REPO_SLUG}/releases/download/v${version}`;
 }
 
-async function resolveAccessKey(cliKey) {
-  const direct = (cliKey || process.env.ALE_ACCESS_KEY || '').trim();
-  if (direct) return direct;
+class AccessDeniedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'AccessDeniedError';
+    this.code = 'ACCESS_DENIED';
+  }
+}
+
+async function promptForAccessKey(promptText = '  Enter access code: ') {
   if (!process.stdin.isTTY) {
     throw new Error('Missing access code. Pass --key <code> or set ALE_ACCESS_KEY.');
   }
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const answer = (await rl.question('  Enter access code: ')).trim();
+    const answer = (await rl.question(promptText)).trim();
     if (!answer) {
       throw new Error('Access code cannot be empty.');
     }
@@ -205,6 +249,20 @@ async function resolveAccessKey(cliKey) {
   } finally {
     rl.close();
   }
+}
+
+async function resolveAccessKey(cliKey, { resetKey = false, keyFilePath = getAccessKeyFilePath() } = {}) {
+  if (resetKey) {
+    await clearSavedAccessKey(keyFilePath);
+  }
+  const direct = (cliKey || process.env.ALE_ACCESS_KEY || '').trim();
+  if (direct) return { key: direct, fromSaved: false };
+
+  const saved = await loadSavedAccessKey(keyFilePath);
+  if (saved) return { key: saved, fromSaved: true };
+
+  const prompted = await promptForAccessKey();
+  return { key: prompted, fromSaved: false };
 }
 
 export async function downloadBuffer(url, accessKey = null) {
@@ -217,7 +275,7 @@ export async function downloadBuffer(url, accessKey = null) {
     redirect: 'follow',
   });
   if (res.status === 401 || res.status === 403) {
-    throw new Error('Access denied: invalid, expired, or revoked access code.');
+    throw new AccessDeniedError('Access denied: invalid, expired, or revoked access code.');
   }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} downloading ${url}`);
@@ -276,13 +334,35 @@ export async function main(argv = process.argv.slice(2)) {
   console.log(`Agent Live Explorer v${version} — One-Click Installer`);
   console.log(`  Platform : ${process.platform} (${process.arch} -> ${suffix})`);
 
-  const accessKey = effectiveGateUrl ? await resolveAccessKey(opts.key) : opts.key;
+  const keyFilePath = getAccessKeyFilePath();
+  let accessKey = null;
+  let fromSaved = false;
+  if (effectiveGateUrl) {
+    const resolved = await resolveAccessKey(opts.key, { resetKey: opts.resetKey, keyFilePath });
+    accessKey = resolved.key;
+    fromSaved = resolved.fromSaved;
+  } else {
+    accessKey = opts.key;
+  }
   console.log(`  Fetching : ${zipUrl}`);
 
-  const [sumsBuf, zipBuf] = await Promise.all([
-    downloadBuffer(sumsUrl, accessKey),
-    downloadBuffer(zipUrl, accessKey),
-  ]);
+  const fetchReleasePair = async (keyToUse) =>
+    Promise.all([downloadBuffer(sumsUrl, keyToUse), downloadBuffer(zipUrl, keyToUse)]);
+
+  let sumsBuf;
+  let zipBuf;
+  try {
+    [sumsBuf, zipBuf] = await fetchReleasePair(accessKey);
+  } catch (err) {
+    if (err instanceof AccessDeniedError && fromSaved) {
+      await clearSavedAccessKey(keyFilePath);
+      console.log('  Notice   : Saved access key is expired or revoked.');
+      accessKey = await promptForAccessKey('  Enter new access code: ');
+      [sumsBuf, zipBuf] = await fetchReleasePair(accessKey);
+    } else {
+      throw err;
+    }
+  }
 
   const expectedHash = parseSha256Sums(sumsBuf.toString('utf8'), assetName);
   if (!expectedHash) {
@@ -290,6 +370,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
   verifySha256(zipBuf, expectedHash);
   console.log(`  Verified : SHA-256 (${expectedHash.slice(0, 12)}...)`);
+
+  if (accessKey) {
+    await saveAccessKey(accessKey, keyFilePath).catch(() => {});
+  }
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ale-npx-'));
   try {

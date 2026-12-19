@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CodexDiagnostics, PluginSettings, ProviderBillingInfo } from '../../shared/types.ts';
+import type {
+  AccessKeyStatus,
+  CodexDiagnostics,
+  PluginSettings,
+  ProviderBillingInfo,
+} from '../../shared/types.ts';
 import { playChime } from '../utils/sound.ts';
 
 type Props = {
@@ -15,6 +20,8 @@ type Props = {
   onResyncWorkspace?: () => Promise<boolean>;
   onRestartCore?: () => Promise<boolean>;
   onClearLocalData?: (scope: 'project' | 'all') => Promise<{ ok: boolean; error?: string }>;
+  accessKeyStatus?: AccessKeyStatus;
+  onSetAccessKey?: (key: string | null) => Promise<AccessKeyStatus | null>;
 };
 
 const SYNC_HINTS = ['onedrive', 'dropbox', 'icloud', 'mobile documents'];
@@ -29,6 +36,8 @@ export function SettingsPopover({
   onResyncWorkspace,
   onRestartCore,
   onClearLocalData,
+  accessKeyStatus,
+  onSetAccessKey,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [newPattern, setNewPattern] = useState('');
@@ -39,6 +48,9 @@ export function SettingsPopover({
   const [maintBusy, setMaintBusy] = useState<string | null>(null);
   const [maintStatus, setMaintStatus] = useState<string | null>(null);
   const [confirmClearScope, setConfirmClearScope] = useState<'project' | 'all' | null>(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyStatusMsg, setKeyStatusMsg] = useState<string | null>(null);
   const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dailyBudget, setDailyBudget] = useState(
     settings.dailyBudgetUsd != null ? String(settings.dailyBudgetUsd) : ''
@@ -169,6 +181,33 @@ export function SettingsPopover({
           : 'Current project data cleared.'
         : res.error || 'Failed to clear local data.'
     );
+  };
+
+  const handleSaveKey = async () => {
+    if (!onSetAccessKey || !keyInput.trim() || keyBusy) return;
+    setKeyBusy(true);
+    setKeyStatusMsg(null);
+    const res = await onSetAccessKey(keyInput.trim());
+    setKeyBusy(false);
+    if (res?.hasKey) {
+      setKeyInput('');
+      setKeyStatusMsg(`Saved (${res.maskedKey ?? 'set'}) for 1-click updates.`);
+    } else {
+      setKeyStatusMsg('Failed to save access key.');
+    }
+  };
+
+  const handleClearKey = async () => {
+    if (!onSetAccessKey || keyBusy) return;
+    setKeyBusy(true);
+    setKeyStatusMsg(null);
+    const res = await onSetAccessKey(null);
+    setKeyBusy(false);
+    if (res && !res.hasKey) {
+      setKeyStatusMsg('Access key cleared.');
+    } else {
+      setKeyStatusMsg('Failed to clear access key.');
+    }
   };
 
   useEffect(() => {
@@ -653,6 +692,58 @@ export function SettingsPopover({
             </div>
             {maintStatus && <div className="ag-settings-hint">{maintStatus}</div>}
           </div>
+
+          {onSetAccessKey && (
+            <div className="ag-settings-section">
+              <div className="ag-settings-label">Release Access Key (1-Click Update)</div>
+              <div className="ag-key-status">
+                Status:{' '}
+                <strong>
+                  {accessKeyStatus?.hasKey
+                    ? `Saved (${accessKeyStatus.maskedKey ?? 'set'})`
+                    : 'Not set'}
+                </strong>
+              </div>
+              <div className="ag-guarded-add" style={{ marginTop: 6 }}>
+                <input
+                  type="password"
+                  className="ag-tree-filter"
+                  placeholder={accessKeyStatus?.hasKey ? 'Enter new key to replace' : 'ALE-XXXX-XXXX-XXXX'}
+                  aria-label="Release access key"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSaveKey();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ag-btn"
+                  disabled={keyBusy || !keyInput.trim()}
+                  onClick={() => void handleSaveKey()}
+                >
+                  {accessKeyStatus?.hasKey ? 'Change' : 'Save Key'}
+                </button>
+                {accessKeyStatus?.hasKey && (
+                  <button
+                    type="button"
+                    className="ag-btn danger"
+                    disabled={keyBusy}
+                    onClick={() => void handleClearKey()}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              <div className="ag-settings-hint">
+                Stored locally in plugin-data and shared with npx installer.
+              </div>
+              {keyStatusMsg && <div className="ag-settings-hint">{keyStatusMsg}</div>}
+            </div>
+          )}
         </div>
       )}
     </div>

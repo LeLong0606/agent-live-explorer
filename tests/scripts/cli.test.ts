@@ -1,14 +1,19 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
+  clearSavedAccessKey,
   downloadBuffer,
   formatUsage,
+  loadSavedAccessKey,
   parseCliArgs,
   parseSha256Sums,
   resolveDownloadBaseUrl,
   resolvePlatformAsset,
+  saveAccessKey,
   verifySha256,
   // @ts-expect-error - plain ESM CLI script without .d.ts
 } from '../../scripts/cli.mjs';
@@ -52,11 +57,12 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
     );
   });
 
-  it('parses CLI flags including --key, --gate-url, --version, --check-only, and --orca-path', () => {
+  it('parses CLI flags including --key, --reset-key, --gate-url, --version, --check-only, and --orca-path', () => {
     expect(parseCliArgs([], '0.12.0')).toEqual({
       help: false,
       checkOnly: false,
       uninstall: false,
+      resetKey: false,
       version: '0.12.0',
       orcaPath: null,
       key: null,
@@ -69,6 +75,7 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
           '--version',
           'v0.12.1',
           '--check-only',
+          '--reset-key',
           '--key',
           'ALE-8K2P-9X4M-7Q2R',
           '--gate-url=https://ale-release-gate.example.workers.dev/',
@@ -81,6 +88,7 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
       help: false,
       checkOnly: true,
       uninstall: false,
+      resetKey: true,
       version: '0.12.1',
       orcaPath: 'C:\\Program Files\\Orca',
       key: 'ALE-8K2P-9X4M-7Q2R',
@@ -91,6 +99,7 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
       help: true,
       checkOnly: false,
       uninstall: true,
+      resetKey: false,
       version: '0.12.0',
       orcaPath: null,
       key: 'ALE-TEST-1234',
@@ -150,8 +159,23 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
     const out = execFileSync(process.execPath, [CLI_PATH, '--help'], { encoding: 'utf8' });
     expect(out).toContain('npx agent-live-explorer');
     expect(out).toContain('--key');
+    expect(out).toContain('--reset-key');
     expect(out).toContain('--check-only');
     expect(out).toContain('--orca-path');
     expect(formatUsage('0.12.0')).toContain('v0.12.0');
+  });
+
+  it('saves, loads, and clears local access key file', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ale-cli-key-'));
+    const keyFile = path.join(tmpDir, 'access-key.json');
+    try {
+      expect(await loadSavedAccessKey(keyFile)).toBeNull();
+      await saveAccessKey('ALE-8K2P-9X4M-7Q2R', keyFile);
+      expect(await loadSavedAccessKey(keyFile)).toBe('ALE-8K2P-9X4M-7Q2R');
+      await clearSavedAccessKey(keyFile);
+      expect(await loadSavedAccessKey(keyFile)).toBeNull();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
