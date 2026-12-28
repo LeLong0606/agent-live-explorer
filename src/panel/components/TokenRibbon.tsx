@@ -1,4 +1,5 @@
 import {
+  estimateContextPace,
   evaluateContextUsage,
   formatContextLimit,
   formatContextTokens,
@@ -6,27 +7,27 @@ import {
 import {
   formatProviderLabel,
   type AgentInfo,
-  type AgentProvider,
   type PluginSettings,
-  type ProviderBillingInfo,
   type TokenMetrics,
-  type UsageSummaryPayload,
 } from '../../shared/types.ts';
 
 type Props = {
   metrics: TokenMetrics;
   agents: AgentInfo[];
   settings: PluginSettings;
-  usageSummary?: UsageSummaryPayload | null;
-  providerBilling?: Record<string, ProviderBillingInfo>;
 };
 
-export function TokenRibbon({ metrics, agents, settings, usageSummary, providerBilling }: Props) {
+export function TokenRibbon({ metrics, agents, settings }: Props) {
   const working = agents.filter((a) => a.status === 'working');
   const leadAgent = working[0] ?? agents[0];
+  const focusAgent = working[0] ?? agents.find((a) => a.isMain) ?? agents[0];
   const activeModel =
     metrics.activeModel ?? agents.find((a) => a.isMain)?.model ?? agents[0]?.model;
   const ctxEval = evaluateContextUsage(metrics.contextTokens, activeModel, settings);
+  const paceContextTokens =
+    focusAgent && focusAgent.contextTokens > 0 ? focusAgent.contextTokens : metrics.contextTokens;
+  const paceTurns = focusAgent && focusAgent.turns > 0 ? focusAgent.turns : metrics.totalTurns;
+  const pace = estimateContextPace(paceContextTokens, paceTurns, ctxEval.compactTokens);
 
   const modelLabel = activeModel ?? ctxEval.spec.family;
   const providerLabel = formatProviderLabel(metrics.activeProvider);
@@ -38,10 +39,21 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary, providerB
         ? ' · Default 1M'
         : '';
 
+  const paceLine = pace
+    ? `Pace: ~${formatContextTokens(pace.avgPerTurn)}/turn · ${
+        pace.turnsToCompact === 0
+          ? ctxEval.contextTokens >= ctxEval.compactTokens
+            ? 'at /compact threshold'
+            : '<1 turn to /compact'
+          : `~${pace.turnsToCompact} turns to /compact`
+      }`
+    : '';
+
   const ctxTooltip = [
     `${providerLabel ? `Provider: ${providerLabel} · ` : ''}Model: ${modelLabel}${sourceNote}`,
     `Context: ${metrics.contextTokens.toLocaleString()} / ${ctxEval.maxTokens.toLocaleString()} (${ctxEval.usedPct}%)`,
     `Alert (${modeLabel}): Warn ${formatContextTokens(ctxEval.warnTokens)} · /compact ${formatContextTokens(ctxEval.compactTokens)}`,
+    paceLine,
     ctxEval.level === 'high' ? 'Near compact limit — consider running /compact.' : '',
   ]
     .filter(Boolean)
@@ -54,18 +66,6 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary, providerB
       : `Session Cache Read: ${metrics.cacheReadTokens.toLocaleString()} tokens`;
 
   const barWidthPct = Math.min(100, ctxEval.usedPct);
-  const billingLines = providerBilling
-    ? Object.entries(providerBilling).map(([k, info]) => {
-        const label = formatProviderLabel(k as AgentProvider) || k;
-        const modeTag =
-          info.mode === 'subscription'
-            ? 'Subscription'
-            : info.mode === 'api-gateway'
-              ? 'API Gateway (~est)'
-              : 'API (~est)';
-        return `Detected · ${label}: ${modeTag} (${info.reason})`;
-      })
-    : [];
 
   return (
     <div className="ag-token-ribbon" role="status" aria-label="Agent Telemetry">
@@ -89,6 +89,14 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary, providerB
             style={{ left: `${ctxEval.compactPct}%` }}
           />
         </span>
+        {pace && pace.turnsToCompact > 0 && ctxEval.level === 'warn' && (
+          <span
+            className="ag-pace-pill"
+            title={`Estimated ~${pace.turnsToCompact} turns until /compact (~${formatContextTokens(pace.avgPerTurn)}/turn)`}
+          >
+            ~{pace.turnsToCompact}t
+          </span>
+        )}
         {(ctxEval.level === 'high' || ctxEval.usedPct > 100) && (
           <span className="ag-compact-cue" title="Context near/over limit — run /compact">
             {ctxEval.usedPct > 100 ? `${ctxEval.usedPct}% /compact` : '/compact'}
@@ -113,31 +121,6 @@ export function TokenRibbon({ metrics, agents, settings, usageSummary, providerB
         <span className="ag-metric-label">Turns</span>
         <span className="ag-metric-val">{metrics.totalTurns}</span>
       </div>
-
-      {usageSummary?.today && usageSummary?.month && (
-        <div
-          className={`ag-metric-chip ${
-            (settings.dailyBudgetUsd != null && (usageSummary.today.costUsd ?? 0) > settings.dailyBudgetUsd) ||
-            (settings.monthlyBudgetUsd != null && (usageSummary.month.costUsd ?? 0) > settings.monthlyBudgetUsd)
-              ? 'ctx-high'
-              : ''
-          }`}
-          title={[
-            `Today: $${(usageSummary.today.costUsd ?? 0).toFixed(4)} · Month: $${(usageSummary.month.costUsd ?? 0).toFixed(4)}`,
-            (settings.subscriptionProviders?.length ?? 0) > 0
-              ? `Subscription ($0): ${settings.subscriptionProviders!.join(', ')}`
-              : 'All providers billed at API rates (~est)',
-            ...billingLines,
-            `DB: ${usageSummary.dataDir ?? ''}`,
-          ].join('\n')}
-        >
-          <span className="ag-metric-label">Cost</span>
-          <span className="ag-metric-val">
-            ${(usageSummary.today.costUsd ?? 0).toFixed(2)}
-            <span className="ag-metric-denom">d / ${(usageSummary.month.costUsd ?? 0).toFixed(2)}m</span>
-          </span>
-        </div>
-      )}
 
       {leadAgent?.lastThinking && (
         <div className="ag-thinking-ticker" title={leadAgent.lastThinking}>

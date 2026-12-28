@@ -1,113 +1,15 @@
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 
 // src/worker/index.ts
-import fs3 from "node:fs/promises";
-import os2 from "node:os";
-import { spawn as spawn3 } from "node:child_process";
-import path3 from "node:path";
+import os from "node:os";
+import { spawn as spawn2 } from "node:child_process";
+import path2 from "node:path";
 import { fileURLToPath } from "node:url";
-
-// src/shared/languages.ts
-var EXT_TO_LANG = {
-  ".ts": "typescript",
-  ".mts": "typescript",
-  ".cts": "typescript",
-  ".tsx": "tsx",
-  ".js": "javascript",
-  ".mjs": "javascript",
-  ".cjs": "javascript",
-  ".jsx": "jsx",
-  ".json": "json",
-  ".jsonc": "jsonc",
-  ".json5": "json5",
-  ".css": "css",
-  ".scss": "scss",
-  ".sass": "sass",
-  ".less": "less",
-  ".html": "html",
-  ".htm": "html",
-  ".md": "markdown",
-  ".mdx": "markdown",
-  ".py": "python",
-  ".go": "go",
-  ".rs": "rust",
-  ".yml": "yaml",
-  ".yaml": "yaml",
-  ".sh": "bash",
-  ".bash": "bash",
-  ".zsh": "bash",
-  ".fish": "fish",
-  ".ps1": "powershell",
-  ".bat": "bat",
-  ".cmd": "bat",
-  ".sql": "sql",
-  ".c": "c",
-  ".h": "c",
-  ".cpp": "cpp",
-  ".cc": "cpp",
-  ".hpp": "cpp",
-  ".cs": "csharp",
-  ".java": "java",
-  ".kt": "kotlin",
-  ".kts": "kotlin",
-  ".swift": "swift",
-  ".dart": "dart",
-  ".php": "php",
-  ".rb": "ruby",
-  ".vue": "vue",
-  ".svelte": "svelte",
-  ".astro": "astro",
-  ".xml": "xml",
-  ".svg": "xml",
-  ".toml": "toml",
-  ".ini": "ini",
-  ".cfg": "ini",
-  ".zig": "zig",
-  ".lua": "lua",
-  ".graphql": "graphql",
-  ".gql": "graphql",
-  ".prisma": "prisma",
-  ".proto": "proto",
-  ".tf": "terraform",
-  ".hcl": "hcl",
-  ".r": "r",
-  ".scala": "scala",
-  ".ex": "elixir",
-  ".exs": "elixir",
-  ".erl": "erlang",
-  ".clj": "clojure",
-  ".hs": "haskell",
-  ".ml": "ocaml",
-  ".pl": "perl",
-  ".diff": "diff",
-  ".patch": "diff",
-  ".csv": "csv"
-};
-var NAME_TO_LANG = {
-  dockerfile: "docker",
-  makefile: "make",
-  "cmakelists.txt": "cmake",
-  ".gitignore": "ini",
-  ".dockerignore": "ini",
-  ".env": "dotenv"
-};
-var SUPPORTED_LANGUAGES = Array.from(
-  /* @__PURE__ */ new Set([...Object.values(EXT_TO_LANG), ...Object.values(NAME_TO_LANG)])
-);
-function detectLanguage(relPath) {
-  const normalized = relPath.replace(/\\/g, "/");
-  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
-  const byName = NAME_TO_LANG[base];
-  if (byName) return byName;
-  if (base.startsWith(".env.")) return "dotenv";
-  const dot = base.lastIndexOf(".");
-  if (dot < 0) return "text";
-  return EXT_TO_LANG[base.slice(dot)] ?? "text";
-}
 
 // src/shared/types.ts
 var DEFAULT_PLUGIN_SETTINGS = {
   guardedPaths: [".env*", "migrations/**", "package.json", "*.pem", "*.key"],
+  ignoredPaths: [],
   autoExpandActiveFolders: true,
   notificationsEnabled: true,
   soundEnabled: false,
@@ -119,48 +21,8 @@ var DEFAULT_PLUGIN_SETTINGS = {
     antigravity: true,
     claudeCode: true,
     codex: true
-  },
-  dailyBudgetUsd: null,
-  monthlyBudgetUsd: null,
-  customModelRates: {},
-  subscriptionProviders: ["antigravity", "codex"],
-  checkForUpdates: true
+  }
 };
-
-// src/shared/update-check.ts
-var NPM_LATEST_URL = "https://registry.npmjs.org/agent-live-explorer/latest";
-var UPDATE_INSTALL_CMD = "npx agent-live-explorer@latest";
-function parseSemverTuple(raw) {
-  const cleaned = String(raw || "").trim().replace(/^v/i, "").split("-")[0].split("+")[0];
-  const parts = cleaned.split(".");
-  if (parts.length !== 3) return null;
-  const nums = parts.map((p) => /^\d+$/.test(p) ? Number(p) : NaN);
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-  return [nums[0], nums[1], nums[2]];
-}
-function isNewerSemver(latest, current) {
-  const a = parseSemverTuple(latest);
-  const b = parseSemverTuple(current);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i] > b[i]) return true;
-    if (a[i] < b[i]) return false;
-  }
-  return false;
-}
-async function fetchLatestVersion(registryUrl = NPM_LATEST_URL, timeoutMs = 5e3) {
-  try {
-    const res = await fetch(registryUrl, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return typeof data?.version === "string" && data.version.trim() ? data.version.trim() : null;
-  } catch {
-    return null;
-  }
-}
 
 // src/worker/core-client.ts
 import { spawn } from "node:child_process";
@@ -378,319 +240,6 @@ var CoreClient = class {
     child.once("exit", () => clearTimeout(killTimer));
   }
 };
-
-// src/worker/self-updater.ts
-import { execFileSync, spawn as spawn2 } from "node:child_process";
-import crypto from "node:crypto";
-import fs2 from "node:fs/promises";
-import os from "node:os";
-import path2 from "node:path";
-var DEFAULT_GATE_URL = "https://ale-release-gate.lelong-06062002.workers.dev";
-var PLATFORM_MAP = {
-  "win32:x64": "windows-x64",
-  "darwin:arm64": "macos-arm64",
-  "darwin:x64": "macos-x64",
-  "linux:x64": "linux-x64"
-};
-function getAccessKeyFilePath(homeDir = os.homedir()) {
-  return path2.join(homeDir, ".orca", "plugin-data", "agent-live-explorer", "access-key.json");
-}
-function getUpdateLogPath(homeDir = os.homedir()) {
-  return path2.join(homeDir, ".orca", "plugin-data", "agent-live-explorer", "last-update.log");
-}
-function maskAccessKey(key) {
-  const clean = key.trim();
-  if (!clean) return "";
-  if (clean.length <= 4) return "****";
-  const tail = clean.slice(-4);
-  const dash = clean.indexOf("-");
-  if (dash > 0 && dash < clean.length - 4) {
-    return `${clean.slice(0, dash)}-****-${tail}`;
-  }
-  return `****${tail}`;
-}
-async function loadSavedAccessKey(filePath = getAccessKeyFilePath()) {
-  try {
-    const raw = await fs2.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    const key = typeof parsed?.key === "string" ? parsed.key.trim() : "";
-    return key || null;
-  } catch {
-    return null;
-  }
-}
-async function getAccessKeyStatus(filePath = getAccessKeyFilePath()) {
-  const key = await loadSavedAccessKey(filePath);
-  return {
-    hasKey: Boolean(key),
-    maskedKey: key ? maskAccessKey(key) : null
-  };
-}
-async function saveAccessKey(key, filePath = getAccessKeyFilePath()) {
-  const clean = key.trim();
-  if (!clean) {
-    throw new Error("Access key cannot be empty.");
-  }
-  await fs2.mkdir(path2.dirname(filePath), { recursive: true });
-  const payload = `${JSON.stringify({ key: clean, savedAt: Date.now() }, null, 2)}
-`;
-  await fs2.writeFile(filePath, payload, { encoding: "utf8", mode: 384 });
-  if (process.platform !== "win32") {
-    await fs2.chmod(filePath, 384).catch(() => {
-    });
-  }
-}
-async function clearSavedAccessKey(filePath = getAccessKeyFilePath()) {
-  try {
-    await fs2.rm(filePath, { force: true });
-  } catch {
-  }
-}
-function resolvePlatformAsset(platform, arch, version) {
-  const platKey = `${platform}:${arch}`;
-  const suffix = PLATFORM_MAP[platKey];
-  if (!suffix) {
-    throw new Error(
-      `Unsupported platform/architecture "${platKey}". Supported: ${Object.keys(PLATFORM_MAP).join(", ")}.`
-    );
-  }
-  const cleanVer = String(version).replace(/^v/i, "").trim();
-  if (!cleanVer || !/^[0-9A-Za-z._-]+$/.test(cleanVer)) {
-    throw new Error("Invalid target version string.");
-  }
-  const bundleName = `agent-live-explorer-v${cleanVer}-${suffix}`;
-  return {
-    suffix,
-    version: cleanVer,
-    bundleName,
-    assetName: `${bundleName}.zip`
-  };
-}
-function parseSha256Sums(text, fileName) {
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
-    if (!match) continue;
-    const [, hash, name] = match;
-    if (name.trim() === fileName || path2.basename(name.trim()) === fileName) {
-      return hash.toLowerCase();
-    }
-  }
-  return null;
-}
-function verifySha256(buffer, expectedHex) {
-  const actual = crypto.createHash("sha256").update(buffer).digest("hex").toLowerCase();
-  const expected = expectedHex.toLowerCase();
-  if (actual !== expected) {
-    throw new Error(`SHA-256 mismatch: expected ${expected}, got ${actual}`);
-  }
-  return actual;
-}
-var AccessDeniedError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "AccessDeniedError";
-  }
-};
-async function downloadBuffer(url, accessKey) {
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent": "agent-live-explorer-updater",
-      Authorization: `Bearer ${accessKey}`
-    },
-    redirect: "follow"
-  });
-  if (res.status === 401 || res.status === 403) {
-    throw new AccessDeniedError("Access key is invalid, expired, or revoked.");
-  }
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} downloading ${url}`);
-  }
-  return Buffer.from(await res.arrayBuffer());
-}
-function cleanWindowsPsEnv() {
-  const env = { ...process.env };
-  delete env.PSModulePath;
-  return env;
-}
-function extractZipArchive(zipPath, extractDir) {
-  if (process.platform === "win32") {
-    try {
-      execFileSync("tar.exe", ["-xf", zipPath, "-C", extractDir], { stdio: "ignore" });
-      return;
-    } catch {
-    }
-    const zipEsc = zipPath.replace(/'/g, "''");
-    const dirEsc = extractDir.replace(/'/g, "''");
-    execFileSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zipEsc}', '${dirEsc}')`
-      ],
-      { stdio: "ignore", env: cleanWindowsPsEnv() }
-    );
-    return;
-  }
-  execFileSync("unzip", ["-q", zipPath, "-d", extractDir], { stdio: "ignore" });
-}
-async function resolveExtractedRoot(extractDir, bundleName) {
-  const nested = path2.join(extractDir, bundleName);
-  try {
-    await fs2.access(path2.join(nested, "orca-plugin.json"));
-    return nested;
-  } catch {
-    return extractDir;
-  }
-}
-function psSingleQuote(value) {
-  return value.replace(/'/g, "''");
-}
-function shSingleQuote(value) {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-async function spawnDetachedInstaller(bundleRoot, tmpDir, logFilePath) {
-  await fs2.mkdir(path2.dirname(logFilePath), { recursive: true });
-  if (process.platform === "win32") {
-    const runnerPath2 = path2.join(tmpDir, "run-update.ps1");
-    const installScript2 = path2.join(bundleRoot, "scripts", "install.ps1");
-    const scriptBody2 = [
-      "Start-Sleep -Milliseconds 600",
-      "try {",
-      `  "Y" | & '${psSingleQuote(installScript2)}' --no-pause *> '${psSingleQuote(logFilePath)}'`,
-      "} finally {",
-      `  Remove-Item -LiteralPath '${psSingleQuote(tmpDir)}' -Recurse -Force -ErrorAction SilentlyContinue`,
-      "}",
-      ""
-    ].join("\r\n");
-    await fs2.writeFile(runnerPath2, scriptBody2, "utf8");
-    const child2 = spawn2(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", runnerPath2],
-      {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        env: cleanWindowsPsEnv()
-      }
-    );
-    child2.unref();
-    return;
-  }
-  const runnerPath = path2.join(tmpDir, "run-update.sh");
-  const installScript = path2.join(bundleRoot, "install.sh");
-  await fs2.chmod(installScript, 493);
-  const scriptBody = [
-    "#!/bin/sh",
-    "sleep 1",
-    `cleanup() { rm -rf ${shSingleQuote(tmpDir)}; }`,
-    "trap cleanup EXIT",
-    `sh ${shSingleQuote(installScript)} > ${shSingleQuote(logFilePath)} 2>&1`,
-    ""
-  ].join("\n");
-  await fs2.writeFile(runnerPath, scriptBody, { encoding: "utf8", mode: 493 });
-  const child = spawn2("sh", [runnerPath], {
-    detached: true,
-    stdio: "ignore"
-  });
-  child.unref();
-}
-async function runSelfUpdate(opts) {
-  const keyFilePath = opts.keyFilePath ?? getAccessKeyFilePath();
-  const logFilePath = opts.logFilePath ?? getUpdateLogPath();
-  const gateBase = (opts.gateUrl ?? DEFAULT_GATE_URL).trim().replace(/\/+$/, "");
-  const resolvedKey = (opts.key?.trim() || await loadSavedAccessKey(keyFilePath) || "").trim();
-  if (!resolvedKey) {
-    return {
-      ok: false,
-      needKey: true,
-      error: "Enter your release access key to install updates."
-    };
-  }
-  let assetInfo;
-  try {
-    assetInfo = resolvePlatformAsset(
-      opts.platform ?? process.platform,
-      opts.arch ?? process.arch,
-      opts.version
-    );
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
-  const baseUrl = `${gateBase}/v/${assetInfo.version}`;
-  const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
-  const zipUrl = `${baseUrl}/${assetInfo.assetName}`;
-  let sumsBuf;
-  let zipBuf;
-  try {
-    [sumsBuf, zipBuf] = await Promise.all([
-      downloadBuffer(sumsUrl, resolvedKey),
-      downloadBuffer(zipUrl, resolvedKey)
-    ]);
-  } catch (err) {
-    if (err instanceof AccessDeniedError) {
-      await clearSavedAccessKey(keyFilePath);
-      return {
-        ok: false,
-        needKey: true,
-        error: err.message
-      };
-    }
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
-  const expectedHash = parseSha256Sums(sumsBuf.toString("utf8"), assetInfo.assetName);
-  if (!expectedHash) {
-    return {
-      ok: false,
-      error: `Checksum for ${assetInfo.assetName} missing in SHA256SUMS.txt`
-    };
-  }
-  try {
-    verifySha256(zipBuf, expectedHash);
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
-  await saveAccessKey(resolvedKey, keyFilePath).catch(() => {
-  });
-  const tmpDir = await fs2.mkdtemp(path2.join(os.tmpdir(), "ale-self-update-"));
-  try {
-    const zipPath = path2.join(tmpDir, assetInfo.assetName);
-    const extractDir = path2.join(tmpDir, "extracted");
-    await fs2.mkdir(extractDir, { recursive: true });
-    await fs2.writeFile(zipPath, zipBuf);
-    const doExtract = opts.extractArchive ?? extractZipArchive;
-    doExtract(zipPath, extractDir);
-    const bundleRoot = await resolveExtractedRoot(extractDir, assetInfo.bundleName);
-    const doSpawn = opts.spawnInstaller ?? spawnDetachedInstaller;
-    await doSpawn(bundleRoot, tmpDir, logFilePath);
-    return {
-      ok: true,
-      installing: true,
-      version: assetInfo.version,
-      maskedKey: maskAccessKey(resolvedKey)
-    };
-  } catch (err) {
-    await fs2.rm(tmpDir, { recursive: true, force: true }).catch(() => {
-    });
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
-}
 
 // src/shared/model-context.ts
 var MIN_CUSTOM_CONTEXT_MAX = 16e3;
@@ -917,110 +466,6 @@ var StatusBarUpdater = class {
     }
   }
 };
-var SmartNotifier = class {
-  constructor(orca, cooldownMs = 1e4, minRunDurationMs = 2e4) {
-    this.orca = orca;
-    this.cooldownMs = cooldownMs;
-    this.minRunDurationMs = minRunDurationMs;
-  }
-  lastGuardedAt = /* @__PURE__ */ new Map();
-  workingStartedAt = null;
-  lastStatusNotifyAt = null;
-  enabled = true;
-  minRunDurationMs;
-  settings = { ...DEFAULT_PLUGIN_SETTINGS };
-  lastEffectiveCompactTokens = 0;
-  contextWarned = false;
-  updateSettings(settings) {
-    this.enabled = settings.notificationsEnabled;
-    this.minRunDurationMs = Math.max(1, settings.longRunThresholdSec) * 1e3;
-    const changed = settings.contextWarnMode !== this.settings.contextWarnMode || settings.contextWarnTokens !== this.settings.contextWarnTokens || settings.customContextMaxTokens !== this.settings.customContextMaxTokens;
-    this.settings = { ...settings };
-    if (changed) {
-      this.contextWarned = false;
-    }
-  }
-  resetWorkspace() {
-    this.contextWarned = false;
-    this.lastEffectiveCompactTokens = 0;
-    this.workingStartedAt = null;
-  }
-  async checkContextThreshold(contextTokens, activeModel) {
-    const ctxEval = evaluateContextUsage(contextTokens, activeModel, this.settings);
-    if (ctxEval.compactTokens !== this.lastEffectiveCompactTokens) {
-      this.lastEffectiveCompactTokens = ctxEval.compactTokens;
-      this.contextWarned = false;
-    }
-    if (contextTokens < ctxEval.compactTokens * 0.7) {
-      this.contextWarned = false;
-      return false;
-    }
-    if (!this.enabled || this.contextWarned || ctxEval.level !== "high") {
-      return false;
-    }
-    this.contextWarned = true;
-    const modelSuffix = activeModel ? ` on ${activeModel}` : "";
-    try {
-      await this.orca.host.call("notifications.show", {
-        title: "Context Window High",
-        body: `Reached ${formatContextTokens(contextTokens)} / ${formatContextLimit(ctxEval.maxTokens)} (${ctxEval.usedPct}%)${modelSuffix}. Consider running /compact.`
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  async notifyGuardedPath(relPath, agentRole, now = Date.now()) {
-    if (!this.enabled) return false;
-    const prev = this.lastGuardedAt.get(relPath);
-    if (prev !== void 0 && now - prev < this.cooldownMs) return false;
-    this.lastGuardedAt.set(relPath, now);
-    const prefix = agentRole ? `[${agentRole}] ` : "";
-    try {
-      await this.orca.host.call("notifications.show", {
-        title: "Guarded Path Touched",
-        body: `${prefix}${relPath}`
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  async onAgentStatusChanged(state, agentName, now = Date.now()) {
-    if (state === "working") {
-      if (this.workingStartedAt === null) {
-        this.workingStartedAt = now;
-      }
-      return false;
-    }
-    const startedAt = this.workingStartedAt;
-    if (state === "done") {
-      this.workingStartedAt = null;
-      if (startedAt === null || now - startedAt < this.minRunDurationMs) {
-        return false;
-      }
-    } else if (state === "blocked") {
-      this.workingStartedAt = null;
-    } else {
-      return false;
-    }
-    if (!this.enabled) return false;
-    if (this.lastStatusNotifyAt !== null && now - this.lastStatusNotifyAt < this.cooldownMs) {
-      return false;
-    }
-    this.lastStatusNotifyAt = now;
-    const elapsedSec = startedAt !== null ? Math.round((now - startedAt) / 1e3) : 0;
-    const label = agentName ? `${agentName} ` : "Agent ";
-    const title = state === "blocked" ? "Agent Blocked" : "Agent Finished";
-    const body = state === "blocked" ? `${label}needs input or approval.` : `${label}completed after ${elapsedSec}s.`;
-    try {
-      await this.orca.host.call("notifications.show", { title, body });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-};
 
 // src/worker/index.ts
 var SETTINGS_KEY = "agent-live-explorer.settings";
@@ -1037,11 +482,7 @@ function normWin(p) {
   return p.replace(/\\/g, "/").replace(/\/+$/, "");
 }
 function defaultDataDir() {
-  return path3.join(os2.homedir(), ".orca", "plugin-data", "agent-live-explorer");
-}
-function formatLocalDay(ts) {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return path2.join(os.homedir(), ".orca", "plugin-data", "agent-live-explorer");
 }
 async function activate(orca) {
   let workspaceId = null;
@@ -1086,57 +527,19 @@ async function activate(orca) {
     }
   } catch {
   }
-  const pluginRoot = path3.resolve(path3.dirname(fileURLToPath(import.meta.url)), "..");
-  let currentVersion = "0.0.0";
-  try {
-    const manifest = JSON.parse(
-      await fs3.readFile(path3.join(pluginRoot, "orca-plugin.json"), "utf8")
-    );
-    if (typeof manifest.version === "string" && manifest.version.trim()) {
-      currentVersion = manifest.version.trim();
-    }
-  } catch {
-  }
-  let latestUpdateInfo = null;
-  let updateBootTimer = null;
-  let updateIntervalTimer = null;
-  const checkForPluginUpdate = async () => {
-    if (settings.checkForUpdates === false) {
-      if (latestUpdateInfo !== null) {
-        latestUpdateInfo = null;
-        safePostPanel("state:delta", { updateInfo: null });
-      }
-      return;
-    }
-    const latest = await fetchLatestVersion();
-    if (!latest) return;
-    const nextInfo = isNewerSemver(latest, currentVersion) ? { currentVersion, latestVersion: latest, command: UPDATE_INSTALL_CMD } : null;
-    if (nextInfo?.latestVersion !== latestUpdateInfo?.latestVersion) {
-      latestUpdateInfo = nextInfo;
-      safePostPanel("state:delta", { updateInfo: nextInfo });
-    }
-  };
-  updateBootTimer = setTimeout(() => {
-    updateBootTimer = null;
-    void checkForPluginUpdate();
-  }, 3e3);
-  updateIntervalTimer = setInterval(() => {
-    void checkForPluginUpdate();
-  }, 6 * 60 * 60 * 1e3);
+  const pluginRoot = path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..");
   const coreClient = new CoreClient(pluginRoot);
   const coreReady = await coreClient.start();
-  let activeDataDir = settings.dataDir?.trim() || defaultDataDir();
+  const activeDataDir = defaultDataDir();
   let initializedDataDir = null;
   let coreSynced = false;
   const statusBar = new StatusBarUpdater(orca);
-  const notifier = new SmartNotifier(orca);
   statusBar.updateSettings(settings);
-  notifier.updateSettings(settings);
   const syncCoreContext = async () => {
     if (!coreClient.isReady()) return;
     try {
       if (initializedDataDir !== activeDataDir) {
-        await coreClient.request("db_init", { dataDir: activeDataDir });
+        await coreClient.request("bridge_init", { dataDir: activeDataDir });
         initializedDataDir = activeDataDir;
       }
       await coreClient.request("update_settings", {
@@ -1251,8 +654,6 @@ async function activate(orca) {
       const delta = payload;
       if (bytes <= PANEL_POST_LIMIT_BYTES) {
         orca.panels.post("state:delta", delta);
-      } else if (delta.treeChanged) {
-        orca.panels.post("state:delta", { treeChanged: true });
       } else {
         orca.panels.post("state:delta", { needsSnapshot: true });
       }
@@ -1295,7 +696,7 @@ async function activate(orca) {
           const pick = (desiredId ? list?.workspaces?.find((w) => w.id === desiredId) : void 0) ?? list?.workspaces?.[0];
           const nextRoot = pick?.rootPath ?? pick?.path ?? null;
           workspaceId = pick?.id ?? null;
-          workspaceName = pick?.name ?? (nextRoot ? path3.basename(nextRoot) : null);
+          workspaceName = pick?.name ?? (nextRoot ? path2.basename(nextRoot) : null);
           branch = pick?.branch ?? null;
           const rootChanged = nextRoot !== workspaceRoot;
           if (rootChanged || !coreSynced || forceRefresh) {
@@ -1399,9 +800,7 @@ async function activate(orca) {
       timeline: core.timeline ?? [],
       settings,
       syncing: overrides?.syncing ?? false,
-      codexDiagnostics: core.codexDiagnostics,
-      providerBilling: core.providerBilling,
-      updateInfo: latestUpdateInfo
+      codexDiagnostics: core.codexDiagnostics
     };
   };
   if (coreReady) {
@@ -1427,26 +826,6 @@ async function activate(orca) {
       }
       return buildSnapshot();
     }),
-    orca.panels.handle("getAccessKeyStatus", () => getAccessKeyStatus()),
-    orca.panels.handle("setAccessKey", async (input) => {
-      const clean = (input?.key ?? "").trim();
-      if (!clean) {
-        await clearSavedAccessKey();
-      } else {
-        await saveAccessKey(clean);
-      }
-      return getAccessKeyStatus();
-    }),
-    orca.panels.handle("installUpdate", async (input) => {
-      const targetVersion = (input?.version || latestUpdateInfo?.latestVersion || "").trim();
-      if (!targetVersion) {
-        return { ok: false, error: "No newer version detected yet." };
-      }
-      return runSelfUpdate({
-        version: targetVersion,
-        key: input?.key
-      });
-    }),
     orca.panels.handle("listWorkspaces", async () => {
       try {
         const list = await orca.host.call("workspace.list");
@@ -1454,7 +833,7 @@ async function activate(orca) {
           const rp = w.rootPath ?? w.path ?? "";
           return {
             id: w.id,
-            name: w.name ?? (rp ? path3.basename(rp) : w.id),
+            name: w.name ?? (rp ? path2.basename(rp) : w.id),
             rootPath: rp,
             branch: w.branch ?? null,
             active: w.id === workspaceId
@@ -1471,15 +850,6 @@ async function activate(orca) {
       await resolveWorkspace(targetId, { force: true });
       return buildSnapshot({ syncing: false });
     }),
-    orca.panels.handle("resyncWorkspace", async () => {
-      workspaceUiCache.clear();
-      if (coreClient.isReady()) {
-        await coreClient.request("clear_workspace_cache", {}).catch(() => {
-        });
-      }
-      await resolveWorkspace(manualWorkspaceId ?? void 0, { force: true });
-      return buildSnapshot({ syncing: false });
-    }),
     orca.panels.handle("restartCore", async () => {
       workspaceUiCache.clear();
       coreClient.stop();
@@ -1490,26 +860,6 @@ async function activate(orca) {
         await resolveWorkspace(manualWorkspaceId ?? void 0, { force: true });
       }
       return { ok: coreClient.isReady(), snapshot: await buildSnapshot({ syncing: false }) };
-    }),
-    orca.panels.handle("clearLocalData", async (input) => {
-      if (!coreClient.isReady()) {
-        return { ok: false, error: "Core unavailable" };
-      }
-      const scope = input?.scope === "all" ? "all" : "project";
-      try {
-        if (scope === "all") {
-          await coreClient.request("reset_all_data", {});
-          workspaceUiCache.clear();
-        } else {
-          const projectKey = workspaceRoot ? normWin(workspaceRoot) : workspaceName || "default";
-          await coreClient.request("clear_project_data", { project: projectKey });
-          if (workspaceRoot) workspaceUiCache.delete(workspaceRoot);
-        }
-        await resolveWorkspace(manualWorkspaceId ?? void 0, { force: true });
-        return { ok: true, snapshot: await buildSnapshot({ syncing: false }) };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
     }),
     orca.panels.handle("refreshTree", async () => {
       await Promise.all([refreshTree(), refreshGit()]);
@@ -1561,55 +911,6 @@ async function activate(orca) {
         return { dirs: {}, error: msg };
       }
     }),
-    orca.panels.handle("getFileDiff", async (input) => {
-      const lang = detectLanguage(input.relPath);
-      if (!workspaceRoot || !coreClient.isReady()) {
-        return {
-          relPath: input.relPath,
-          state: "idle",
-          added: 0,
-          removed: 0,
-          hunks: [],
-          isBinary: false,
-          isTooLarge: false,
-          isMasked: false,
-          isGuarded: false,
-          language: lang,
-          error: "Core unavailable"
-        };
-      }
-      try {
-        const res = await coreClient.request("file_diff", { root: workspaceRoot, rel: input.relPath });
-        return {
-          relPath: input.relPath,
-          state: "idle",
-          added: res.added ?? 0,
-          removed: res.removed ?? 0,
-          hunks: res.hunks ?? [],
-          ...input.mode === "full" && res.fullContent !== void 0 ? { fullContent: res.fullContent } : {},
-          isBinary: Boolean(res.isBinary),
-          isTooLarge: Boolean(res.isTooLarge),
-          isMasked: false,
-          isGuarded: false,
-          language: lang
-        };
-      } catch (err) {
-        return {
-          relPath: input.relPath,
-          state: "idle",
-          added: 0,
-          removed: 0,
-          hunks: [],
-          isBinary: false,
-          isTooLarge: false,
-          isMasked: false,
-          isGuarded: false,
-          language: lang,
-          error: err instanceof Error ? err.message : String(err)
-        };
-      }
-    }),
-    orca.panels.handle("revealMaskedFile", () => ({ ok: true })),
     orca.panels.handle("updateSettings", async (partial) => {
       settings = {
         ...settings,
@@ -1617,7 +918,6 @@ async function activate(orca) {
         enabledProviders: { ...settings.enabledProviders, ...partial.enabledProviders ?? {} }
       };
       statusBar.updateSettings(settings);
-      notifier.updateSettings(settings);
       if (coreClient.isReady()) {
         await coreClient.request("update_settings", {
           settings: { ...settings, tzOffsetMinutes: -(/* @__PURE__ */ new Date()).getTimezoneOffset() }
@@ -1627,26 +927,15 @@ async function activate(orca) {
       }
       await orca.storage.set(SETTINGS_KEY, settings).catch(() => {
       });
-      if (partial.checkForUpdates !== void 0) {
-        void checkForPluginUpdate();
-      }
       return settings;
-    }),
-    orca.panels.handle("clearCompletedCommands", async () => {
-      try {
-        if (coreClient.isReady()) await coreClient.request("clear_completed_commands", {});
-        return { ok: true };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
     }),
     orca.panels.handle("openInEditor", async (input) => {
       if (!workspaceRoot) return { opened: false, error: "No workspace" };
       const rawPath = (input.path || "").trim();
       if (!rawPath) return { opened: false, error: "Missing path" };
-      const abs = path3.resolve(workspaceRoot, rawPath);
-      const rel = path3.relative(workspaceRoot, abs);
-      if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+      const abs = path2.resolve(workspaceRoot, rawPath);
+      const rel = path2.relative(workspaceRoot, abs);
+      if (rel === ".." || rel.startsWith(`..${path2.sep}`) || path2.isAbsolute(rel)) {
         return { opened: false, error: "Outside workspace" };
       }
       try {
@@ -1688,19 +977,19 @@ async function activate(orca) {
       if (!workspaceRoot) return { ok: false, error: "No workspace" };
       const rawPath = (input.path || "").trim();
       if (!rawPath) return { ok: false, error: "Missing path" };
-      const abs = path3.resolve(workspaceRoot, rawPath);
-      const rel = path3.relative(workspaceRoot, abs);
-      if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+      const abs = path2.resolve(workspaceRoot, rawPath);
+      const rel = path2.relative(workspaceRoot, abs);
+      if (rel === ".." || rel.startsWith(`..${path2.sep}`) || path2.isAbsolute(rel)) {
         return { ok: false, error: "Outside workspace" };
       }
       try {
         let child;
         if (process.platform === "win32") {
-          child = spawn3("explorer.exe", [`/select,${abs}`], { detached: true, stdio: "ignore" });
+          child = spawn2("explorer.exe", [`/select,${abs}`], { detached: true, stdio: "ignore" });
         } else if (process.platform === "darwin") {
-          child = spawn3("open", ["-R", abs], { detached: true, stdio: "ignore" });
+          child = spawn2("open", ["-R", abs], { detached: true, stdio: "ignore" });
         } else {
-          child = spawn3("xdg-open", [path3.dirname(abs)], { detached: true, stdio: "ignore" });
+          child = spawn2("xdg-open", [path2.dirname(abs)], { detached: true, stdio: "ignore" });
         }
         child.on("error", () => {
         });
@@ -1710,55 +999,10 @@ async function activate(orca) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     }),
-    orca.panels.handle("getUsageSummary", async () => {
-      if (!coreClient.isReady()) return null;
-      try {
-        return await coreClient.request("query_summary", { today: formatLocalDay(Date.now()) });
-      } catch {
-        return null;
-      }
-    }),
-    orca.panels.handle("queryActivityLogs", async (input) => {
-      if (!coreClient.isReady()) return { rows: [], nextCursor: null };
-      try {
-        const res = await coreClient.request(
-          "query_logs",
-          {
-            project: input.project || (workspaceRoot ? normWin(workspaceRoot) : workspaceName || "default"),
-            sessionId: input.sessionId ?? "",
-            query: input.query ?? "",
-            cursorTs: input.cursorTs,
-            cursorId: input.cursorId,
-            limit: input.limit ?? 50
-          }
-        );
-        return {
-          rows: Array.isArray(res?.rows) ? res.rows : [],
-          nextCursor: res?.nextCursor ?? null
-        };
-      } catch {
-        return { rows: [], nextCursor: null };
-      }
-    }),
-    orca.panels.handle("switchDataDir", async (input) => {
-      if (!coreClient.isReady()) return { ok: false, dataDir: activeDataDir, error: "Core unavailable" };
-      try {
-        await coreClient.request("switch_data_dir", input);
-      } catch (err) {
-        return { ok: false, dataDir: activeDataDir, error: err instanceof Error ? err.message : String(err) };
-      }
-      activeDataDir = input.dataDir;
-      initializedDataDir = input.dataDir;
-      settings = { ...settings, dataDir: input.dataDir };
-      await orca.storage.set(SETTINGS_KEY, settings).catch(() => {
-      });
-      return { ok: true, dataDir: input.dataDir };
-    }),
     orca.events.on("workspace.changed", (p) => {
       manualWorkspaceId = null;
       void resolveWorkspace(p.context?.workspaceId);
-    }),
-    orca.events.on("agent.status.changed", (p) => void notifier.onAgentStatusChanged(p.state, p.title))
+    })
   ];
   const unsubCore = coreClient.onEvent((event, data) => {
     if (event === "state_delta" && data && typeof data === "object") {
@@ -1766,12 +1010,18 @@ async function activate(orca) {
       if ((d.epoch ?? 0) < coreEpoch || (d.epoch ?? 0) === coreEpoch && (d.seq ?? 0) <= coreLastSeq) {
         return;
       }
-      coreLastSeq = d.seq ?? coreLastSeq;
+      const nextSeq = d.seq ?? coreLastSeq;
+      const seqGap = (d.epoch ?? 0) === coreEpoch && coreLastSeq > 0 && nextSeq > coreLastSeq + 1;
+      coreLastSeq = nextSeq;
       if ((d.epoch ?? 0) > coreEpoch) coreEpoch = d.epoch ?? coreEpoch;
       if (d.agents) lastAgents = d.agents;
       if (d.tokenMetrics) lastMetrics = d.tokenMetrics;
       if (d.lastModifiedFile !== void 0) lastFile = d.lastModifiedFile;
       statusBar.schedule(lastAgents, lastMetrics, lastFile);
+      if (seqGap) {
+        safePostPanel("state:delta", { needsSnapshot: true });
+        return;
+      }
       safePostPanel("state:delta", d);
       return;
     }
@@ -1803,8 +1053,6 @@ async function activate(orca) {
     coreClient.stop();
     statusBar.dispose();
     if (gitTimer) clearTimeout(gitTimer);
-    if (updateBootTimer) clearTimeout(updateBootTimer);
-    if (updateIntervalTimer) clearInterval(updateIntervalTimer);
     for (const t of startupTimers) clearTimeout(t);
     for (const d of disposables) d.dispose();
   };

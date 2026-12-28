@@ -1,31 +1,23 @@
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { evaluateContextUsage } from '../shared/model-context.ts';
 import {
   DEFAULT_PLUGIN_SETTINGS,
-  type AccessKeyStatus,
   type AgentInfo,
-  type CommandWindowEntry,
   type DeltaPanelEvent,
   type FileStatusEntry,
   type GitFileChange,
   type PluginSettings,
-  type TimelineEvent,
   type TokenMetrics,
   type TreeNode,
   type TreeScanMeta,
-  type UpdateInfo,
-  type UsageSummaryPayload,
   type WorkspaceSnapshot,
   type WorkspaceSummary,
 } from '../shared/types.ts';
 import { ActiveFilesDock } from './components/ActiveFilesDock.tsx';
-import { AgentsMonitor } from './components/AgentsMonitor.tsx';
-import { AgentTimeline } from './components/AgentTimeline.tsx';
 import { ConversationSwitcher } from './components/ConversationSwitcher.tsx';
 import { LiveFileTree } from './components/LiveFileTree.tsx';
 import { SettingsPopover } from './components/SettingsPopover.tsx';
 import { TokenRibbon } from './components/TokenRibbon.tsx';
-import { createTransport } from './transport.ts';
+import { createTransport, isRateLimitError } from './transport.ts';
 import { applyDirChildren, collectLoadedDirs, preserveLoadedChildren } from './utils/tree-merge.ts';
 import {
   INITIAL_FOLLOW,
@@ -35,10 +27,6 @@ import {
   resolveAutoFollow,
   type FollowState,
 } from './utils/conversations.ts';
-import { copyToClipboard } from './utils/clipboard.ts';
-import { playChime } from './utils/sound.ts';
-
-const DISMISSED_UPDATE_KEY = 'agent-live-explorer.dismissedUpdate';
 
 const EMPTY_METRICS: TokenMetrics = {
   contextTokens: 0,
@@ -81,7 +69,14 @@ class PanelErrorBoundary extends Component<
           <button
             type="button"
             className="ag-btn ag-empty-action"
-            onClick={() => this.setState({ error: null })}
+            onClick={() => {
+              const msg = this.state.error?.message ?? '';
+              if (/dynamically imported module|loading chunk|failed to fetch/i.test(msg)) {
+                window.location.reload();
+                return;
+              }
+              this.setState({ error: null });
+            }}
           >
             Retry
           </button>
@@ -94,7 +89,6 @@ class PanelErrorBoundary extends Component<
 
 export function App() {
   const transport = useMemo(() => createTransport(), []);
-  const [activeTab, setActiveTab] = useState<'files' | 'agents' | 'timeline'>('files');
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState<string | null>(null);
   const [branch, setBranch] = useState<string | null>(null);
@@ -107,33 +101,23 @@ export function App() {
   const [gitChanges, setGitChanges] = useState<Record<string, GitFileChange>>({});
   const [rawPinnedFiles, setPinnedFiles] = useState<FileStatusEntry[]>([]);
   const [allAgents, setAgents] = useState<AgentInfo[]>([]);
-  const [allCommands, setCommands] = useState<CommandWindowEntry[]>([]);
   const [globalMetrics, setTokenMetrics] = useState<TokenMetrics>(EMPTY_METRICS);
-  const [allTimeline, setTimeline] = useState<TimelineEvent[]>([]);
   const [follow, setFollow] = useState<FollowState>(INITIAL_FOLLOW);
   const [settings, setSettings] = useState<PluginSettings>({ ...DEFAULT_PLUGIN_SETTINGS });
   const [codexDiagnostics, setCodexDiagnostics] = useState<WorkspaceSnapshot['codexDiagnostics']>();
-  const [providerBilling, setProviderBilling] = useState<WorkspaceSnapshot['providerBilling']>();
   const [coreUnavailable, setCoreUnavailable] = useState<WorkspaceSnapshot['coreUnavailable']>();
-  const [lastModifiedFile, setLastModifiedFile] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [inspectedFile, setInspectedFile] = useState<string | null>(null);
   const [editorNotice, setEditorNotice] = useState<string | null>(null);
-  const [usageSummary, setUsageSummary] = useState<UsageSummaryPayload | null>(null);
   const [bgSyncing, setBgSyncing] = useState(false);
-  const [resyncBusy, setResyncBusy] = useState(false);
   const [wsPickerOpen, setWsPickerOpen] = useState(false);
   const [wsList, setWsList] = useState<WorkspaceSummary[]>([]);
   const wsPickerRef = useRef<HTMLDivElement | null>(null);
-  const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(detectColorScheme);
 
   const conversations = useMemo(() => buildConversations(allAgents), [allAgents]);
   const activeRootId = activeRootOf(follow);
   const fileFilterRoot = follow.mode === 'auto' ? null : activeRootId;
   const {
     agents,
-    commands,
-    timeline,
     statuses,
     pinnedFiles,
     tokenMetrics,
@@ -143,8 +127,8 @@ export function App() {
         activeRootId,
         {
           agents: allAgents,
-          commands: allCommands,
-          timeline: allTimeline,
+          commands: [],
+          timeline: [],
           statuses: rawStatuses,
           fileStatuses,
           pinnedFiles: rawPinnedFiles,
@@ -156,8 +140,6 @@ export function App() {
       activeRootId,
       fileFilterRoot,
       allAgents,
-      allCommands,
-      allTimeline,
       rawStatuses,
       fileStatuses,
       rawPinnedFiles,
@@ -174,70 +156,50 @@ export function App() {
     return () => clearInterval(timer);
   }, [conversations]);
 
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  const workingSinceRef = useRef<number | null>(null);
-  const lastGuardedStampRef = useRef<string | null>(null);
-  const contextChimedRef = useRef<boolean>(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [updateCopied, setUpdateCopied] = useState(false);
-  const [accessKeyStatus, setAccessKeyStatus] = useState<AccessKeyStatus>({
-    hasKey: false,
-    maskedKey: null,
-  });
-  const [updatePhase, setUpdatePhase] = useState<'updating' | 'installing' | null>(null);
-  const [updatePromptOpen, setUpdatePromptOpen] = useState(false);
-  const [updateKeyInput, setUpdateKeyInput] = useState('');
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const updateWrapRef = useRef<HTMLDivElement | null>(null);
-  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
-    try {
-      return localStorage.getItem(DISMISSED_UPDATE_KEY) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const workspaceRootRef = useRef<string | null>(null);
+  const snapshotRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const applySnapshot = useCallback((snap: WorkspaceSnapshot) => {
-    setWorkspaceRoot(snap.workspaceRoot);
-    setWorkspaceName(snap.workspaceName);
-    setBranch(snap.branch);
-    setTree(snap.tree ?? []);
-    setTreeMeta(snap.treeMeta ?? null);
-    setTreeError(null);
-    if ((snap.tree ?? []).length > 0 || snap.treeMeta?.errorCode) {
-      setTreeLoading(false);
-    }
-    setStatuses(snap.statuses ?? {});
-    setFileStatuses(snap.fileStatuses);
-    setFollow(INITIAL_FOLLOW);
-    setGitChanges(snap.gitChanges ?? {});
-    setPinnedFiles(snap.pinnedFiles ?? []);
-    setAgents(snap.agents ?? []);
-    setCommands(snap.commands ?? []);
-    setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
-    setTimeline(snap.timeline ?? []);
-    setCodexDiagnostics(snap.codexDiagnostics);
-    if (snap.providerBilling) setProviderBilling(snap.providerBilling);
-    setUpdateInfo(snap.updateInfo ?? null);
-    setCoreUnavailable(snap.coreUnavailable);
-    setBgSyncing(Boolean(snap.syncing));
-    if (snap.settings) {
-      setSettings({
-        ...DEFAULT_PLUGIN_SETTINGS,
-        ...snap.settings,
-        enabledProviders: {
-          ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
-          ...(snap.settings.enabledProviders ?? {}),
-        },
-      });
-    }
-    setLastModifiedFile(snap.lastModifiedFile);
-    setSelectedPath(snap.lastModifiedFile);
-    setInspectedFile(null);
-    workingSinceRef.current = null;
-    contextChimedRef.current = false;
-  }, []);
+  const applySnapshot = useCallback(
+    (snap: WorkspaceSnapshot, opts?: { replace?: boolean }) => {
+      const prevRoot = workspaceRootRef.current;
+      const sameWorkspace = !opts?.replace && prevRoot !== null && prevRoot === snap.workspaceRoot;
+      workspaceRootRef.current = snap.workspaceRoot;
+      setWorkspaceRoot(snap.workspaceRoot);
+      setWorkspaceName(snap.workspaceName);
+      setBranch(snap.branch);
+      setTree(snap.tree ?? []);
+      setTreeMeta(snap.treeMeta ?? null);
+      setTreeError(null);
+      if ((snap.tree ?? []).length > 0 || snap.treeMeta?.errorCode) {
+        setTreeLoading(false);
+      }
+      setStatuses(snap.statuses ?? {});
+      setFileStatuses(snap.fileStatuses);
+      if (!sameWorkspace) {
+        setFollow(INITIAL_FOLLOW);
+      }
+      setGitChanges(snap.gitChanges ?? {});
+      setPinnedFiles(snap.pinnedFiles ?? []);
+      setAgents(snap.agents ?? []);
+      setTokenMetrics(snap.tokenMetrics ?? EMPTY_METRICS);
+      setCodexDiagnostics(snap.codexDiagnostics);
+      setCoreUnavailable(snap.coreUnavailable);
+      setBgSyncing(Boolean(snap.syncing));
+      if (snap.settings) {
+        setSettings({
+          ...DEFAULT_PLUGIN_SETTINGS,
+          ...snap.settings,
+          ignoredPaths: Array.isArray(snap.settings.ignoredPaths)
+            ? snap.settings.ignoredPaths
+            : DEFAULT_PLUGIN_SETTINGS.ignoredPaths,
+          enabledProviders: {
+            ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
+            ...(snap.settings.enabledProviders ?? {}),
+          },
+        });
+      }
+      setSelectedPath(snap.lastModifiedFile);
+    }, []);
 
   const treeRef = useRef(tree);
   treeRef.current = tree;
@@ -320,6 +282,7 @@ export function App() {
             return;
           } catch (err) {
             lastErr = err instanceof Error ? err.message : `Failed to expand ${relPath}`;
+            if (isRateLimitError(err)) break;
           }
         }
         setTreeError(lastErr);
@@ -369,6 +332,7 @@ export function App() {
               ok = true;
             } catch (err) {
               lastErr = err instanceof Error ? err.message : lastErr;
+              if (isRateLimitError(err)) break;
             }
           }
           if (ok) {
@@ -394,8 +358,8 @@ export function App() {
     if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
     const now = Date.now();
     if (reloadStartRef.current === 0) reloadStartRef.current = now;
-    // Debounce 100ms, but never wait longer than 400ms under sustained activity.
-    const delay = now - reloadStartRef.current >= 400 ? 0 : 100;
+    // Debounce 500ms, flush at most every 1500ms under sustained activity.
+    const delay = now - reloadStartRef.current >= 1500 ? 0 : 500;
     reloadTimerRef.current = setTimeout(() => {
       reloadTimerRef.current = null;
       reloadStartRef.current = 0;
@@ -459,12 +423,21 @@ export function App() {
     const unsubDelta = transport.onDelta((delta: DeltaPanelEvent) => {
       setCoreUnavailable(undefined);
       if (delta.needsSnapshot) {
-        void transport
-          .getSnapshot()
-          .then((snap) => {
-            if (!cancelled) applySnapshot(snap);
-          })
-          .catch(() => {});
+        const requestResync = () => {
+          void transport
+            .getSnapshot()
+            .then((snap) => {
+              if (!cancelled) applySnapshot(snap);
+            })
+            .catch(() => {
+              if (cancelled || snapshotRetryTimerRef.current) return;
+              snapshotRetryTimerRef.current = setTimeout(() => {
+                snapshotRetryTimerRef.current = null;
+                if (!cancelled) requestResync();
+              }, 2500);
+            });
+        };
+        requestResync();
         return;
       }
       if (delta.statuses) setStatuses(delta.statuses);
@@ -472,12 +445,8 @@ export function App() {
       if (delta.gitChanges) setGitChanges(delta.gitChanges);
       if (delta.pinnedFiles) setPinnedFiles(delta.pinnedFiles);
       if (delta.agents) setAgents(delta.agents);
-      if (delta.commands) setCommands(delta.commands);
       if (delta.tokenMetrics) setTokenMetrics(delta.tokenMetrics);
-      if (delta.timeline) setTimeline(delta.timeline);
       if (delta.codexDiagnostics) setCodexDiagnostics(delta.codexDiagnostics);
-      if (delta.updateInfo !== undefined) setUpdateInfo(delta.updateInfo);
-      if (delta.lastModifiedFile !== undefined) setLastModifiedFile(delta.lastModifiedFile);
       if (delta.treeMeta) {
         setTreeMeta(delta.treeMeta);
       }
@@ -510,59 +479,11 @@ export function App() {
       if (delta.lastModifiedFile) {
         setSelectedPath(delta.lastModifiedFile);
       }
-
-      const curSettings = settingsRef.current;
-      if (curSettings.soundEnabled) {
-        // Sound cue on guarded file write
-        for (const [relPath, entry] of Object.entries(delta.statuses ?? {})) {
-          if (
-            entry.isGuarded &&
-            (entry.state === 'writing' || entry.state === 'creating' || entry.state === 'deleting')
-          ) {
-            const stamp = `${relPath}:${entry.updatedAt}`;
-            if (stamp !== lastGuardedStampRef.current) {
-              lastGuardedStampRef.current = stamp;
-              playChime('warn');
-            }
-          }
-        }
-
-        // Sound cue on context threshold cross (model-aware)
-        if (delta.tokenMetrics) {
-          const ctxTok = delta.tokenMetrics.contextTokens ?? 0;
-          const ctxEval = evaluateContextUsage(
-            ctxTok,
-            delta.tokenMetrics.activeModel,
-            curSettings
-          );
-          if (ctxTok < ctxEval.compactTokens * 0.7) {
-            contextChimedRef.current = false;
-          } else if (!contextChimedRef.current && ctxEval.level === 'high') {
-            contextChimedRef.current = true;
-            playChime('warn');
-          }
-        }
-
-        // Sound cue when long-running agent transitions from working to idle
-        if (delta.agents) {
-          const anyWorking = delta.agents.some((a) => a.status === 'working');
-          const now = Date.now();
-          if (anyWorking) {
-            if (workingSinceRef.current === null) workingSinceRef.current = now;
-          } else if (workingSinceRef.current !== null) {
-            const elapsedSec = (now - workingSinceRef.current) / 1000;
-            workingSinceRef.current = null;
-            if (elapsedSec >= curSettings.longRunThresholdSec) {
-              playChime('done');
-            }
-          }
-        }
-      }
     });
 
     const unsubSwitch = transport.onWorkspaceSwitched((snap: WorkspaceSnapshot) => {
       clearRetry();
-      applySnapshot(snap);
+      applySnapshot(snap, { replace: true });
       if (snap.workspaceRoot && (snap.tree ?? []).length === 0 && !snap.treeMeta?.errorCode) {
         setTreeLoading(true);
         void transport
@@ -582,48 +503,17 @@ export function App() {
       }
     });
 
-    const unsubTheme = transport.onTheme((scheme) => {
-      setColorScheme(scheme);
-    });
-
-    const themeObserver = new MutationObserver(() => {
-      setColorScheme(detectColorScheme());
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class'],
-    });
-    setColorScheme(detectColorScheme());
-
     return () => {
       cancelled = true;
       clearRetry();
+      if (snapshotRetryTimerRef.current) {
+        clearTimeout(snapshotRetryTimerRef.current);
+        snapshotRetryTimerRef.current = null;
+      }
       unsubDelta();
       unsubSwitch();
-      unsubTheme();
-      themeObserver.disconnect();
     };
   }, [applySnapshot, setTreeFromWorker, transport]);
-
-  useEffect(() => {
-    void transport.getUsageSummary().then((s) => {
-      if (s) setUsageSummary(s);
-    }).catch(() => {});
-  }, [transport, tokenMetrics.totalTurns]);
-
-  const handleSwitchDataDir = useCallback(
-    async (dataDir: string, migrate: boolean) => {
-      const res = await transport.switchDataDir(dataDir, migrate);
-      if (res.ok) {
-        setSettings((prev) => ({ ...prev, dataDir: res.dataDir }));
-        void transport.getUsageSummary().then((s) => {
-          if (s) setUsageSummary(s);
-        }).catch(() => {});
-      }
-      return res;
-    },
-    [transport]
-  );
 
   const handleOpenFile = useCallback(
     async (relPath: string) => {
@@ -662,12 +552,6 @@ export function App() {
     }
   }, [transport]);
 
-  const handleInspectInAgents = (relPath: string) => {
-    setSelectedPath(relPath);
-    setInspectedFile(relPath);
-    setActiveTab('agents');
-  };
-
   useEffect(() => {
     if (!wsPickerOpen) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -703,33 +587,18 @@ export function App() {
     setWsPickerOpen(false);
     try {
       const snap = await transport.selectWorkspace(id);
-      applySnapshot(snap);
+      applySnapshot(snap, { replace: true });
       setTreeLoading(false);
     } catch {
       // ignore switch error
     }
   };
 
-  const handleResyncWorkspace = useCallback(async (): Promise<boolean> => {
-    if (resyncBusy) return false;
-    setResyncBusy(true);
-    try {
-      const snap = await transport.resyncWorkspace();
-      applySnapshot(snap);
-      setTreeLoading(false);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      setResyncBusy(false);
-    }
-  }, [applySnapshot, resyncBusy, transport]);
-
   const handleRestartCore = useCallback(async (): Promise<boolean> => {
     try {
       const res = await transport.restartCore();
       if (res.snapshot) {
-        applySnapshot(res.snapshot);
+        applySnapshot(res.snapshot, { replace: true });
         setTreeLoading(false);
       }
       return Boolean(res.ok);
@@ -737,25 +606,6 @@ export function App() {
       return false;
     }
   }, [applySnapshot, transport]);
-
-  const handleClearLocalData = useCallback(
-    async (scope: 'project' | 'all'): Promise<{ ok: boolean; error?: string }> => {
-      try {
-        const res = await transport.clearLocalData(scope);
-        if (res.ok && res.snapshot) {
-          applySnapshot(res.snapshot);
-          setTreeLoading(false);
-          void transport.getUsageSummary().then((s) => {
-            if (s) setUsageSummary(s);
-          });
-        }
-        return { ok: Boolean(res.ok), error: res.error };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    },
-    [applySnapshot, transport]
-  );
 
   const handleUpdateSettings = async (partial: Partial<PluginSettings>) => {
     setSettings((prev) => ({
@@ -774,99 +624,22 @@ export function App() {
         guardedPaths: Array.isArray(updated.guardedPaths)
           ? updated.guardedPaths
           : DEFAULT_PLUGIN_SETTINGS.guardedPaths,
+        ignoredPaths: Array.isArray(updated.ignoredPaths)
+          ? updated.ignoredPaths
+          : DEFAULT_PLUGIN_SETTINGS.ignoredPaths,
         enabledProviders: {
           ...DEFAULT_PLUGIN_SETTINGS.enabledProviders,
           ...(updated.enabledProviders ?? {}),
         },
       });
-      if (partial.customModelRates !== undefined) {
-        void transport.getUsageSummary().then((s) => {
-          if (s) setUsageSummary(s);
-        });
-      }
     } catch {
       // Keep optimistic update
     }
   };
 
-  useEffect(() => {
-    void transport
-      .getAccessKeyStatus()
-      .then((s) => {
-        if (s) setAccessKeyStatus(s);
-      })
-      .catch(() => {});
-  }, [transport]);
-
-  useEffect(() => {
-    if (!updatePromptOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (updateWrapRef.current && !updateWrapRef.current.contains(e.target as Node)) {
-        setUpdatePromptOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setUpdatePromptOpen(false);
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [updatePromptOpen]);
-
-  const handleSetAccessKey = useCallback(
-    async (key: string | null): Promise<AccessKeyStatus | null> => {
-      try {
-        const res = await transport.setAccessKey(key);
-        setAccessKeyStatus(res);
-        return res;
-      } catch {
-        return null;
-      }
-    },
-    [transport]
-  );
-
-  const handleInstallUpdate = useCallback(
-    async (overrideKey?: string) => {
-      if (!updateInfo || updatePhase !== null) return;
-      setUpdatePhase('updating');
-      setUpdateError(null);
-      try {
-        const res = await transport.installUpdate({
-          version: updateInfo.latestVersion,
-          ...(overrideKey?.trim() ? { key: overrideKey.trim() } : {}),
-        });
-        if (res.ok && res.installing) {
-          setUpdatePhase('installing');
-          setUpdatePromptOpen(false);
-          setUpdateKeyInput('');
-          if (res.maskedKey) {
-            setAccessKeyStatus({ hasKey: true, maskedKey: res.maskedKey });
-          }
-          return;
-        }
-        setUpdatePhase(null);
-        setUpdateError(res.error ?? 'Failed to install update.');
-        if (res.needKey) {
-          setAccessKeyStatus({ hasKey: false, maskedKey: null });
-        }
-        setUpdatePromptOpen(true);
-      } catch (err) {
-        setUpdatePhase(null);
-        setUpdateError(err instanceof Error ? err.message : 'Update failed.');
-        setUpdatePromptOpen(true);
-      }
-    },
-    [transport, updateInfo, updatePhase]
-  );
-
   const activeCount = Object.values(statuses ?? {}).filter(
     (s) => s.state !== 'idle' && s.state !== 'recently_modified'
   ).length;
-  const workingAgents = agents.filter((a) => a.status === 'working').length;
 
   return (
     <div className="ag-app">
@@ -915,42 +688,6 @@ export function App() {
           )}
         </div>
         <div className="ag-topbar-actions">
-          <div className="ag-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'files'}
-              className={`ag-tab-btn ${activeTab === 'files' ? 'active' : ''}`}
-              onClick={() => setActiveTab('files')}
-            >
-              Files
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'agents'}
-              className={`ag-tab-btn ${activeTab === 'agents' ? 'active' : ''}`}
-              onClick={() => setActiveTab('agents')}
-            >
-              Agents
-              {(workingAgents > 0 || agents.length > 0) && (
-                <span className="ag-tab-badge">
-                  {workingAgents > 0 ? workingAgents : agents.length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'timeline'}
-              className={`ag-tab-btn ${activeTab === 'timeline' ? 'active' : ''}`}
-              onClick={() => setActiveTab('timeline')}
-            >
-              Timeline
-              {timeline.length > 0 && <span className="ag-tab-badge">{timeline.length}</span>}
-            </button>
-          </div>
-
           <ConversationSwitcher
             conversations={conversations}
             follow={follow}
@@ -961,120 +698,21 @@ export function App() {
 
           <button
             type="button"
-            className={`ag-icon-btn ${resyncBusy ? 'spinning' : ''}`}
-            disabled={resyncBusy}
-            onClick={() => void handleResyncWorkspace()}
-            title="Clear RAM cache & resync workspace"
-            aria-label="Clear RAM cache & resync workspace"
+            className={`ag-icon-btn ${treeLoading ? 'spinning' : ''}`}
+            disabled={treeLoading}
+            onClick={() => void handleRefreshTree()}
+            title="Refresh file tree & git status"
+            aria-label="Refresh file tree & git status"
           >
             ↻
           </button>
 
           <SettingsPopover
             settings={settings}
-            currentDataDir={usageSummary?.dataDir}
             codexDiagnostics={codexDiagnostics}
-            providerBilling={providerBilling}
             onUpdateSettings={handleUpdateSettings}
-            onSwitchDataDir={handleSwitchDataDir}
-            onResyncWorkspace={handleResyncWorkspace}
             onRestartCore={handleRestartCore}
-            onClearLocalData={handleClearLocalData}
-            accessKeyStatus={accessKeyStatus}
-            onSetAccessKey={handleSetAccessKey}
           />
-
-          {updateInfo && dismissedUpdateVer !== updateInfo.latestVersion && (
-            <div className="ag-update-wrap" ref={updateWrapRef}>
-              <span
-                className="ag-update-pill"
-                title={
-                  updatePhase === 'installing'
-                    ? `Installing v${updateInfo.latestVersion}... Orca will reload the plugin.`
-                    : `Update available: v${updateInfo.latestVersion} (current v${updateInfo.currentVersion}). Click for 1-click update.`
-                }
-              >
-                <button
-                  type="button"
-                  className="ag-update-copy"
-                  disabled={updatePhase !== null}
-                  onClick={() => void handleInstallUpdate()}
-                >
-                  {updatePhase === 'updating'
-                    ? 'Updating...'
-                    : updatePhase === 'installing'
-                      ? 'Installing...'
-                      : `↑ v${updateInfo.latestVersion}`}
-                </button>
-                <button
-                  type="button"
-                  className="ag-update-dismiss"
-                  aria-label="Dismiss update notice"
-                  onClick={() => {
-                    setDismissedUpdateVer(updateInfo.latestVersion);
-                    setUpdatePromptOpen(false);
-                    try {
-                      localStorage.setItem(DISMISSED_UPDATE_KEY, updateInfo.latestVersion);
-                    } catch {
-                      // ignore storage errors
-                    }
-                  }}
-                >
-                  ×
-                </button>
-              </span>
-
-              {updatePromptOpen && (
-                <div className="ag-update-popover" role="dialog" aria-label="Install update">
-                  <div className="ag-settings-label">
-                    Update to v{updateInfo.latestVersion}
-                  </div>
-                  {updateError && <div className="ag-update-err">{updateError}</div>}
-                  <div className="ag-guarded-add">
-                    <input
-                      type="password"
-                      className="ag-tree-filter"
-                      placeholder="ALE-XXXX-XXXX-XXXX"
-                      aria-label="Release access key"
-                      value={updateKeyInput}
-                      onChange={(e) => setUpdateKeyInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && updateKeyInput.trim()) {
-                          e.preventDefault();
-                          void handleInstallUpdate(updateKeyInput);
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      disabled={updatePhase !== null || !updateKeyInput.trim()}
-                      onClick={() => void handleInstallUpdate(updateKeyInput)}
-                    >
-                      Save &amp; Update
-                    </button>
-                  </div>
-                  <div className="ag-update-popover-foot">
-                    <span className="ag-settings-hint">Key is saved locally after verification.</span>
-                    <button
-                      type="button"
-                      className="ag-btn"
-                      onClick={() => {
-                        void copyToClipboard(updateInfo.command).then((ok) => {
-                          if (ok) {
-                            setUpdateCopied(true);
-                            setTimeout(() => setUpdateCopied(false), 2000);
-                          }
-                        });
-                      }}
-                    >
-                      {updateCopied ? 'Copied!' : 'Copy CLI'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
 
           <span
             className={`ag-branch-pill ag-active-pill ${activeCount > 0 ? 'active' : ''}`}
@@ -1089,12 +727,10 @@ export function App() {
         metrics={tokenMetrics}
         agents={agents}
         settings={settings}
-        usageSummary={usageSummary}
-        providerBilling={providerBilling}
       />
       </PanelErrorBoundary>
 
-      <PanelErrorBoundary resetKey={`${activeTab}:${workspaceRoot ?? ''}`}>
+      <PanelErrorBoundary resetKey={workspaceRoot ?? ''}>
       {coreUnavailable ? (
         <div className="ag-error-banner" style={{ margin: 12 }}>
           <div><strong>ale-core</strong> binary is unavailable</div>
@@ -1111,7 +747,7 @@ export function App() {
             Retry
           </button>
         </div>
-      ) : activeTab === 'files' ? (
+      ) : (
         <div className="ag-files-tab ag-tab-panel">
           {editorNotice && (
             <div className="ag-tree-notice" role="alert">
@@ -1139,12 +775,17 @@ export function App() {
             autoExpandActiveFolders={settings.autoExpandActiveFolders}
             onSelectFile={setSelectedPath}
             onOpenFile={(p) => void handleOpenFile(p)}
-            onInspectInAgents={handleInspectInAgents}
             guardedPaths={Array.isArray(settings.guardedPaths) ? settings.guardedPaths : []}
             onToggleGuard={(pattern) => {
               const cur = Array.isArray(settings.guardedPaths) ? settings.guardedPaths : [];
               const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
               void handleUpdateSettings({ guardedPaths: next });
+            }}
+            ignoredPaths={Array.isArray(settings.ignoredPaths) ? settings.ignoredPaths : []}
+            onToggleIgnore={(pattern) => {
+              const cur = Array.isArray(settings.ignoredPaths) ? settings.ignoredPaths : [];
+              const next = cur.includes(pattern) ? cur.filter((p) => p !== pattern) : [...cur, pattern];
+              void handleUpdateSettings({ ignoredPaths: next });
             }}
             onRevealInFolder={(p) => transport.revealInFolder(p).catch(() => ({ ok: false }))}
             onRevertFile={async (p) => {
@@ -1169,45 +810,6 @@ export function App() {
             pinnedFiles={pinnedFiles}
             selectedPath={selectedPath}
             onSelect={(p) => void handleOpenFile(p)}
-          />
-        </div>
-      ) : activeTab === 'agents' ? (
-        <div className="ag-agents-wrap ag-tab-panel">
-          <AgentsMonitor
-            key={workspaceRoot ?? 'none'}
-            agents={agents}
-            commands={commands}
-            statuses={statuses}
-            settings={settings}
-            lastModifiedFile={lastModifiedFile}
-            inspectedFile={inspectedFile}
-            workspaceRoot={workspaceRoot}
-            colorScheme={colorScheme}
-            loadDiff={(p, m) => transport.getFileDiff(p, m)}
-            onRevealMasked={(p) => transport.revealMaskedFile(p)}
-            onOpenInEditor={(p) => transport.openInEditor(p)}
-            onRevertFile={(p) => transport.revertFile(p)}
-            onClearInspectedFile={() => setInspectedFile(null)}
-            onClearCommands={() => transport.clearCompletedCommands().catch(() => undefined)}
-          />
-        </div>
-      ) : (
-        <div className="ag-timeline-wrap ag-tab-panel">
-          <AgentTimeline
-            key={`${workspaceRoot ?? 'none'}:${follow.mode === 'pinned' ? (activeRootId ?? 'none') : 'auto'}`}
-            agents={agents}
-            timeline={timeline}
-            settings={settings}
-            usageSummary={usageSummary}
-            onQueryLogs={(cursorTs, cursorId, query) =>
-              transport.queryActivityLogs({
-                sessionId: follow.mode === 'pinned' ? (activeRootId ?? undefined) : undefined,
-                cursorTs,
-                cursorId,
-                query,
-                limit: 50,
-              })
-            }
           />
         </div>
       )}

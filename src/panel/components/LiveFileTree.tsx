@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
   FileActivityState,
@@ -24,9 +24,10 @@ type Props = {
   autoExpandActiveFolders?: boolean;
   onSelectFile: (relPath: string) => void;
   onOpenFile?: (relPath: string) => void;
-  onInspectInAgents?: (relPath: string) => void;
   guardedPaths?: string[];
   onToggleGuard?: (pattern: string) => void;
+  ignoredPaths?: string[];
+  onToggleIgnore?: (pattern: string) => void;
   onRevealInFolder?: (relPath: string) => void | Promise<unknown>;
   onRevertFile?: (relPath: string) => void | Promise<unknown>;
   onRefreshTree?: () => void;
@@ -122,9 +123,10 @@ export function LiveFileTree({
   autoExpandActiveFolders = true,
   onSelectFile,
   onOpenFile,
-  onInspectInAgents,
   guardedPaths = [],
   onToggleGuard,
+  ignoredPaths = [],
+  onToggleIgnore,
   onRevealInFolder,
   onRevertFile,
   onRefreshTree,
@@ -137,6 +139,7 @@ export function LiveFileTree({
   const lastAutoScrolledRef = useRef<string | null>(null);
   const lastScrollTimeRef = useRef<number>(0);
   const userScrolledUntilRef = useRef<number>(0);
+  const pendingScrollTargetRef = useRef<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
@@ -197,7 +200,7 @@ export function LiveFileTree({
     if (!autoExpandActiveFolders) return;
     const activeDirs: string[] = [];
     for (const [relPath, entry] of Object.entries(statuses)) {
-      if (entry.state === 'idle') continue;
+      if (entry.state === 'idle' || !entry.agentId) continue;
       const parts = relPath.split('/');
       for (let i = 1; i < parts.length; i += 1) {
         activeDirs.push(parts.slice(0, i).join('/'));
@@ -217,14 +220,19 @@ export function LiveFileTree({
     });
   }, [statuses, autoExpandActiveFolders]);
 
-  const changedPaths = useMemo(
-    () =>
-      Object.values(gitChanges)
-        .filter((g) => g.status !== 'D')
-        .map((g) => g.relPath)
-        .sort(),
-    [gitChanges]
-  );
+  const changedPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of Object.values(gitChanges)) {
+      if (g.status !== 'D') set.add(g.relPath);
+    }
+    for (const [relPath, st] of Object.entries(statuses)) {
+      if (gitChanges[relPath]?.status === 'D') continue;
+      if (st.state === 'writing' || st.state === 'creating' || st.state === 'recently_modified') {
+        set.add(relPath);
+      }
+    }
+    return Array.from(set).sort();
+  }, [gitChanges, statuses]);
 
   const gitDirStatusMap = useMemo(() => {
     const dirs = new Map<string, GitStatusCode>();
@@ -365,6 +373,7 @@ export function LiveFileTree({
     let latestPath: string | null = null;
     let latestAt = 0;
     for (const [relPath, entry] of Object.entries(statuses)) {
+      if (!entry.agentId) continue;
       if (
         entry.state === 'reading' ||
         entry.state === 'writing' ||
@@ -398,6 +407,81 @@ export function LiveFileTree({
       el.scrollTo({ top: targetTop, behavior: 'smooth' });
     }
   }, [statuses, rows]);
+
+  const navigateChanged = useCallback(
+    (direction: -1 | 1) => {
+      if (changedPaths.length === 0) return;
+      const curIdx = selectedPath ? changedPaths.indexOf(selectedPath) : -1;
+      const nextIdx =
+        curIdx === -1
+          ? direction > 0
+            ? 0
+            : changedPaths.length - 1
+          : (curIdx + direction + changedPaths.length) % changedPaths.length;
+      const target = changedPaths[nextIdx];
+      if (!target) return;
+
+      const parts = target.split('/');
+      if (parts.length > 1) {
+        setExpandedDirs((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (let i = 1; i < parts.length; i += 1) {
+            const anc = parts.slice(0, i).join('/');
+            if (!next.has(anc)) {
+              next.add(anc);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      onSelectFile(target);
+      onOpenFile?.(target);
+
+      const rowIdx = rows.findIndex((r) => r.node.relPath === target);
+      if (rowIdx !== -1) {
+        pendingScrollTargetRef.current = null;
+        setFocusedIndex(rowIdx);
+        virtualizer.scrollToIndex(rowIdx, { align: 'center' });
+      } else {
+        pendingScrollTargetRef.current = target;
+      }
+    },
+    [changedPaths, selectedPath, onSelectFile, onOpenFile, rows, virtualizer]
+  );
+
+  useEffect(() => {
+    const pending = pendingScrollTargetRef.current;
+    if (!pending) return;
+    const idx = rows.findIndex((r) => r.node.relPath === pending);
+    if (idx === -1) return;
+    pendingScrollTargetRef.current = null;
+    setFocusedIndex(idx);
+    virtualizer.scrollToIndex(idx, { align: 'center' });
+  }, [rows, virtualizer]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.code !== 'BracketLeft' && e.code !== 'BracketRight') return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      navigateChanged(e.code === 'BracketLeft' ? -1 : 1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [navigateChanged]);
 
   const toggleDir = (relPath: string) => {
     const expanding = !expandedDirs.has(relPath);
@@ -454,14 +538,6 @@ export function LiveFileTree({
         label: 'Open in Orca',
         onSelect: () => (onOpenFile ?? onSelectFile)(node.relPath),
       });
-      if (onInspectInAgents) {
-        nav.push({
-          kind: 'item',
-          id: 'diff',
-          label: 'View Diff in Agents',
-          onSelect: () => onInspectInAgents(node.relPath),
-        });
-      }
     }
     sections.push(nav);
 
@@ -503,6 +579,20 @@ export function LiveFileTree({
         id: 'guard',
         label: guarded ? 'Remove from Guarded Paths' : isDir ? 'Guard Folder' : 'Guard Path',
         onSelect: () => onToggleGuard(pattern),
+      });
+    }
+    if (onToggleIgnore) {
+      const pattern = isDir ? `${node.relPath}/**` : node.relPath;
+      const ignored = ignoredPaths.includes(pattern);
+      tools.push({
+        kind: 'item',
+        id: 'ignore-watch',
+        label: ignored
+          ? 'Remove from Ignored Paths'
+          : isDir
+            ? 'Ignore Folder in Watcher'
+            : 'Ignore File in Watcher',
+        onSelect: () => onToggleIgnore(pattern),
       });
     }
     const gitEntry = !isDir ? gitChanges[node.relPath] : undefined;
@@ -659,10 +749,32 @@ export function LiveFileTree({
           type="button"
           className={`ag-btn ${onlyChanged ? 'active' : ''}`}
           onClick={() => setOnlyChanged((prev) => !prev)}
-          title="Filter to Git changed files only"
+          title="Filter to Git or Agent changed files only"
         >
           Changed{changedPaths.length > 0 ? ` (${changedPaths.length})` : ''}
         </button>
+        {changedPaths.length > 0 && (
+          <div className="ag-nav-btns" role="group" aria-label="Navigate changed files">
+            <button
+              type="button"
+              className="ag-icon-btn"
+              onClick={() => navigateChanged(-1)}
+              aria-label="Previous changed file"
+              title="Previous changed file (Alt+[)"
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className="ag-icon-btn"
+              onClick={() => navigateChanged(1)}
+              aria-label="Next changed file"
+              title="Next changed file (Alt+])"
+            >
+              ›
+            </button>
+          </div>
+        )}
         {isSyncing && (
           <span className="ag-sync-pill" role="status" title="Refreshing the file tree">
             <span className="ag-spinner small" aria-hidden="true" />
@@ -748,9 +860,11 @@ export function LiveFileTree({
         tabIndex={0}
         onWheel={() => {
           userScrolledUntilRef.current = Date.now() + 3000;
+          pendingScrollTargetRef.current = null;
         }}
         onPointerDown={() => {
           userScrolledUntilRef.current = Date.now() + 3000;
+          pendingScrollTargetRef.current = null;
         }}
         onKeyDown={handleTreeKeyDown}
       >

@@ -17,10 +17,6 @@ import {
   verifySha256,
   // @ts-expect-error - plain ESM CLI script without .d.ts
 } from '../../scripts/cli.mjs';
-import {
-  generateAccessCode,
-  // @ts-expect-error - plain ESM admin script without .d.ts
-} from '../../scripts/access-key.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'cli.mjs');
@@ -133,11 +129,6 @@ describe('npx CLI installer (scripts/cli.mjs)', () => {
         }),
       })
     );
-  });
-
-  it('generates valid ALE-XXXX-XXXX-XXXX access codes', () => {
-    const code = generateAccessCode();
-    expect(code).toMatch(/^ALE-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/);
   });
 
   it('parses SHA256SUMS.txt and verifies matching/mismatching buffers', () => {

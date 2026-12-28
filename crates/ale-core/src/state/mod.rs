@@ -3,12 +3,9 @@ pub mod file_state;
 pub mod path_utils;
 pub mod subagents;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-
-use crate::db::DbHandle;
-use crate::pricing::CustomRateOverride;
 use commands::{summarize_command, CommandStore, CommandWindowEntry};
 use file_state::{FileStateMachine, NormalizedToolEvent};
 use path_utils::clear_canonical_cache;
@@ -44,6 +41,8 @@ fn default_true() -> bool {
 pub struct PluginSettings {
     #[serde(default)]
     pub guarded_paths: Vec<String>,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_expand_active_folders: bool,
     #[serde(default = "default_true")]
@@ -56,12 +55,6 @@ pub struct PluginSettings {
     pub enabled_providers: EnabledProviders,
     #[serde(default)]
     pub custom_codex_path: Option<String>,
-    #[serde(default)]
-    pub data_dir: Option<String>,
-    #[serde(default)]
-    pub custom_model_rates: HashMap<String, CustomRateOverride>,
-    #[serde(default = "default_subscription_providers")]
-    pub subscription_providers: HashSet<String>,
     /// Local timezone offset in minutes east of UTC (e.g. 420 for UTC+7).
     #[serde(default)]
     pub tz_offset_minutes: i64,
@@ -69,10 +62,6 @@ pub struct PluginSettings {
 
 fn default_long_run() -> u64 {
     20
-}
-
-fn default_subscription_providers() -> HashSet<String> {
-    HashSet::from(["antigravity".to_string(), "codex".to_string()])
 }
 
 impl Default for PluginSettings {
@@ -85,15 +74,13 @@ impl Default for PluginSettings {
                 "*.pem".into(),
                 "*.key".into(),
             ],
+            ignored_paths: Vec::new(),
             auto_expand_active_folders: true,
             notifications_enabled: true,
             sound_enabled: false,
             long_run_threshold_sec: 20,
             enabled_providers: EnabledProviders::default(),
             custom_codex_path: None,
-            data_dir: None,
-            custom_model_rates: HashMap::new(),
-            subscription_providers: default_subscription_providers(),
             tz_offset_minutes: 0,
         }
     }
@@ -113,6 +100,7 @@ pub struct DirtyFlags {
     pub agents: bool,
     pub commands: bool,
     pub timeline: bool,
+    pub timeline_full: bool,
     pub metrics: bool,
     pub diagnostics: bool,
     pub tree: bool,
@@ -120,7 +108,14 @@ pub struct DirtyFlags {
 
 impl DirtyFlags {
     pub fn any(&self) -> bool {
-        self.files || self.agents || self.commands || self.timeline || self.metrics || self.diagnostics || self.tree
+        self.files
+            || self.agents
+            || self.commands
+            || self.timeline
+            || self.timeline_full
+            || self.metrics
+            || self.diagnostics
+            || self.tree
     }
 
     pub fn clear(&mut self) {
@@ -173,15 +168,14 @@ pub struct StateEngine {
     pub commands: CommandStore,
     pub codex_diagnostics: CodexDiagnostics,
     pub dirty: DirtyFlags,
-    pub db_dirty_agents: bool,
     pub last_workspace_cache_hit: bool,
     workspace_cache: VecDeque<(String, WorkspaceCacheEntry)>,
-    live_hub: Option<crate::db::endpoint::LiveEventHub>,
+    live_hub: Option<crate::live_bridge::LiveEventHub>,
     cmd_seq: u64,
 }
 
 impl StateEngine {
-    pub fn set_live_hub(&mut self, hub: Option<crate::db::endpoint::LiveEventHub>) {
+    pub fn set_live_hub(&mut self, hub: Option<crate::live_bridge::LiveEventHub>) {
         self.live_hub = hub;
     }
     pub fn next_cmd_seq(&mut self) -> u64 {
@@ -189,18 +183,12 @@ impl StateEngine {
         self.cmd_seq
     }
 
-    pub fn has_pending_db_work(&self) -> bool {
-        self.db_dirty_agents
-            || self.subagents.has_pending_db_logs()
-            || self.commands.has_pending_db_commands()
-    }
     pub fn set_workspace(
         &mut self,
         workspace_root: Option<String>,
         workspace_name: Option<String>,
         project_key: String,
-        db: Option<&DbHandle>,
-    ) -> Option<String> {
+    ) {
         clear_canonical_cache();
         let prev_key = workspace_cache_key(self.workspace_root.as_deref(), &self.project_key);
         let next_key = workspace_cache_key(workspace_root.as_deref(), &project_key);
@@ -238,7 +226,6 @@ impl StateEngine {
         self.workspace_name = workspace_name;
         self.project_key = project_key.clone();
         self.dirty.clear();
-        self.db_dirty_agents = false;
 
         if let Some(entry) = cached_entry {
             self.file_state = entry.file_state;
@@ -247,19 +234,16 @@ impl StateEngine {
             self.codex_diagnostics = entry.codex_diagnostics;
             self.file_state
                 .set_guarded_patterns(self.settings.guarded_paths.clone());
-            self.subagents
-                .set_custom_rates(self.settings.custom_model_rates.clone());
-            self.subagents
-                .set_subscription_providers(self.settings.subscription_providers.clone());
             self.file_state.tick_expire(now_epoch_ms());
             self.last_workspace_cache_hit = true;
             self.dirty.files = true;
             self.dirty.agents = true;
             self.dirty.commands = true;
             self.dirty.timeline = true;
+            self.dirty.timeline_full = true;
             self.dirty.metrics = true;
             self.dirty.diagnostics = true;
-            return None;
+            return;
         }
 
         self.last_workspace_cache_hit = false;
@@ -268,75 +252,16 @@ impl StateEngine {
         self.commands.clear();
         self.codex_diagnostics = CodexDiagnostics::default();
 
-        let mut restored_session = None;
-        if let Some(db) = db {
-            if let Some((sid, agents, cmds, logs)) = db.query_workspace_restore(&project_key) {
-                let n_agents = agents.len();
-                let n_logs = logs.len();
-                let first_agent = agents.first().cloned();
-                self.subagents.hydrate_restored(agents, logs);
-                self.commands.hydrate_restored(cmds);
-                if n_agents > 0 || n_logs > 0 {
-                    let (aid, arole, acolor, aprov) = first_agent
-                        .map(|a| {
-                            (
-                                a.id,
-                                if a.role.is_empty() { "Agent".to_string() } else { a.role },
-                                if a.color.is_empty() { "#6366f1".to_string() } else { a.color },
-                                if a.provider.is_empty() { None } else { Some(a.provider) },
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (sid.clone(), "System".to_string(), "#6366f1".to_string(), None)
-                        });
-                    let restore_ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64;
-                    self.subagents.push_timeline(
-                        &aid,
-                        &arole,
-                        &acolor,
-                        aprov.as_deref(),
-                        Some(&sid),
-                        "status",
-                        "Session restored".to_string(),
-                        Some(format!("{n_agents} agents · {n_logs} logs")),
-                        restore_ts,
-                    );
-                }
-                restored_session = Some(sid);
-            }
-        }
-
         self.dirty.files = true;
         self.dirty.agents = true;
         self.dirty.commands = true;
         self.dirty.timeline = true;
-        self.dirty.metrics = true;
-        self.dirty.diagnostics = true;
-        restored_session
-    }
-
-    pub fn clear_workspace_cache(&mut self) {
-        clear_canonical_cache();
-        self.workspace_cache.clear();
-        self.last_workspace_cache_hit = false;
-        self.epoch += 1;
-        self.seq = 0;
-        self.file_state.clear();
-        self.subagents.clear();
-        self.commands.clear();
-        self.codex_diagnostics = CodexDiagnostics::default();
-        self.db_dirty_agents = false;
-        self.dirty.files = true;
-        self.dirty.agents = true;
-        self.dirty.commands = true;
-        self.dirty.timeline = true;
+        self.dirty.timeline_full = true;
         self.dirty.metrics = true;
         self.dirty.diagnostics = true;
     }
 
+    #[allow(dead_code)]
     pub fn evict_project_state(&mut self, project: &str) {
         self.workspace_cache.retain(|(k, _)| k != project);
         let active_matches = self.project_key == project
@@ -349,26 +274,19 @@ impl StateEngine {
             self.subagents.clear();
             self.commands.clear();
             self.codex_diagnostics = CodexDiagnostics::default();
-            self.db_dirty_agents = false;
             self.dirty.files = true;
             self.dirty.agents = true;
             self.dirty.commands = true;
             self.dirty.timeline = true;
+            self.dirty.timeline_full = true;
             self.dirty.metrics = true;
             self.dirty.diagnostics = true;
         }
     }
 
     pub fn update_settings(&mut self, settings: PluginSettings) {
-        let sub_changed = self.settings.subscription_providers != settings.subscription_providers;
         self.file_state.set_guarded_patterns(settings.guarded_paths.clone());
-        self.subagents.set_custom_rates(settings.custom_model_rates.clone());
-        self.subagents.set_subscription_providers(settings.subscription_providers.clone());
         self.settings = settings;
-        if sub_changed {
-            self.dirty.agents = true;
-            self.db_dirty_agents = true;
-        }
     }
 
     pub fn ingest_event(&mut self, ev: &NormalizedToolEvent) {
@@ -409,7 +327,6 @@ impl StateEngine {
                 ev.timestamp,
             );
             self.dirty.agents = true;
-            self.db_dirty_agents = true;
             self.dirty.timeline = true;
             self.dirty.metrics = true;
         }
@@ -425,7 +342,6 @@ impl StateEngine {
         }
         if self.subagents.expire_stale_working(now_ms) {
             self.dirty.agents = true;
-            self.db_dirty_agents = true;
             self.dirty.timeline = true;
         }
     }
@@ -483,7 +399,6 @@ impl StateEngine {
             ts,
         );
         self.dirty.agents = true;
-        self.db_dirty_agents = true;
         self.dirty.commands = true;
         self.dirty.timeline = true;
     }
@@ -514,7 +429,6 @@ impl StateEngine {
                 self.subagents.update_tool_detail(&entry.id, exit_detail);
                 if code != 0 {
                     self.dirty.agents = true;
-                    self.db_dirty_agents = true;
                     self.subagents.record_status_event(
                         &entry.agent_id,
                         &entry.provider,
@@ -557,7 +471,6 @@ impl StateEngine {
             .record_tool_event(agent_id, provider, role, model, None, title, None, ts);
         self.dirty.timeline = true;
         self.dirty.agents = true;
-        self.db_dirty_agents = true;
     }
 
     pub fn build_snapshot(&mut self) -> serde_json::Value {
@@ -574,12 +487,12 @@ impl StateEngine {
             "tokenMetrics": self.subagents.get_token_metrics(),
             "timeline": self.subagents.get_timeline(),
             "codexDiagnostics": self.codex_diagnostics,
-            "providerBilling": crate::pricing::detect_provider_billing(),
         })
     }
 
     pub fn drain_delta(&mut self) -> Option<serde_json::Value> {
-        if !self.dirty.any() {
+        let has_tl = self.subagents.has_pending_delta_timeline();
+        if !self.dirty.any() && !has_tl {
             return None;
         }
         self.seq += 1;
@@ -598,8 +511,14 @@ impl StateEngine {
         if self.dirty.commands {
             obj.insert("commands".into(), json!(self.commands.get_commands()));
         }
-        if self.dirty.timeline {
+        if self.dirty.timeline_full {
+            let _ = self.subagents.drain_delta_timeline();
             obj.insert("timeline".into(), json!(self.subagents.get_timeline()));
+        } else if self.dirty.timeline || has_tl {
+            let appended = self.subagents.drain_delta_timeline();
+            if !appended.is_empty() {
+                obj.insert("timelineAppend".into(), json!(appended));
+            }
         }
         if self.dirty.metrics {
             obj.insert("tokenMetrics".into(), json!(self.subagents.get_token_metrics()));
@@ -665,15 +584,7 @@ mod stress_tests {
         let ui_timeline = st.subagents.get_timeline();
         assert_eq!(ui_timeline.len(), 200);
         assert!(ui_timeline.iter().all(|t| t.title.chars().count() <= 180));
-
-        let db_logs = st.subagents.drain_unpersisted_logs();
-        let db_cmds = st.commands.drain_unpersisted_commands();
-        assert_eq!(db_logs.iter().filter(|l| l.kind == "status").count(), 1);
-        assert_eq!(db_logs.iter().filter(|l| l.kind == "tool").count(), 100);
-        assert_eq!(db_logs.iter().filter(|l| l.kind == "thinking").count(), 1000);
-        assert_eq!(db_logs.iter().filter(|l| l.kind == "file").count(), 500);
-        assert_eq!(db_cmds.len(), 100);
-        assert!(db_logs.iter().filter(|l| l.kind == "thinking").all(|l| l.full_payload.len() >= 1500));
+        assert_eq!(st.commands.get_commands().len(), 30);
     }
 
     #[test]
@@ -727,12 +638,6 @@ mod stress_tests {
             .filter(|e| e.kind == "status" && e.title.contains("Command failed (Exit 2)"))
             .collect();
         assert_eq!(err_status.len(), 1);
-
-        let db_logs = st.subagents.drain_unpersisted_logs();
-        assert!(db_logs.iter().any(|l| l.kind == "tool"));
-        assert!(db_logs
-            .iter()
-            .any(|l| l.kind == "status" && l.title.contains("Command failed (Exit 2)")));
     }
 
     #[test]
@@ -795,7 +700,6 @@ mod stress_tests {
         st.record_command_finish("cid-sec", Some(1), &tail_secret, 10_500);
 
         assert!(st.dirty.agents);
-        assert!(st.db_dirty_agents);
         let cmds = st.commands.get_commands();
         assert_eq!(cmds.len(), 1);
         assert!(!cmds[0].output_preview.contains("super_secret_token_999999"));
@@ -833,13 +737,6 @@ mod stress_tests {
         assert!(tools
             .iter()
             .all(|t| t.detail.as_deref().unwrap_or("").starts_with("Exit 0")));
-
-        let logs = st.subagents.drain_unpersisted_logs();
-        let tool_logs: Vec<_> = logs.iter().filter(|l| l.kind == "tool").collect();
-        assert_eq!(tool_logs.len(), 2);
-        assert!(tool_logs
-            .iter()
-            .all(|l| l.detail.as_deref().unwrap_or("").starts_with("Exit 0")));
     }
 
     #[test]
@@ -847,7 +744,7 @@ mod stress_tests {
         let mut st = StateEngine::default();
         for i in 1..=6 {
             let ws = format!("ws-{i}");
-            st.set_workspace(Some(ws.clone()), Some(ws.clone()), ws.clone(), None);
+            st.set_workspace(Some(ws.clone()), Some(ws.clone()), ws.clone());
             assert!(!st.last_workspace_cache_hit);
             st.ingest_event(&NormalizedToolEvent {
                 kind: "tool_start".into(),
@@ -868,16 +765,16 @@ mod stress_tests {
         // Currently on ws-6; ws-2..=ws-5 are in cache (ws-1 was evicted when ws-6 saved ws-5).
         // Wait: when we switched to ws-6, ws-5 was saved (cache = [ws-1, ws-2, ws-3, ws-4, ws-5], len 5).
         // Switching to ws-7 or checking ws-2 first? Let's switch to ws-7 so ws-6 is saved and ws-1 is evicted!
-        st.set_workspace(Some("ws-7".into()), Some("ws-7".into()), "ws-7".into(), None);
+        st.set_workspace(Some("ws-7".into()), Some("ws-7".into()), "ws-7".into());
         assert!(!st.last_workspace_cache_hit);
 
         // Now cache holds [ws-2, ws-3, ws-4, ws-5, ws-6] -> ws-1 must be a cache miss.
-        st.set_workspace(Some("ws-1".into()), Some("ws-1".into()), "ws-1".into(), None);
+        st.set_workspace(Some("ws-1".into()), Some("ws-1".into()), "ws-1".into());
         assert!(!st.last_workspace_cache_hit);
         assert!(st.file_state.statuses_map().is_empty());
 
         // Switching back to ws-3 (which was not evicted) must hit cache and preserve f3.rs.
-        st.set_workspace(Some("ws-3".into()), Some("ws-3".into()), "ws-3".into(), None);
+        st.set_workspace(Some("ws-3".into()), Some("ws-3".into()), "ws-3".into());
         assert!(st.last_workspace_cache_hit);
         assert!(st.file_state.statuses_map().contains_key("f3.rs"));
     }
@@ -885,7 +782,7 @@ mod stress_tests {
     #[test]
     fn workspace_lru_cache_expires_stale_reading_and_writing_badges_on_restore() {
         let mut st = StateEngine::default();
-        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into(), None);
+        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into());
         let old_ts = now_epoch_ms() - 120_000;
         for (rel, action) in [("old_read.rs", "reading"), ("old_write.rs", "writing")] {
             st.ingest_event(&NormalizedToolEvent {
@@ -904,10 +801,10 @@ mod stress_tests {
                 root_conv_id: None,
             });
         }
-        st.set_workspace(Some("ws-b".into()), Some("ws-b".into()), "ws-b".into(), None);
+        st.set_workspace(Some("ws-b".into()), Some("ws-b".into()), "ws-b".into());
         assert!(!st.last_workspace_cache_hit);
 
-        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into(), None);
+        st.set_workspace(Some("ws-a".into()), Some("ws-a".into()), "ws-a".into());
         assert!(st.last_workspace_cache_hit);
         let map = st.file_state.statuses_map();
         assert!(!map.contains_key("old_read.rs"), "stale reading badge should expire on restore");
@@ -916,5 +813,98 @@ mod stress_tests {
             Some("recently_modified"),
             "stale writing badge should transition to recently_modified on restore"
         );
+    }
+
+    #[test]
+    fn drain_delta_emits_incremental_timeline_append_and_in_place_updates() {
+        let mut st = StateEngine::default();
+        st.set_workspace(Some("ws-inc".into()), Some("ws-inc".into()), "ws-inc".into());
+
+        let d1 = st.drain_delta().expect("workspace switch emits delta");
+        assert!(d1.get("timeline").is_some(), "workspace switch should emit full timeline");
+        assert!(d1.get("timelineAppend").is_none());
+
+        st.record_command_start(
+            "cid-inc".into(),
+            "main",
+            "codex",
+            Some("Codex CLI"),
+            Some("gpt-5"),
+            "npm test",
+            Some("Run tests"),
+            10_000,
+        );
+        let d2 = st.drain_delta().expect("command start emits delta");
+        assert!(d2.get("timeline").is_none(), "incremental tick should not emit full timeline");
+        let appended2 = d2
+            .get("timelineAppend")
+            .and_then(|v| v.as_array())
+            .expect("should emit timelineAppend");
+        assert_eq!(appended2.len(), 2, "agent active + tool start");
+        assert!(appended2.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some("cmd-cid-inc")));
+
+        st.record_command_finish("cid-inc", Some(0), "passed", 10_500);
+        let d3 = st.drain_delta().expect("command finish emits delta");
+        assert!(d3.get("timeline").is_none());
+        let appended3 = d3
+            .get("timelineAppend")
+            .and_then(|v| v.as_array())
+            .expect("command finish should emit timelineAppend with updated tool row");
+        assert_eq!(appended3.len(), 1);
+        assert_eq!(appended3[0].get("id").and_then(|v| v.as_str()), Some("cmd-cid-inc"));
+        assert!(appended3[0]
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .starts_with("Exit 0"));
+
+        assert!(st.drain_delta().is_none(), "no subsequent delta when clean");
+    }
+
+    #[test]
+    fn ensure_agent_timeline_event_drains_even_without_dirty_timeline_flag() {
+        let mut st = StateEngine::default();
+        st.subagents
+            .ensure_agent("sub-only", Some("claude-code"), Some("Reviewer"), Some("claude-sonnet"), 5_000);
+        st.dirty.agents = true;
+        // Intentionally do NOT set st.dirty.timeline = true (mirrors tailer paths).
+        let delta = st.drain_delta().expect("ensure_agent should trigger delta drain");
+        let appended = delta
+            .get("timelineAppend")
+            .and_then(|v| v.as_array())
+            .expect("Agent active status should be emitted in timelineAppend");
+        assert_eq!(appended.len(), 1);
+        assert!(appended[0]
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("Agent active: Reviewer"));
+    }
+
+    #[test]
+    fn plugin_settings_deserializes_legacy_billing_and_data_dir_fields() {
+        let legacy_json = r#"{
+            "guardedPaths": [".env*"],
+            "ignoredPaths": ["*.log"],
+            "autoExpandActiveFolders": false,
+            "notificationsEnabled": true,
+            "soundEnabled": true,
+            "longRunThresholdSec": 45,
+            "enabledProviders": { "antigravity": true, "claudeCode": false, "codex": true },
+            "customCodexPath": "D:/codex",
+            "dataDir": "C:/legacy/db",
+            "dailyBudgetUsd": 5.0,
+            "monthlyBudgetUsd": 50.0,
+            "customModelRates": { "claude-sonnet": { "input": 2.0, "output": 10.0 } },
+            "subscriptionProviders": ["codex"],
+            "checkForUpdates": true,
+            "tzOffsetMinutes": 420
+        }"#;
+        let parsed: PluginSettings =
+            serde_json::from_str(legacy_json).expect("legacy PluginSettings JSON must parse");
+        assert_eq!(parsed.guarded_paths, vec![".env*".to_string()]);
+        assert_eq!(parsed.long_run_threshold_sec, 45);
+        assert!(!parsed.enabled_providers.claude_code);
+        assert_eq!(parsed.tz_offset_minutes, 420);
     }
 }

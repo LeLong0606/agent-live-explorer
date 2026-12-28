@@ -310,7 +310,6 @@ impl AntigravityTailer {
                         )
                     {
                         state.dirty.agents = true;
-                        state.db_dirty_agents = true;
                         state.dirty.metrics = true;
                     }
                 }
@@ -442,7 +441,6 @@ impl AntigravityTailer {
                 if v.get("model").is_some() {
                     state.subagents.ensure_agent(&cursor.conv_id, Some("antigravity"), None, Some(&m), ts);
                     state.dirty.agents = true;
-                    state.db_dirty_agents = true;
                 }
             }
         }
@@ -659,7 +657,6 @@ impl AntigravityTailer {
             if let Some(thinking) = v.get("thinking").and_then(|x| x.as_str()) {
                 state.subagents.record_thinking(&cursor.conv_id, "antigravity", thinking, ts);
                 state.dirty.agents = true;
-                state.db_dirty_agents = true;
                 state.dirty.timeline = true;
             }
             if let Some(in_tok) = v.get("input_tokens").and_then(|x| x.as_u64()) {
@@ -684,7 +681,6 @@ impl AntigravityTailer {
                     )
                 {
                     state.dirty.agents = true;
-                    state.db_dirty_agents = true;
                     state.dirty.metrics = true;
                 }
             }

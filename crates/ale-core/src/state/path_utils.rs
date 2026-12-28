@@ -235,6 +235,40 @@ pub fn is_guarded_path(rel_path: &str, patterns: &[String]) -> bool {
     false
 }
 
+pub fn is_ignored_user_path(rel_path: &str, patterns: &[String]) -> bool {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    for raw in patterns {
+        let pat = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if !pat.contains('/') {
+            if norm
+                .split('/')
+                .any(|seg| glob_match_bytes(pat.as_bytes(), seg.as_bytes()))
+            {
+                return true;
+            }
+        } else if norm == pat
+            || norm.starts_with(&format!("{pat}/"))
+            || glob_match_bytes(pat.as_bytes(), norm.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -583,6 +583,10 @@ fi
 
 ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
+if [[ -x "$REPO_DIR/bin/ale-core" ]]; then
+  "$REPO_DIR/bin/ale-core" --clean-legacy-data >/dev/null 2>&1 || true
+fi
+
 step_bar 5 5 "Verify" "Opening the Agent Live panel in Orca..."
 if "$ORCA_BIN" plugin open "$PLUGIN_KEY" --panel "$PANEL_ID" >/dev/null 2>&1; then
   ok 'Panel "Agent Live" is now open in the Orca right sidebar.'

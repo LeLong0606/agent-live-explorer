@@ -1,13 +1,8 @@
 import type {
-  AccessKeyStatus,
-  ActivityLogsPage,
   DeltaPanelEvent,
-  DiffPayload,
-  InstallUpdateResult,
   PluginSettings,
   TreeNode,
   TreeScanMeta,
-  UsageSummaryPayload,
   WorkspaceSnapshot,
   WorkspaceSummary,
 } from '../shared/types.ts';
@@ -17,148 +12,180 @@ export type TransportClient = {
   refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }>;
   expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }>;
   expandDirs(dirs: string[]): Promise<{ dirs: Record<string, TreeNode[]>; error?: string }>;
-  getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload>;
-  revealMaskedFile(relPath: string): Promise<void>;
-  clearCompletedCommands(): Promise<void>;
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings>;
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }>;
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }>;
   revealInFolder(relPath: string): Promise<{ ok: boolean; error?: string }>;
-  getUsageSummary(): Promise<UsageSummaryPayload | null>;
-  queryActivityLogs(input?: {
-    project?: string;
-    sessionId?: string;
-    query?: string;
-    cursorTs?: number;
-    cursorId?: number;
-    limit?: number;
-  }): Promise<ActivityLogsPage>;
-  switchDataDir(dataDir: string, migrate: boolean): Promise<{
-    ok: boolean;
-    dataDir: string;
-    warning?: string | null;
-    error?: string;
-  }>;
   listWorkspaces(): Promise<WorkspaceSummary[]>;
   selectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot>;
-  resyncWorkspace(): Promise<WorkspaceSnapshot>;
   restartCore(): Promise<{ ok: boolean; snapshot?: WorkspaceSnapshot }>;
-  clearLocalData(scope: 'project' | 'all'): Promise<{
-    ok: boolean;
-    snapshot?: WorkspaceSnapshot;
-    error?: string;
-  }>;
-  getAccessKeyStatus(): Promise<AccessKeyStatus>;
-  setAccessKey(key: string | null): Promise<AccessKeyStatus>;
-  installUpdate(input?: { version?: string; key?: string }): Promise<InstallUpdateResult>;
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void;
   onWorkspaceSwitched(handler: (snap: WorkspaceSnapshot) => void): () => void;
   onTheme(handler: (colorScheme: 'dark' | 'light') => void): () => void;
 };
 
-class OrcaTransport implements TransportClient {
+const MAX_CONCURRENT_REQUESTS = 4;
+const BASE_RATE_LIMIT_COOLDOWN_MS = 1_500;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 6_000;
+const DEFAULT_RATE_LIMIT_RETRIES = 2;
+
+export function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /too many requests|rate.?limit|\b429\b/i.test(msg);
+}
+
+type Requester = <K extends keyof import('orca').PluginRequests>(
+  method: K,
+  ...args: unknown[]
+) => Promise<unknown>;
+
+type QueueTask = {
+  run: () => void;
+};
+
+type RequestOptions = {
+  dedupKey?: string;
+  maxRetries?: number;
+};
+
+export class OrcaTransport implements TransportClient {
+  private readonly inFlightByKey = new Map<string, Promise<unknown>>();
+  private readonly queue: QueueTask[] = [];
+  private activeCount = 0;
+  private rateLimitedUntil = 0;
+  private consecutiveRateLimits = 0;
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly requester: Requester = (method, ...args) =>
+      (window.orca.plugin.request as (...a: unknown[]) => Promise<unknown>)(method, ...args)
+  ) {}
+
+  private scheduleDrain(delayMs = 0): void {
+    if (this.drainTimer) return;
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = null;
+      this.drainQueue();
+    }, Math.max(0, delayMs));
+  }
+
+  private drainQueue(): void {
+    while (this.activeCount < MAX_CONCURRENT_REQUESTS && this.queue.length > 0) {
+      const waitMs = this.rateLimitedUntil - Date.now();
+      if (waitMs > 0) {
+        this.scheduleDrain(waitMs);
+        return;
+      }
+      const next = this.queue.shift();
+      if (!next) return;
+      this.activeCount += 1;
+      next.run();
+    }
+  }
+
+  private enqueueAttempt<T>(fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.queue.push({
+        run: () => {
+          void fn()
+            .then(resolve, reject)
+            .finally(() => {
+              this.activeCount = Math.max(0, this.activeCount - 1);
+              this.drainQueue();
+            });
+        },
+      });
+      this.drainQueue();
+    });
+  }
+
+  private async requestWithBackoff<T>(
+    method: keyof import('orca').PluginRequests,
+    payload: unknown,
+    maxRetries: number
+  ): Promise<T> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const res =
+          payload === undefined
+            ? await this.enqueueAttempt(() => this.requester(method))
+            : await this.enqueueAttempt(() => this.requester(method, payload));
+        this.consecutiveRateLimits = 0;
+        return res as T;
+      } catch (err) {
+        if (!isRateLimitError(err) || attempt >= maxRetries) {
+          throw err;
+        }
+        this.consecutiveRateLimits = Math.min(4, this.consecutiveRateLimits + 1);
+        const cooldown = Math.min(
+          MAX_RATE_LIMIT_COOLDOWN_MS,
+          BASE_RATE_LIMIT_COOLDOWN_MS * Math.pow(2, this.consecutiveRateLimits - 1)
+        );
+        this.rateLimitedUntil = Math.max(this.rateLimitedUntil, Date.now() + cooldown);
+      }
+    }
+  }
+
+  private request<T>(
+    method: keyof import('orca').PluginRequests,
+    payload?: unknown,
+    opts: RequestOptions = {}
+  ): Promise<T> {
+    const maxRetries = opts.maxRetries ?? DEFAULT_RATE_LIMIT_RETRIES;
+    if (opts.dedupKey) {
+      const existing = this.inFlightByKey.get(opts.dedupKey);
+      if (existing) return existing as Promise<T>;
+      const promise = this.requestWithBackoff<T>(method, payload, maxRetries).finally(() => {
+        this.inFlightByKey.delete(opts.dedupKey!);
+      });
+      this.inFlightByKey.set(opts.dedupKey, promise);
+      return promise;
+    }
+    return this.requestWithBackoff<T>(method, payload, maxRetries);
+  }
+
   getSnapshot(): Promise<WorkspaceSnapshot> {
-    return window.orca.plugin.request('getSnapshot');
+    return this.request('getSnapshot', undefined, { dedupKey: 'getSnapshot' });
   }
 
   refreshTree(): Promise<{ tree: TreeNode[]; treeMeta: TreeScanMeta }> {
-    return window.orca.plugin.request('refreshTree');
+    return this.request('refreshTree', undefined, { dedupKey: 'refreshTree' });
   }
 
   expandDir(relPath: string): Promise<{ relPath: string; children: TreeNode[]; error?: string }> {
-    return window.orca.plugin.request('expandDir', { relPath });
+    return this.request('expandDir', { relPath });
   }
 
   expandDirs(dirs: string[]): Promise<{ dirs: Record<string, TreeNode[]>; error?: string }> {
-    return window.orca.plugin.request('expandDirs', { dirs });
-  }
-
-  getFileDiff(relPath: string, mode: 'focused' | 'full'): Promise<DiffPayload> {
-    return window.orca.plugin.request('getFileDiff', { relPath, mode });
-  }
-
-  async revealMaskedFile(relPath: string): Promise<void> {
-    await window.orca.plugin.request('revealMaskedFile', { relPath });
-  }
-
-  async clearCompletedCommands(): Promise<void> {
-    await window.orca.plugin.request('clearCompletedCommands');
+    return this.request('expandDirs', { dirs });
   }
 
   updateSettings(partial: Partial<PluginSettings>): Promise<PluginSettings> {
-    return window.orca.plugin.request('updateSettings', partial);
+    return this.request('updateSettings', partial);
   }
 
   openInEditor(relPath: string): Promise<{ opened: boolean; error?: string }> {
-    return window.orca.plugin.request('openInEditor', { path: relPath });
+    return this.request('openInEditor', { path: relPath });
   }
 
   revertFile(relPath: string): Promise<{ reverted: boolean; error?: string }> {
-    return window.orca.plugin.request('revertFile', { path: relPath });
+    return this.request('revertFile', { path: relPath });
   }
 
   revealInFolder(relPath: string): Promise<{ ok: boolean; error?: string }> {
-    return window.orca.plugin.request('revealInFolder', { path: relPath });
-  }
-
-  getUsageSummary(): Promise<UsageSummaryPayload | null> {
-    return window.orca.plugin.request('getUsageSummary');
-  }
-
-  queryActivityLogs(input: {
-    project?: string;
-    sessionId?: string;
-    query?: string;
-    cursorTs?: number;
-    cursorId?: number;
-    limit?: number;
-  } = {}): Promise<ActivityLogsPage> {
-    return window.orca.plugin.request('queryActivityLogs', input);
-  }
-
-  switchDataDir(dataDir: string, migrate: boolean): Promise<{
-    ok: boolean;
-    dataDir: string;
-    warning?: string | null;
-    error?: string;
-  }> {
-    return window.orca.plugin.request('switchDataDir', { dataDir, migrate });
+    return this.request('revealInFolder', { path: relPath });
   }
 
   listWorkspaces(): Promise<WorkspaceSummary[]> {
-    return window.orca.plugin.request('listWorkspaces');
+    return this.request('listWorkspaces', undefined, { dedupKey: 'listWorkspaces' });
   }
 
   selectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot> {
-    return window.orca.plugin.request('selectWorkspace', { workspaceId });
-  }
-
-  resyncWorkspace(): Promise<WorkspaceSnapshot> {
-    return window.orca.plugin.request('resyncWorkspace');
+    return this.request('selectWorkspace', { workspaceId });
   }
 
   restartCore(): Promise<{ ok: boolean; snapshot?: WorkspaceSnapshot }> {
-    return window.orca.plugin.request('restartCore');
-  }
-
-  clearLocalData(scope: 'project' | 'all'): Promise<{
-    ok: boolean;
-    snapshot?: WorkspaceSnapshot;
-    error?: string;
-  }> {
-    return window.orca.plugin.request('clearLocalData', { scope });
-  }
-
-  getAccessKeyStatus(): Promise<AccessKeyStatus> {
-    return window.orca.plugin.request('getAccessKeyStatus');
-  }
-
-  setAccessKey(key: string | null): Promise<AccessKeyStatus> {
-    return window.orca.plugin.request('setAccessKey', { key });
-  }
-
-  installUpdate(input: { version?: string; key?: string } = {}): Promise<InstallUpdateResult> {
-    return window.orca.plugin.request('installUpdate', input);
+    return this.request('restartCore');
   }
 
   onDelta(handler: (delta: DeltaPanelEvent) => void): () => void {

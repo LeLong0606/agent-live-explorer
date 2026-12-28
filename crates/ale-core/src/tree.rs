@@ -11,8 +11,34 @@ pub const IGNORED_DIR_NAMES: &[&str] = &[
     "vendor", "Pods", ".gradle", ".dart_tool", ".nuxt", ".svelte-kit",
     ".angular", ".cache", "coverage", "Library", "Temp", "Intermediate",
     "DerivedData", ".terraform", ".idea", ".vs", ".turbo", ".parcel-cache",
-    ".yarn",
+    ".yarn", ".docker-data", "docker-data", "pgdata", "postgres-data",
+    "postgresql-data", "mysql-data", "mariadb-data", "mongo-data",
+    "mongodb-data", "redis-data", "minio-data", "elastic-data",
+    "volumes", ".docker", ".tmp",
 ];
+
+const NOISY_RUNTIME_SUFFIXES: &[&str] = &[
+    ".log",
+    ".wal",
+    ".shm",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite-journal",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".rdb",
+    ".aof",
+    ".ibd",
+    ".pid",
+    ".tmp",
+    ".swp",
+];
+
+pub fn is_noisy_runtime_file(rel: &str) -> bool {
+    let lower = rel.trim().to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    NOISY_RUNTIME_SUFFIXES.iter().any(|ext| base.ends_with(ext))
+}
 
 pub fn is_ignored_name(name: &str) -> bool {
     IGNORED_DIR_NAMES.contains(&name)
@@ -37,7 +63,7 @@ pub struct TreeNode {
     pub ignored: Option<bool>,
 }
 
-fn build_gitignore_chain(root: &Path, target: &Path) -> Vec<Gitignore> {
+pub(crate) fn build_gitignore_chain(root: &Path, target: &Path) -> Vec<Gitignore> {
     let base = crate::git::discover_work_dir(root)
         .and_then(|wd| wd.canonicalize().ok())
         .or_else(|| root.canonicalize().ok())
@@ -79,7 +105,48 @@ fn build_gitignore_chain(root: &Path, target: &Path) -> Vec<Gitignore> {
     matchers
 }
 
-fn is_path_gitignored(matchers: &[Gitignore], abs_path: &Path, is_dir: bool) -> bool {
+pub(crate) fn build_workspace_gitignores(root: &Path) -> Vec<Gitignore> {
+    let mut matchers = build_gitignore_chain(root, root);
+    let mut nested_dirs: Vec<PathBuf> = Vec::new();
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .max_depth(Some(6))
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0 || !is_ignored_name(&name)
+        });
+    for result in walker.build() {
+        let Ok(entry) = result else { continue };
+        if entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.file_name() == ".gitignore" {
+            if let Some(dir) = entry.path().parent() {
+                if dir != root {
+                    nested_dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+    }
+    nested_dirs.sort();
+    for dir in nested_dirs {
+        let gi_path = dir.join(".gitignore");
+        let mut b = GitignoreBuilder::new(&dir);
+        b.add(&gi_path);
+        if let Ok(gi) = b.build() {
+            matchers.push(gi);
+        }
+    }
+    matchers
+}
+
+pub(crate) fn is_path_gitignored(matchers: &[Gitignore], abs_path: &Path, is_dir: bool) -> bool {
     let mut ignored = false;
     for gi in matchers {
         match gi.matched_path_or_any_parents(abs_path, is_dir) {

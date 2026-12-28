@@ -223,3 +223,30 @@ export function formatContextLimit(maxTokens: number): string {
   }
   return String(Math.round(maxTokens));
 }
+
+export type ContextPaceEstimate = {
+  avgPerTurn: number;
+  turnsToCompact: number;
+};
+
+export function estimateContextPace(
+  contextTokens: number,
+  totalTurns: number,
+  compactTokens: number
+): ContextPaceEstimate | null {
+  if (
+    !Number.isFinite(contextTokens) ||
+    !Number.isFinite(totalTurns) ||
+    !Number.isFinite(compactTokens) ||
+    contextTokens <= 0 ||
+    totalTurns < 2 ||
+    compactTokens <= 0
+  ) {
+    return null;
+  }
+  const avgPerTurn = Math.round(contextTokens / totalTurns);
+  if (avgPerTurn <= 0) return null;
+  const remaining = Math.max(0, compactTokens - contextTokens);
+  const turnsToCompact = Math.floor(remaining / avgPerTurn);
+  return { avgPerTurn, turnsToCompact };
+}

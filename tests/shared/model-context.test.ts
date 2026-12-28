@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  estimateContextPace,
   evaluateContextUsage,
   formatContextLimit,
   formatContextTokens,
@@ -163,5 +164,22 @@ describe('model-context registry & evaluator', () => {
     });
     expect(over.usedPct).toBe(115);
     expect(over.level).toBe('high');
+  });
+
+  it('estimates context burn rate and remaining turns to /compact', () => {
+    expect(estimateContextPace(50_000, 1, 160_000)).toBeNull();
+    expect(estimateContextPace(0, 5, 160_000)).toBeNull();
+    expect(estimateContextPace(Number.NaN, 5, 160_000)).toBeNull();
+    expect(estimateContextPace(100_000, 5, 0)).toBeNull();
+
+    expect(estimateContextPace(100_000, 5, 160_000)).toEqual({
+      avgPerTurn: 20_000,
+      turnsToCompact: 3,
+    });
+
+    expect(estimateContextPace(180_000, 6, 160_000)).toEqual({
+      avgPerTurn: 30_000,
+      turnsToCompact: 0,
+    });
   });
 });

@@ -499,16 +499,16 @@ Write-BoxRow "AGENT LIVE EXPLORER  v$PluginVersion  [$modeTag]" 'DarkCyan' 'Cyan
 Write-BoxRow 'Real-Time AI Agent Observatory for Orca IDE' 'DarkCyan' 'White'
 Write-BoxDivider '' 'DarkCyan' 'Cyan'
 Write-BoxKv 'Engine' $EngineLabel 'DarkCyan' 'Gray'
-Write-BoxKv 'Storage' 'Redb + Tantivy Local Graph DB' 'DarkCyan' 'Gray'
+Write-BoxKv 'Bridge' 'Loopback SSE (/v1/live-events)' 'DarkCyan' 'Gray'
 Write-BoxKv 'Source' $RepoRoot 'DarkCyan' 'DarkGray'
 if (-not $ModeUninstall) {
   Write-BoxDivider 'CAPABILITIES' 'DarkCyan' 'Cyan'
-  Write-BoxRow "$BULLET Live Worktree & Files  Real-time C/R/U/D badges & live diff" 'DarkCyan' 'Gray'
-  Write-BoxRow "$BULLET Multi-Agent Monitor    Antigravity, Claude Code & Codex CLI" 'DarkCyan' 'Gray'
-  Write-BoxRow "$BULLET Timeline & Graph DB    Redb + Tantivy logs & session recall" 'DarkCyan' 'Gray'
-  Write-BoxRow "$BULLET Context & Cost Ribbon  Window %, cache hits & model spend" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Live Worktree & Files  Real-time C/R/U/D badges & .gitignore dim" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Multi-Agent Filter     Antigravity, Claude Code & Codex CLI" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Context Ribbon         Ctx/Max meter, cache hits & /compact alert" 'DarkCyan' 'Gray'
+  Write-BoxRow "$BULLET Local SSE Bridge       Authenticated live-events stream (offline)" 'DarkCyan' 'Gray'
   Write-BoxDivider 'PRIVACY & LOCAL STORAGE' 'DarkCyan' 'DarkCyan'
-  Write-BoxRow "$ARROW 100% local-first $MIDDOT Zero telemetry $MIDDOT Secrets auto-masked" 'DarkCyan' 'DarkGray'
+  Write-BoxRow "$ARROW 100% local & offline $MIDDOT Zero telemetry $MIDDOT Legacy DB auto-cleaned" 'DarkCyan' 'DarkGray'
   Write-BoxKv 'Data Dir' $DataDir 'DarkCyan' 'DarkGray'
 }
 Write-BoxBottom 'DarkCyan'
@@ -734,6 +734,15 @@ try {
 
 Write-Ok "Successfully installed $PLUGIN_KEY into Orca IDE!"
 
+# Best-effort non-fatal cleanup of legacy DB/updater artifacts (preserves ale-query.json)
+if (Test-Path -LiteralPath $CoreExePath -PathType Leaf) {
+  try {
+    & $CoreExePath '--clean-legacy-data' 2>$null | Out-Null
+  } catch {
+    # non-fatal
+  }
+}
+
 # Step 6: Open plugin panel in Orca right sidebar
 Write-StepBar 5 5 'Verify' 'Opening the Agent Live panel in Orca...'
 $openRes = Invoke-OrcaRaw $orcaCli @('plugin', 'open', $PLUGIN_KEY, '--panel', $PANEL_ID)
@@ -752,11 +761,11 @@ Write-BoxKv 'Version' "v$PluginVersion ($modeTag)" 'DarkGreen' 'White'
 Write-BoxKv 'Plugin' $PLUGIN_KEY 'DarkGreen' 'Gray'
 Write-BoxKv 'Engine' $EngineLabel 'DarkGreen' 'Gray'
 Write-BoxKv 'Data Dir' $DataDir 'DarkGreen' 'Gray'
-Write-BoxRow "$ARROW Local data & logs are preserved across reinstalls." 'DarkGreen' 'DarkGray'
+Write-BoxRow "$ARROW Legacy DB/updater artifacts cleaned; ale-query.json preserved." 'DarkGreen' 'DarkGray'
 Write-BoxDivider 'QUICK START' 'DarkGreen' 'Green'
 Write-BoxRow '1. Open Orca IDE -> Right Sidebar -> Agent Live' 'DarkGreen' 'Gray'
-Write-BoxRow '2. Switch tabs: Files (tree) | Agents (diffs) | Timeline (logs)' 'DarkGreen' 'Gray'
-Write-BoxRow '3. Right-click any file for Diff, Reveal, Copy Path, or Guard' 'DarkGreen' 'Gray'
+Write-BoxRow '2. Click any file to open in Orca Editor; filter by agent in header' 'DarkGreen' 'Gray'
+Write-BoxRow '3. Right-click any file for Reveal, Copy Path, Guard, or Git Revert' 'DarkGreen' 'Gray'
 Write-BoxBottom 'DarkGreen'
 
 Write-Host ''

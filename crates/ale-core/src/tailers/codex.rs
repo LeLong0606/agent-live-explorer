@@ -603,7 +603,6 @@ impl CodexTailer {
                     if let Some(txt) = p.get("text").and_then(|x| x.as_str()) {
                         state.subagents.record_thinking(&cursor.conv_id, "codex", txt, ts);
                         state.dirty.agents = true;
-                        state.db_dirty_agents = true;
                         state.dirty.timeline = true;
                     }
                 } else if ptype == "token_count" && cursor.affinity == WorkspaceAffinity::Match {
@@ -643,7 +642,6 @@ impl CodexTailer {
                             ts,
                         ) {
                             state.dirty.agents = true;
-                            state.db_dirty_agents = true;
                             state.dirty.metrics = true;
                         }
                     }

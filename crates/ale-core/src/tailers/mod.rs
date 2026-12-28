@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{bounded, select, tick, unbounded, Sender};
 
-use crate::db::{AgentInput, CommandInput, DbHandle, LogInput, UsageInput};
 use crate::state::StateEngine;
 use antigravity::AntigravityTailer;
 use claude::ClaudeTailer;
@@ -80,21 +79,6 @@ pub enum TailerCmd {
 pub struct TailerHandle {
     tx: Sender<TailerCmd>,
     worker: Option<std::thread::JoinHandle<()>>,
-}
-
-fn local_day_utc_fallback(ts_ms: i64) -> String {
-    let secs = ts_ms / 1000;
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// Run a tailer step; a panic is logged and swallowed so it can never kill the
@@ -177,122 +161,6 @@ pub fn extract_tool_summary_from_map(
     None
 }
 
-fn persist_live_updates(state: &mut StateEngine, db_arc: &Arc<Mutex<Option<DbHandle>>>) {
-    if state.project_key.is_empty() {
-        return;
-    }
-    let Ok(guard) = db_arc.lock() else {
-        return;
-    };
-    let Some(ref db) = *guard else {
-        return;
-    };
-    let new_logs = state.subagents.drain_unpersisted_logs();
-    let new_cmds = state.commands.drain_unpersisted_commands();
-    let live_agents: Vec<_> = if state.db_dirty_agents || state.dirty.agents {
-        state.db_dirty_agents = false;
-        state
-            .subagents
-            .get_agents()
-            .into_iter()
-            .filter(|a| a.restored != Some(true))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if new_logs.is_empty() && new_cmds.is_empty() && live_agents.is_empty() {
-        return;
-    }
-    let tz_ms = state.settings.tz_offset_minutes * 60_000;
-    let project = &state.project_key;
-    let custom_rates = if state.settings.custom_model_rates.is_empty() {
-        None
-    } else {
-        Some(state.settings.custom_model_rates.clone())
-    };
-    for a in live_agents {
-        let session_id = a.root_conv_id.clone().unwrap_or_else(|| a.id.clone());
-        let model = a.model.clone().unwrap_or_default();
-        if a.turns > 0 && (a.input_tokens > 0 || a.output_tokens > 0 || a.cache_read_tokens > 0) {
-            let _ = db.record_usage(UsageInput {
-                session_id: session_id.clone(),
-                request_id: a.id.clone(),
-                message_id: "live-cum".to_string(),
-                project: project.clone(),
-                model: model.clone(),
-                day: local_day_utc_fallback(a.last_activity_at + tz_ms),
-                ts: a.last_activity_at,
-                tokens_in: a.input_tokens,
-                tokens_out: a.output_tokens,
-                cache_write_5m: a.cache_write_5m_tokens,
-                cache_write_1h: a.cache_write_1h_tokens,
-                cache_read: a.cache_read_tokens,
-                custom_rates: custom_rates.clone(),
-                cost_usd_override: Some(a.cost_usd),
-            });
-        }
-        let _ = db.upsert_agent(AgentInput {
-            id: a.id.clone(),
-            project: project.clone(),
-            session_id,
-            parent_agent_id: a.parent_conv_id,
-            role: a.role,
-            type_name: a.type_name,
-            provider: a.provider.unwrap_or_default(),
-            model,
-            color: a.color,
-            is_main: a.is_main,
-            status: a.status,
-            started_at: a.started_at,
-            updated_at: a.last_activity_at,
-            turns: a.turns,
-            files_touched: a.files_touched,
-            input_tokens: a.input_tokens,
-            output_tokens: a.output_tokens,
-            cache_read_tokens: a.cache_read_tokens,
-            cache_write_5m_tokens: a.cache_write_5m_tokens,
-            cache_write_1h_tokens: a.cache_write_1h_tokens,
-            cost_usd: a.cost_usd,
-            last_thinking: a.last_thinking.unwrap_or_default(),
-        });
-    }
-    for c in new_cmds {
-        let _ = db.upsert_command(CommandInput {
-            id: c.id,
-            session_id: c.root_conv_id.unwrap_or_else(|| c.agent_id.clone()),
-            agent_id: c.agent_id,
-            project: project.clone(),
-            provider: c.provider,
-            command_line: c.command_line,
-            tool_summary: c.tool_summary,
-            status: c.status,
-            exit_code: c.exit_code,
-            output_preview: c.output_preview,
-            started_at: c.started_at,
-            finished_at: c.finished_at,
-        });
-    }
-    for ev in new_logs {
-        let _ = db.record_log(LogInput {
-            session_id: ev.root_conv_id.unwrap_or_else(|| ev.agent_id.clone()),
-            project: project.clone(),
-            kind: ev.kind,
-            day: local_day_utc_fallback(ev.timestamp + tz_ms),
-            ts: ev.timestamp,
-            payload: ev.full_payload,
-            agent_id: ev.agent_id,
-            agent_role: ev.agent_role,
-            agent_color: ev.agent_color,
-            title: ev.title,
-            detail: ev.detail.unwrap_or_default(),
-            provider: ev.provider.unwrap_or_default(),
-            rel_path: ev.rel_path.unwrap_or_default(),
-            action: ev.action.unwrap_or_default(),
-            step_key: ev.step_key.unwrap_or_default(),
-        });
-    }
-}
-
 /// Disk-read result for text tailers; cursor state only advances once apply_lines succeeds.
 pub struct PendingTextBatch {
     pub path: PathBuf,
@@ -302,7 +170,7 @@ pub struct PendingTextBatch {
 }
 
 impl TailerHandle {
-    pub fn start(state: Arc<Mutex<StateEngine>>, db: Arc<Mutex<Option<DbHandle>>>) -> Self {
+    pub fn start(state: Arc<Mutex<StateEngine>>) -> Self {
         let (tx, rx) = unbounded::<TailerCmd>();
         let worker = std::thread::spawn(move || {
             let mut agy = AntigravityTailer::default();
@@ -316,8 +184,6 @@ impl TailerHandle {
                     agy.hydrate(&mut st);
                     claude.hydrate(&mut st);
                     codex.hydrate(&mut st);
-                    st.subagents.end_hydrate();
-                    persist_live_updates(&mut st, &db);
                     hydrated_epoch = st.epoch;
                 });
             }
@@ -335,8 +201,6 @@ impl TailerHandle {
                         agy.hydrate(&mut st);
                         claude.hydrate(&mut st);
                         codex.hydrate(&mut st);
-                        st.subagents.end_hydrate();
-                        persist_live_updates(&mut st, &db);
                         *hydrated_ep = st.epoch;
                     });
                 }
@@ -399,17 +263,14 @@ impl TailerHandle {
                                     codex_b = codex.read_pending();
                                 }
                             });
-                            // Phase 3: apply and commit cursor positions, or flush hook/idle DB updates.
+                            // Phase 3: apply and commit cursor positions.
                             let has_batches = !(agy_b.is_empty() && claude_b.is_empty() && codex_b.is_empty());
-                            if let Ok(mut st) = state.lock() {
-                                if st.epoch == epoch && st.epoch == hydrated_epoch {
-                                    if has_batches {
+                            if has_batches {
+                                if let Ok(mut st) = state.lock() {
+                                    if st.epoch == epoch && st.epoch == hydrated_epoch {
                                         guarded("agy.apply", || agy.apply_lines(std::mem::take(&mut agy_b), &mut st));
                                         guarded("claude.apply", || claude.apply_lines(std::mem::take(&mut claude_b), &mut st));
                                         guarded("codex.apply", || codex.apply_lines(std::mem::take(&mut codex_b), &mut st));
-                                        guarded("persist", || persist_live_updates(&mut st, &db));
-                                    } else if st.has_pending_db_work() {
-                                        guarded("persist.idle", || persist_live_updates(&mut st, &db));
                                     }
                                 }
                             }

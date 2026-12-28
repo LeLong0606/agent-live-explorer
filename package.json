@@ -1,8 +1,8 @@
 {
   "name": "agent-live-explorer",
   "version": "0.12.6",
-  "description": "Real-time file explorer, live diff, and multi-agent monitor for Antigravity, Claude Code, and OpenAI Codex CLI in Orca IDE.",
-  "license": "MIT",
+  "description": "Real-time file explorer and workspace activity monitor for Antigravity, Claude Code, and OpenAI Codex CLI in Orca IDE.",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "author": "LeLong0606",
   "type": "module",
   "bin": {
@@ -33,7 +33,7 @@
     "antigravity",
     "ai-agent",
     "live-explorer",
-    "diff-viewer"
+    "rust"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -43,14 +43,10 @@
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.0",
-    "chokidar": "^4.0.3",
-    "diff": "^7.0.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "shiki": "^3.2.1"
+    "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@types/diff": "^7.0.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

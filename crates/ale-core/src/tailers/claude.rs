@@ -235,7 +235,6 @@ impl ClaudeTailer {
                             now_ms(),
                         ) {
                             state.dirty.agents = true;
-                            state.db_dirty_agents = true;
                             state.dirty.metrics = true;
                         }
                     }
@@ -397,7 +396,6 @@ impl ClaudeTailer {
                 ts,
             ) {
                 state.dirty.agents = true;
-                state.db_dirty_agents = true;
                 state.dirty.metrics = true;
             }
         }
@@ -409,7 +407,6 @@ impl ClaudeTailer {
                     if let Some(txt) = b.get("thinking").and_then(|x| x.as_str()) {
                         state.subagents.record_thinking(&cursor.conv_id, "claude-code", txt, ts);
                         state.dirty.agents = true;
-                        state.db_dirty_agents = true;
                         state.dirty.timeline = true;
                     }
                     continue;

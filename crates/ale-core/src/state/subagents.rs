@@ -1,27 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
-use crate::db::{ActivityLogRow, AgentRow};
-use crate::pricing::{calculate_cost, CustomRateOverride};
-
 const AGENT_IDLE_TTL_MS: i64 = 25_000;
 const TIMELINE_MAX: usize = 200;
 const AGENTS_MAX: usize = 40;
 const AGENT_EVICT_IDLE_MS: i64 = 10 * 60 * 1000;
 const SEEN_STEP_KEYS_MAX: usize = 50_000;
-const PENDING_DB_LOGS_MAX: usize = 32_768;
-const THINKING_DB_MAX_BYTES: usize = 4096;
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
 
 fn is_generic_role(role: &str) -> bool {
     matches!(role, "Antigravity" | "Claude Code" | "Codex CLI" | "Agent" | "")
@@ -44,8 +28,6 @@ pub struct AgentInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_conv_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub restored: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub color: String,
     pub is_main: bool,
@@ -59,10 +41,6 @@ pub struct AgentInfo {
     pub output_tokens: u64,
     pub turns: u64,
     pub files_touched: u64,
-    /// Cumulative cost, billed per turn (long-context multiplier applies per request).
-    pub cost_usd: f64,
-    pub cache_write_5m_tokens: u64,
-    pub cache_write_1h_tokens: u64,
     #[serde(skip)]
     pub cur_step_out: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,24 +69,6 @@ pub struct TimelineEvent {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct DbLogEvent {
-    pub timestamp: i64,
-    pub agent_id: String,
-    pub agent_role: String,
-    pub agent_color: String,
-    pub provider: Option<String>,
-    pub root_conv_id: Option<String>,
-    pub kind: String,
-    pub title: String,
-    pub full_payload: String,
-    pub detail: Option<String>,
-    pub rel_path: Option<String>,
-    pub action: Option<String>,
-    pub step_key: Option<String>,
-    pub tool_id: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenMetrics {
@@ -131,15 +91,11 @@ pub struct SubagentRegistry {
     seen_step_keys: HashSet<String>,
     touched_files: HashMap<String, HashSet<String>>,
     timeline: Vec<TimelineEvent>,
-    pending_db_logs: Vec<DbLogEvent>,
+    pending_delta_timeline: Vec<TimelineEvent>,
     latest_step_key: HashMap<String, String>,
     timeline_seq: u64,
     color_idx: usize,
-    custom_rates: HashMap<String, CustomRateOverride>,
-    subscription_providers: HashSet<String>,
-    hydrate_skip: HashSet<String>,
     spawn_meta: HashMap<String, (Option<String>, Option<String>)>,
-    db_overflow_warned: bool,
 }
 
 impl Default for SubagentRegistry {
@@ -150,18 +106,11 @@ impl Default for SubagentRegistry {
             seen_step_keys: HashSet::new(),
             touched_files: HashMap::new(),
             timeline: Vec::new(),
-            pending_db_logs: Vec::new(),
+            pending_delta_timeline: Vec::new(),
             latest_step_key: HashMap::new(),
             timeline_seq: 0,
             color_idx: 0,
-            custom_rates: HashMap::new(),
-            subscription_providers: HashSet::from([
-                "antigravity".to_string(),
-                "codex".to_string(),
-            ]),
-            hydrate_skip: HashSet::new(),
             spawn_meta: HashMap::new(),
-            db_overflow_warned: false,
         }
     }
 }
@@ -190,50 +139,15 @@ impl SubagentRegistry {
         self.agents.get(id).map(|a| a.role.clone())
     }
 
-    pub fn set_custom_rates(&mut self, rates: HashMap<String, CustomRateOverride>) {
-        self.custom_rates = rates;
-    }
-
-    pub fn set_subscription_providers(&mut self, providers: HashSet<String>) {
-        self.subscription_providers = providers;
-        for agent in self.agents.values_mut() {
-            if agent
-                .provider
-                .as_deref()
-                .is_some_and(|p| self.subscription_providers.contains(p))
-            {
-                agent.cost_usd = 0.0;
-            }
-        }
-    }
-
-    fn is_subscription(&self, conv_id: &str) -> bool {
-        if self.subscription_providers.is_empty() {
-            return false;
-        }
-        self.agents
-            .get(conv_id)
-            .and_then(|a| a.provider.as_deref())
-            .is_some_and(|p| self.subscription_providers.contains(p))
-    }
-
-    /// Called once a tailer hydrate pass is finished: restored agents no longer
-    /// skip their first (already-persisted) turn.
-    pub fn end_hydrate(&mut self) {
-        self.hydrate_skip.clear();
-    }
-
     pub fn clear(&mut self) {
         self.agents.clear();
         self.parents.clear();
         self.seen_step_keys.clear();
         self.touched_files.clear();
         self.timeline.clear();
-        self.pending_db_logs.clear();
+        self.pending_delta_timeline.clear();
         self.latest_step_key.clear();
-        self.hydrate_skip.clear();
         self.spawn_meta.clear();
-        self.db_overflow_warned = false;
     }
 
     pub fn has_agent(&self, id: &str) -> bool {
@@ -314,7 +228,6 @@ impl SubagentRegistry {
                 provider: provider.map(|s| s.to_string()),
                 root_conv_id: Some(root),
                 parent_conv_id: parent,
-                restored: None,
                 model: model.map(|s| s.to_string()),
                 color,
                 is_main: self.parents.get(id).is_none(),
@@ -328,9 +241,6 @@ impl SubagentRegistry {
                 output_tokens: 0,
                 turns: 0,
                 files_touched: 0,
-                cost_usd: 0.0,
-                cache_write_5m_tokens: 0,
-                cache_write_1h_tokens: 0,
                 cur_step_out: 0,
                 last_thinking: None,
                 active_file: None,
@@ -358,29 +268,8 @@ impl SubagentRegistry {
                 spawn_detail.clone(),
                 now_ms,
             );
-            let spawn_payload = match spawn_detail.as_deref() {
-                Some(d) if !d.is_empty() => format!("{spawn_title} ({d})"),
-                _ => spawn_title.clone(),
-            };
-            self.push_db_log(DbLogEvent {
-                timestamp: now_ms,
-                agent_id: id.to_string(),
-                agent_role: role_str,
-                agent_color: spawn_color,
-                provider: provider.map(|s| s.to_string()),
-                root_conv_id: spawn_root,
-                kind: "status".to_string(),
-                title: spawn_title,
-                full_payload: spawn_payload,
-                detail: spawn_detail,
-                rel_path: None,
-                action: None,
-                step_key: self.latest_step_key.get(id).cloned(),
-                tool_id: None,
-            });
         }
         let a = self.agents.get_mut(id).unwrap();
-        a.restored = None;
         a.status = "working".to_string();
         a.last_activity_at = now_ms;
         if let Some(m) = model_owned.as_deref() {
@@ -438,8 +327,8 @@ impl SubagentRegistry {
         cache_read_tokens: u64,
         context_tokens: u64,
         output_tokens: Option<u64>,
-        cache_write_5m: u64,
-        cache_write_1h: u64,
+        _cache_write_5m: u64,
+        _cache_write_1h: u64,
         now_ms: i64,
     ) -> bool {
         if let Some(sk) = step_key {
@@ -452,8 +341,6 @@ impl SubagentRegistry {
             true
         };
         if !is_new_step {
-            let is_sub = self.is_subscription(conv_id);
-            let custom = self.custom_rates.clone();
             let mut changed = false;
             if let Some(a) = self.agents.get_mut(conv_id) {
                 if context_tokens > a.context_tokens {
@@ -471,10 +358,6 @@ impl SubagentRegistry {
                         let delta = out - a.cur_step_out;
                         a.output_tokens += delta;
                         a.cur_step_out = out;
-                        if !is_sub {
-                            let model_s = a.model.clone().unwrap_or_default();
-                            a.cost_usd += calculate_cost(&model_s, 0, delta, 0, 0, 0, Some(&custom)).cost_usd;
-                        }
                         changed = true;
                     }
                 }
@@ -484,46 +367,16 @@ impl SubagentRegistry {
             }
             return changed;
         }
-        // Restored-from-DB agent: the first transcript turn seen during hydrate is
-        // already counted in the persisted totals, so only refresh live context.
-        if self.hydrate_skip.remove(conv_id) {
-            if let Some(a) = self.agents.get_mut(conv_id) {
-                if let Some(m) = model.filter(|s| !s.is_empty()) {
-                    a.model = Some(m.to_string());
-                }
-                a.context_tokens = context_tokens;
-                a.latest_cache_read_tokens = cache_read_tokens;
-                a.cur_step_out = output_tokens.unwrap_or(0);
-            }
-            return true;
-        }
         self.ensure_agent(conv_id, Some(provider), None, model, now_ms);
-        let is_sub = self.is_subscription(conv_id);
-        let custom = self.custom_rates.clone();
         if let Some(a) = self.agents.get_mut(conv_id) {
             a.turns += 1;
             a.input_tokens += input_tokens;
             a.cache_read_tokens += cache_read_tokens;
-            a.cache_write_5m_tokens += cache_write_5m;
-            a.cache_write_1h_tokens += cache_write_1h;
             a.latest_cache_read_tokens = cache_read_tokens;
             a.context_tokens = context_tokens;
             let out = output_tokens.unwrap_or(0);
             a.cur_step_out = out;
             a.output_tokens += out;
-            if !is_sub {
-                let model_s = a.model.clone().unwrap_or_default();
-                a.cost_usd += calculate_cost(
-                    &model_s,
-                    input_tokens,
-                    out,
-                    cache_write_5m,
-                    cache_write_1h,
-                    cache_read_tokens,
-                    Some(&custom),
-                )
-                .cost_usd;
-            }
         }
         true
     }
@@ -556,26 +409,10 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "file",
-            title.clone(),
+            title,
             None,
             now_ms,
         );
-        self.push_db_log(DbLogEvent {
-            timestamp: now_ms,
-            agent_id: conv_id.to_string(),
-            agent_role: agent.role,
-            agent_color: agent.color,
-            provider: Some(provider.to_string()),
-            root_conv_id: agent.root_conv_id,
-            kind: "file".to_string(),
-            title: title.clone(),
-            full_payload: title,
-            detail: None,
-            rel_path: Some(rel_path.to_string()),
-            action: Some(action.to_string()),
-            step_key: self.latest_step_key.get(conv_id).cloned(),
-            tool_id: None,
-        });
     }
 
     pub fn record_thinking(
@@ -590,7 +427,6 @@ impl SubagentRegistry {
         if snippet.is_empty() {
             return;
         }
-        let full_payload = truncate_utf8_bytes(trimmed, THINKING_DB_MAX_BYTES);
         let agent = self.ensure_agent(conv_id, Some(provider), None, None, now_ms);
         if let Some(a) = self.agents.get_mut(conv_id) {
             a.last_thinking = Some(snippet.clone());
@@ -602,26 +438,10 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "thinking",
-            snippet.clone(),
+            snippet,
             None,
             now_ms,
         );
-        self.push_db_log(DbLogEvent {
-            timestamp: now_ms,
-            agent_id: conv_id.to_string(),
-            agent_role: agent.role,
-            agent_color: agent.color,
-            provider: Some(provider.to_string()),
-            root_conv_id: agent.root_conv_id,
-            kind: "thinking".to_string(),
-            title: snippet,
-            full_payload,
-            detail: None,
-            rel_path: None,
-            action: None,
-            step_key: self.latest_step_key.get(conv_id).cloned(),
-            tool_id: None,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -649,50 +469,39 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "tool",
-            short_title.clone(),
-            detail.clone(),
+            short_title,
+            detail,
             now_ms,
             explicit_id,
         );
-        let full_payload = match detail.as_deref() {
-            Some(d) if !d.is_empty() && d != "Running..." => format!("{short_title} ({d})"),
-            _ => short_title.clone(),
-        };
-        let tool_id_owned = tool_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
-        self.push_db_log(DbLogEvent {
-            timestamp: now_ms,
-            agent_id: conv_id.to_string(),
-            agent_role: agent.role,
-            agent_color: agent.color,
-            provider: Some(provider.to_string()),
-            root_conv_id: agent.root_conv_id,
-            kind: "tool".to_string(),
-            title: short_title,
-            full_payload,
-            detail,
-            rel_path: None,
-            action: None,
-            step_key: self.latest_step_key.get(conv_id).cloned(),
-            tool_id: tool_id_owned,
-        });
     }
 
     pub fn update_tool_detail(&mut self, tool_id: &str, detail: String) -> bool {
         let exact = format!("cmd-{tool_id}");
         let mut updated = false;
+        let mut updated_ev: Option<TimelineEvent> = None;
         for ev in self.timeline.iter_mut().rev() {
             if ev.kind == "tool" && ev.id == exact {
                 ev.detail = Some(detail.clone());
+                updated_ev = Some(ev.clone());
                 updated = true;
                 break;
             }
         }
-        for log in self.pending_db_logs.iter_mut().rev() {
-            if log.kind == "tool" && log.tool_id.as_deref() == Some(tool_id) {
-                log.detail = Some(detail.clone());
-                log.full_payload = format!("{} ({detail})", log.title);
-                updated = true;
-                break;
+        if let Some(ev) = updated_ev {
+            if let Some(pending) = self
+                .pending_delta_timeline
+                .iter_mut()
+                .rev()
+                .find(|p| p.kind == "tool" && p.id == exact)
+            {
+                pending.detail = Some(detail.clone());
+            } else {
+                self.pending_delta_timeline.push(ev);
+                if self.pending_delta_timeline.len() > TIMELINE_MAX {
+                    let excess = self.pending_delta_timeline.len() - TIMELINE_MAX;
+                    self.pending_delta_timeline.drain(0..excess);
+                }
             }
         }
         updated
@@ -721,52 +530,10 @@ impl SubagentRegistry {
             Some(provider),
             agent.root_conv_id.as_deref(),
             "status",
-            short_title.clone(),
-            detail.clone(),
+            short_title,
+            detail,
             now_ms,
         );
-        let full_payload = match detail.as_deref() {
-            Some(d) if !d.is_empty() => format!("{short_title} ({d})"),
-            _ => short_title.clone(),
-        };
-        self.push_db_log(DbLogEvent {
-            timestamp: now_ms,
-            agent_id: conv_id.to_string(),
-            agent_role: agent.role,
-            agent_color: agent.color,
-            provider: Some(provider.to_string()),
-            root_conv_id: agent.root_conv_id,
-            kind: "status".to_string(),
-            title: short_title,
-            full_payload,
-            detail,
-            rel_path: None,
-            action: None,
-            step_key: self.latest_step_key.get(conv_id).cloned(),
-            tool_id: None,
-        });
-    }
-
-    fn push_db_log(&mut self, ev: DbLogEvent) {
-        if self.pending_db_logs.len() >= PENDING_DB_LOGS_MAX {
-            if !self.db_overflow_warned {
-                self.db_overflow_warned = true;
-                eprintln!(
-                    "[ale-core] pending_db_logs exceeded safety cap ({PENDING_DB_LOGS_MAX}); dropping oldest buffered entry"
-                );
-            }
-            self.pending_db_logs.remove(0);
-        }
-        self.pending_db_logs.push(ev);
-    }
-
-    pub fn has_pending_db_logs(&self) -> bool {
-        !self.pending_db_logs.is_empty()
-    }
-
-    pub fn drain_unpersisted_logs(&mut self) -> Vec<DbLogEvent> {
-        self.db_overflow_warned = false;
-        std::mem::take(&mut self.pending_db_logs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -812,7 +579,7 @@ impl SubagentRegistry {
     ) {
         self.timeline_seq += 1;
         let id = explicit_id.unwrap_or_else(|| format!("tl-{timestamp}-{}", self.timeline_seq));
-        self.timeline.push(TimelineEvent {
+        let ev = TimelineEvent {
             id,
             timestamp,
             agent_id: agent_id.to_string(),
@@ -823,108 +590,13 @@ impl SubagentRegistry {
             kind: kind.to_string(),
             title,
             detail,
-        });
-        if self.timeline.len() > TIMELINE_MAX {
-            let excess = self.timeline.len() - TIMELINE_MAX;
-            self.timeline.drain(0..excess);
+        };
+        self.pending_delta_timeline.push(ev.clone());
+        if self.pending_delta_timeline.len() > TIMELINE_MAX {
+            let excess = self.pending_delta_timeline.len() - TIMELINE_MAX;
+            self.pending_delta_timeline.drain(0..excess);
         }
-    }
-
-    pub fn hydrate_restored(&mut self, agents: Vec<AgentRow>, logs: Vec<ActivityLogRow>) {
-        for row in agents {
-            if self.agents.contains_key(&row.id) {
-                continue;
-            }
-            let root = if row.session_id.is_empty() {
-                row.id.clone()
-            } else {
-                row.session_id.clone()
-            };
-            let color = if row.color.is_empty() {
-                self.next_color()
-            } else {
-                row.color
-            };
-            let is_sub = !row.provider.is_empty()
-                && self.subscription_providers.contains(&row.provider);
-            // Never retroactively re-bill already-recorded turns that had $0 cost (e.g. from
-            // a subscription provider that was later unchecked before restart).
-            let cost_usd = if is_sub { 0.0 } else { row.cost_usd };
-            if row.turns > 0 {
-                self.hydrate_skip.insert(row.id.clone());
-            }
-            self.agents.insert(
-                row.id.clone(),
-                AgentInfo {
-                    id: row.id,
-                    role: row.role,
-                    type_name: row.type_name,
-                    provider: if row.provider.is_empty() { None } else { Some(row.provider) },
-                    root_conv_id: Some(root),
-                    parent_conv_id: row.parent_agent_id.clone(),
-                    restored: Some(true),
-                    model: if row.model.is_empty() { None } else { Some(row.model) },
-                    color,
-                    is_main: row.is_main,
-                    status: "idle".to_string(),
-                    last_activity_at: row.updated_at,
-                    started_at: row.started_at,
-                    input_tokens: row.input_tokens,
-                    context_tokens: 0,
-                    latest_cache_read_tokens: 0,
-                    cache_read_tokens: row.cache_read_tokens,
-                    output_tokens: row.output_tokens,
-                    turns: row.turns,
-                    files_touched: row.files_touched,
-                    cost_usd,
-                    cache_write_5m_tokens: row.cache_write_5m_tokens,
-                    cache_write_1h_tokens: row.cache_write_1h_tokens,
-                    cur_step_out: 0,
-                    last_thinking: if row.last_thinking.is_empty() {
-                        None
-                    } else {
-                        Some(row.last_thinking)
-                    },
-                    active_file: None,
-                    active_action: None,
-                },
-            );
-        }
-        for log in logs.into_iter().rev() {
-            let root = if log.session_id.is_empty() {
-                None
-            } else {
-                Some(log.session_id)
-            };
-            self.timeline.push(TimelineEvent {
-                id: format!("db-{}", log.id),
-                timestamp: log.ts,
-                agent_id: log.agent_id,
-                agent_role: if log.agent_role.is_empty() {
-                    "Agent".to_string()
-                } else {
-                    log.agent_role
-                },
-                agent_color: if log.agent_color.is_empty() {
-                    "#6366f1".to_string()
-                } else {
-                    log.agent_color
-                },
-                provider: if log.provider.is_empty() {
-                    None
-                } else {
-                    Some(log.provider)
-                },
-                root_conv_id: root,
-                kind: log.kind,
-                title: if log.title.is_empty() {
-                    log.payload.chars().take(120).collect()
-                } else {
-                    log.title
-                },
-                detail: if log.detail.is_empty() { None } else { Some(log.detail) },
-            });
-        }
+        self.timeline.push(ev);
         if self.timeline.len() > TIMELINE_MAX {
             let excess = self.timeline.len() - TIMELINE_MAX;
             self.timeline.drain(0..excess);
@@ -964,26 +636,10 @@ impl SubagentRegistry {
                 aprov.as_deref(),
                 aroot.as_deref(),
                 "status",
-                title.clone(),
-                Some(detail.clone()),
+                title,
+                Some(detail),
                 now_ms,
             );
-            self.push_db_log(DbLogEvent {
-                timestamp: now_ms,
-                agent_id: aid,
-                agent_role: arole,
-                agent_color: acolor,
-                provider: aprov,
-                root_conv_id: aroot,
-                kind: "status".to_string(),
-                title: title.clone(),
-                full_payload: format!("{title} ({detail})"),
-                detail: Some(detail),
-                rel_path: None,
-                action: None,
-                step_key: None,
-                tool_id: None,
-            });
         }
         if self.evict_idle(now_ms) {
             changed = true;
@@ -1003,7 +659,6 @@ impl SubagentRegistry {
             .filter(|a| {
                 !a.is_main
                     && a.status != "working"
-                    && a.restored != Some(true)
                     && now_ms - a.last_activity_at > AGENT_EVICT_IDLE_MS
             })
             .map(|a| a.id.clone())
@@ -1030,11 +685,6 @@ impl SubagentRegistry {
         true
     }
 
-    #[allow(dead_code)]
-    pub fn drain_unpersisted_timeline(&mut self) -> Vec<TimelineEvent> {
-        std::mem::take(&mut self.timeline)
-    }
-
     pub fn get_agents(&self) -> Vec<AgentInfo> {
         let mut list: Vec<AgentInfo> = self.agents.values().cloned().collect();
         list.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at));
@@ -1047,15 +697,22 @@ impl SubagentRegistry {
         list
     }
 
+    pub fn drain_delta_timeline(&mut self) -> Vec<TimelineEvent> {
+        let mut list = std::mem::take(&mut self.pending_delta_timeline);
+        list.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        list
+    }
+
+    pub fn has_pending_delta_timeline(&self) -> bool {
+        !self.pending_delta_timeline.is_empty()
+    }
+
     pub fn get_token_metrics(&self) -> TokenMetrics {
         let mut out = TokenMetrics::default();
         let mut latest_ts = 0i64;
         let mut latest_ctx = 0u64;
         let mut latest_cache = 0u64;
         for a in self.agents.values() {
-            if a.restored == Some(true) {
-                continue;
-            }
             out.cache_read_tokens += a.cache_read_tokens;
             out.output_tokens += a.output_tokens;
             out.total_turns += a.turns;
@@ -1079,11 +736,11 @@ impl SubagentRegistry {
 }
 
 #[cfg(test)]
-mod billing_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn long_session_is_billed_per_turn_without_long_context_multiplier() {
+    fn turn_metrics_accumulates_input_and_output_tokens() {
         let mut reg = SubagentRegistry::default();
         for i in 0..15 {
             let key = format!("req:{i}");
@@ -1093,8 +750,8 @@ mod billing_tests {
             );
         }
         let a = reg.get_agents().into_iter().find(|a| a.id == "c1").unwrap();
-        // 15 turns x 20k input @ $3/M = $0.90 (cumulative 300k must not trigger 2x).
-        assert!((a.cost_usd - 0.9).abs() < 1e-9, "cost was {}", a.cost_usd);
+        assert_eq!(a.turns, 15);
+        assert_eq!(a.input_tokens, 300_000);
     }
 
     #[test]
@@ -1155,103 +812,5 @@ mod billing_tests {
         }
         assert_eq!(reg.get_timeline().len(), TIMELINE_MAX);
         assert!(reg.get_timeline().iter().all(|t| t.title.chars().count() <= 180));
-
-        let drained = reg.drain_unpersisted_logs();
-        assert_eq!(drained.iter().filter(|l| l.kind == "status").count(), 1);
-        assert_eq!(drained.iter().filter(|l| l.kind == "thinking").count(), 1000);
-        assert_eq!(drained.iter().filter(|l| l.kind == "file").count(), 500);
-        assert!(drained
-            .iter()
-            .any(|l| l.kind == "thinking" && l.full_payload.len() > 1500));
-        assert!(reg.drain_unpersisted_logs().is_empty());
-    }
-
-    #[test]
-    fn subscription_providers_bill_zero_while_api_provider_bills_normally() {
-        let mut reg = SubagentRegistry::default();
-        reg.record_turn_metrics_ext(
-            "agy-1",
-            "antigravity",
-            Some("req:agy:1"),
-            Some("gemini-2.5-pro"),
-            50_000,
-            0,
-            0,
-            Some(5_000),
-            0,
-            0,
-            1000,
-        );
-        reg.record_turn_metrics_ext(
-            "cdx-1",
-            "codex",
-            Some("req:cdx:1"),
-            Some("gpt-5-codex"),
-            50_000,
-            0,
-            0,
-            Some(5_000),
-            0,
-            0,
-            1001,
-        );
-        reg.record_turn_metrics_ext(
-            "cld-1",
-            "claude-code",
-            Some("req:cld:1"),
-            Some("claude-sonnet-4"),
-            50_000,
-            0,
-            0,
-            Some(5_000),
-            0,
-            0,
-            1002,
-        );
-
-        let agents = reg.get_agents();
-        let agy = agents.iter().find(|a| a.id == "agy-1").unwrap();
-        let cdx = agents.iter().find(|a| a.id == "cdx-1").unwrap();
-        let cld = agents.iter().find(|a| a.id == "cld-1").unwrap();
-
-        assert_eq!(agy.cost_usd, 0.0);
-        assert_eq!(agy.input_tokens, 50_000);
-        assert_eq!(cdx.cost_usd, 0.0);
-        assert_eq!(cdx.input_tokens, 50_000);
-        assert!(cld.cost_usd > 0.0);
-    }
-
-    #[test]
-    fn hydrate_restored_does_not_retroactively_bill_zero_cost_subscription_history() {
-        let mut reg = SubagentRegistry::default();
-        reg.set_subscription_providers(HashSet::new());
-        let row = crate::db::schema::AgentRow {
-            id: "agy-hist-1".into(),
-            project: "proj".into(),
-            session_id: "sess".into(),
-            parent_agent_id: None,
-            role: "Main".into(),
-            type_name: String::new(),
-            provider: "antigravity".into(),
-            model: "gemini-2.5-pro".into(),
-            color: "#111".into(),
-            is_main: true,
-            status: "idle".into(),
-            started_at: 1000,
-            updated_at: 2000,
-            turns: 5,
-            files_touched: 2,
-            input_tokens: 100_000,
-            output_tokens: 10_000,
-            cache_read_tokens: 0,
-            cache_write_5m_tokens: 0,
-            cache_write_1h_tokens: 0,
-            cost_usd: 0.0,
-            last_thinking: String::new(),
-        };
-        reg.hydrate_restored(vec![row], Vec::new());
-        let agy = reg.get_agents().into_iter().find(|a| a.id == "agy-hist-1").unwrap();
-        assert_eq!(agy.cost_usd, 0.0);
-        assert_eq!(agy.input_tokens, 100_000);
     }
 }

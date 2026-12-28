@@ -9,8 +9,11 @@ use serde_json::json;
 
 use crate::protocol::{Event, Outgoing};
 use crate::state::file_state::NormalizedToolEvent;
+use crate::state::path_utils::is_ignored_user_path;
 use crate::state::StateEngine;
-use crate::tree::is_ignored_rel_path;
+use crate::tree::{
+    build_workspace_gitignores, is_ignored_rel_path, is_noisy_runtime_file, is_path_gitignored,
+};
 
 pub struct WatchHandle {
     _debouncer: Debouncer<RecommendedWatcher>,
@@ -35,6 +38,7 @@ pub fn start_watch(
     });
 
     let root_for_cb = root_buf.clone();
+    let mut gi_matchers = build_workspace_gitignores(&root_buf);
     let mut pending_rescan = false;
     let mut debouncer = new_debouncer(
         Duration::from_millis(50),
@@ -50,6 +54,10 @@ pub fn start_watch(
             {
                 pending_rescan = false;
             }
+            let user_ignored_paths: Vec<String> = state
+                .lock()
+                .map(|st| st.settings.ignored_paths.clone())
+                .unwrap_or_default();
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -59,15 +67,30 @@ pub fn start_watch(
             let mut saw_dir_change = false;
 
             for ev in events {
-                if ev.path.is_dir() {
-                    saw_dir_change = true;
-                    continue;
-                }
                 let Ok(rel) = ev.path.strip_prefix(&root_for_cb) else {
                     continue;
                 };
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.is_empty() || is_ignored_rel_path(&rel_str) {
+                if rel_str.is_empty() {
+                    continue;
+                }
+                if rel_str == ".gitignore" || rel_str.ends_with("/.gitignore") {
+                    gi_matchers = build_workspace_gitignores(&root_for_cb);
+                }
+                if is_ignored_rel_path(&rel_str) || is_noisy_runtime_file(&rel_str) {
+                    continue;
+                }
+                if !user_ignored_paths.is_empty()
+                    && is_ignored_user_path(&rel_str, &user_ignored_paths)
+                {
+                    continue;
+                }
+                let is_dir = ev.path.is_dir();
+                if !gi_matchers.is_empty() && is_path_gitignored(&gi_matchers, &ev.path, is_dir) {
+                    continue;
+                }
+                if is_dir {
+                    saw_dir_change = true;
                     continue;
                 }
                 let kind = if ev.path.exists() { "change" } else { "unlink" };
@@ -149,6 +172,56 @@ mod tests {
             }
         }
         assert!(got_hello, "expected fs event for src/hello.ts");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_ignores_docker_data_runtime_files_gitignore_and_user_ignored_paths() {
+        let dir = std::env::temp_dir().join(format!("ale-core-watch-ign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/.docker-data/pg")).unwrap();
+        fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        fs::create_dir_all(dir.join("custom/noisy")).unwrap();
+        fs::write(dir.join(".gitignore"), "ignored_dir/\n").unwrap();
+
+        let (tx, rx) = bounded(64);
+        let state = Arc::new(Mutex::new(StateEngine::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.settings.ignored_paths = vec!["custom/noisy/**".into()];
+        }
+        let _handle = start_watch(&dir, tx, Arc::clone(&state)).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Write noisy/ignored files first, then one normal source file
+        fs::write(dir.join("src/.docker-data/pg/base.dat"), "wal-bytes").unwrap();
+        fs::write(dir.join("src/app.db-wal"), "sqlite-wal").unwrap();
+        fs::write(dir.join("ignored_dir/cache.txt"), "gitignored").unwrap();
+        fs::write(dir.join("custom/noisy/out.txt"), "user-ignored").unwrap();
+        fs::write(dir.join("src/real.ts"), "export const ok = true;").unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut fs_paths = Vec::new();
+        let mut got_real = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(Outgoing::Event(ev)) = rx.recv_timeout(Duration::from_millis(150)) {
+                if ev.event == "fs" {
+                    if let Some(rp) = ev.data["relPath"].as_str() {
+                        fs_paths.push(rp.to_string());
+                        if rp == "src/real.ts" {
+                            got_real = true;
+                        }
+                    }
+                }
+            } else if got_real {
+                break;
+            }
+        }
+        assert!(got_real, "expected fs event for src/real.ts, got: {fs_paths:?}");
+        assert!(
+            fs_paths.iter().all(|p| p == "src/real.ts"),
+            "unexpected fs events for ignored paths: {fs_paths:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -54,8 +54,6 @@ export type AgentInfo = {
   provider?: AgentProvider;
   rootConvId?: string;
   parentConvId?: string;
-  /** True for agents rebuilt from the local DB after a restart until live activity arrives. */
-  restored?: boolean;
   model?: string;
   color: string;
   isMain: boolean;
@@ -146,37 +144,6 @@ export type TreeScanMeta = {
   errorMessage?: string;
 };
 
-export type HunkLine = {
-  type: 'context' | 'added' | 'removed';
-  content: string;
-  oldLineNumber: number | null;
-  newLineNumber: number | null;
-};
-
-export type DiffHunk = {
-  oldStart: number;
-  oldLines: number;
-  newStart: number;
-  newLines: number;
-  lines: HunkLine[];
-};
-
-export type DiffPayload = {
-  relPath: string;
-  state: FileActivityState;
-  added: number;
-  removed: number;
-  hunks: DiffHunk[];
-  fullContent?: string;
-  isBinary: boolean;
-  isTooLarge: boolean;
-  sizeBytes?: number;
-  isMasked: boolean;
-  isGuarded: boolean;
-  language: string;
-  error?: string;
-};
-
 export type GitStatusCode = 'M' | 'A' | 'D' | 'R' | 'U' | '!' | '?';
 
 export type GitFileChange = {
@@ -190,50 +157,9 @@ export type GitFileChange = {
 
 export type ContextWarnMode = 'auto' | 'manual';
 
-export type CustomModelRate = {
-  input: number;
-  output: number;
-  cacheWrite?: number;
-  cacheRead?: number;
-};
-
-export type RollupBucket = {
-  tokensIn: number;
-  tokensOut: number;
-  cacheWrite: number;
-  cacheRead: number;
-  costUsd: number;
-};
-
-export type UsageSummaryPayload = {
-  dataDir: string;
-  todayDay: string;
-  monthPrefix: string;
-  today: RollupBucket;
-  month: RollupBucket;
-  byProject: Record<string, RollupBucket>;
-};
-
-export type ActivityLogRow = {
-  id: number;
-  sessionId: string;
-  project: string;
-  kind: string;
-  day: string;
-  ts: number;
-  payload: string;
-  title?: string;
-  detail?: string;
-  provider?: string;
-};
-
-export type ActivityLogsPage = {
-  rows: ActivityLogRow[];
-  nextCursor: [number, number] | null;
-};
-
 export type PluginSettings = {
   guardedPaths: string[];
+  ignoredPaths?: string[];
   autoExpandActiveFolders: boolean;
   notificationsEnabled: boolean;
   soundEnabled: boolean;
@@ -243,16 +169,11 @@ export type PluginSettings = {
   customContextMaxTokens: number | null;
   enabledProviders: EnabledProviders;
   customCodexPath?: string;
-  dataDir?: string;
-  dailyBudgetUsd?: number | null;
-  monthlyBudgetUsd?: number | null;
-  customModelRates?: Record<string, CustomModelRate>;
-  subscriptionProviders?: string[];
-  checkForUpdates?: boolean;
 };
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   guardedPaths: ['.env*', 'migrations/**', 'package.json', '*.pem', '*.key'],
+  ignoredPaths: [],
   autoExpandActiveFolders: true,
   notificationsEnabled: true,
   soundEnabled: false,
@@ -265,31 +186,6 @@ export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
     claudeCode: true,
     codex: true,
   },
-  dailyBudgetUsd: null,
-  monthlyBudgetUsd: null,
-  customModelRates: {},
-  subscriptionProviders: ['antigravity', 'codex'],
-  checkForUpdates: true,
-};
-
-export type UpdateInfo = {
-  currentVersion: string;
-  latestVersion: string;
-  command: string;
-};
-
-export type AccessKeyStatus = {
-  hasKey: boolean;
-  maskedKey: string | null;
-};
-
-export type InstallUpdateResult = {
-  ok: boolean;
-  installing?: boolean;
-  needKey?: boolean;
-  version?: string;
-  maskedKey?: string | null;
-  error?: string;
 };
 
 export type WorkspaceSummary = {
@@ -304,11 +200,6 @@ export type CodexDiagnostics = {
   dirsScanned: number;
   activeFiles: number;
   matchedFiles: number;
-};
-
-export type ProviderBillingInfo = {
-  mode: 'subscription' | 'api-gateway' | 'api';
-  reason: string;
 };
 
 export type WorkspaceSnapshot = {
@@ -328,8 +219,6 @@ export type WorkspaceSnapshot = {
   timeline: TimelineEvent[];
   settings: PluginSettings;
   codexDiagnostics?: CodexDiagnostics;
-  providerBilling?: Record<string, ProviderBillingInfo>;
-  updateInfo?: UpdateInfo | null;
   syncing?: boolean;
   coreUnavailable?: { binPath: string; error: string };
 };
@@ -343,12 +232,12 @@ export type DeltaPanelEvent = {
   agents: AgentInfo[];
   commands: CommandWindowEntry[];
   tokenMetrics: TokenMetrics;
-  timeline: TimelineEvent[];
+  timeline?: TimelineEvent[];
+  timelineAppend?: TimelineEvent[];
   codexDiagnostics?: CodexDiagnostics;
   treeChanged?: boolean;
   tree?: TreeNode[];
   treeMeta?: TreeScanMeta;
-  updateInfo?: UpdateInfo | null;
   needsSnapshot?: boolean;
 };
 
@@ -374,21 +263,9 @@ declare module 'orca' {
       input: { dirs: string[] };
       output: { dirs: Record<string, TreeNode[]>; error?: string };
     };
-    getFileDiff: {
-      input: { relPath: string; mode: 'focused' | 'full' };
-      output: DiffPayload;
-    };
-    revealMaskedFile: {
-      input: { relPath: string };
-      output: { ok: boolean };
-    };
     updateSettings: {
       input: Partial<PluginSettings>;
       output: PluginSettings;
-    };
-    clearCompletedCommands: {
-      input: undefined;
-      output: { ok: boolean };
     };
     openInEditor: {
       input: { path: string };
@@ -402,25 +279,6 @@ declare module 'orca' {
       input: { path: string };
       output: { ok: boolean; error?: string };
     };
-    getUsageSummary: {
-      input: undefined;
-      output: UsageSummaryPayload | null;
-    };
-    queryActivityLogs: {
-      input: {
-        project?: string;
-        sessionId?: string;
-        query?: string;
-        cursorTs?: number;
-        cursorId?: number;
-        limit?: number;
-      };
-      output: ActivityLogsPage;
-    };
-    switchDataDir: {
-      input: { dataDir: string; migrate: boolean };
-      output: { ok: boolean; dataDir: string; warning?: string | null; error?: string };
-    };
     listWorkspaces: {
       input: undefined;
       output: WorkspaceSummary[];
@@ -429,29 +287,9 @@ declare module 'orca' {
       input: { workspaceId: string };
       output: WorkspaceSnapshot;
     };
-    resyncWorkspace: {
-      input: undefined;
-      output: WorkspaceSnapshot;
-    };
     restartCore: {
       input: undefined;
       output: { ok: boolean; snapshot?: WorkspaceSnapshot };
-    };
-    clearLocalData: {
-      input: { scope: 'project' | 'all' };
-      output: { ok: boolean; snapshot?: WorkspaceSnapshot; error?: string };
-    };
-    getAccessKeyStatus: {
-      input: undefined;
-      output: AccessKeyStatus;
-    };
-    setAccessKey: {
-      input: { key: string | null };
-      output: AccessKeyStatus;
-    };
-    installUpdate: {
-      input: { version?: string; key?: string };
-      output: InstallUpdateResult;
     };
   }
 
